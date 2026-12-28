@@ -813,12 +813,29 @@ impl Drive {
         if bad || !(2..=131073).contains(&names.len().saturating_sub(offsets[n - 1] as usize)) {
             return Err(invalid());
         }
-        // Validate lengths and parent order at open. Validate components before using them as paths.
-        if d.name(0).contains(&0) || !d.path(0).is_absolute() || d.attrs()[0] & 0x410 != 16 {
+        // A damaged root must never lead a search result to another drive.
+        let root = d.path(0);
+        if d.name(0).contains(&0)
+            || !root.is_absolute()
+            || d.attrs()[0] & 0x410 != 16
+            || path.file_name() != Some(std::ffi::OsStr::new(&filename(&root)))
+        {
             return Err(invalid());
         }
         d.delta = d.read_delta(path).unwrap_or_default();
         Ok(d)
+    }
+    /// Whether sizes and links fit together. This reads a lot more of the file, so it is left to
+    /// updates, which make a damaged one again.
+    fn is_sound(&self) -> bool {
+        let (parents, first, sizes) = (self.parents(), self.array::<u32>(40), self.sizes());
+        (1..self.n).all(|i| {
+            let parent = parents[i] as usize;
+            // Siblings in several runs have no direct link. Otherwise it leads to the first one.
+            let starts = i == 1 || parents[i - 1] != parents[i];
+            sizes[i] <= sizes[parent]
+                && (!starts || first[parent] == i as u32 || first[parent] == u32::MAX)
+        })
     }
     fn meta(&self, i: usize) -> u64 {
         if let Some((time, usn)) = self.delta.stamp {
@@ -1616,7 +1633,11 @@ pub fn update(o: &Options, c: &AtomicBool, progress: &mut dyn FnMut(Stats)) -> i
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let journal = Journal::open(&root);
         let mut old = Drive::open(&path).ok().filter(|v| {
-            v.meta(32) == serial && v.meta(56) == skip && v.ids()[0] == row.id && v.path(0) == root
+            v.meta(32) == serial
+                && v.meta(56) == skip
+                && v.ids()[0] == row.id
+                && v.path(0) == root
+                && v.is_sound()
         });
         let changes = old
             .as_ref()
@@ -2158,6 +2179,33 @@ fn scan(bytes: &[u8], needle: &[u8], cancel: &AtomicBool, mut hit: impl FnMut(us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_drive_is_rebuilt() {
+        let t = Temp::new();
+        let root = t.0.join("input");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), [42]).unwrap();
+        let o = Options {
+            dir: t.0.join("idx"),
+            drives: vec![root.clone()],
+            skip: vec![],
+        };
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        let file = o.dir.join(filename(&root));
+        let data = fs::read(&file).unwrap();
+        let name = HEADER + WIDTH * 2 + root.as_os_str().as_encoded_bytes().len() - 1;
+        // A child larger than the whole drive, a lost link to a child, and a different root.
+        for (offset, bits) in [(HEADER + 8, 8), (HEADER + 40 * 2, 1), (name, 1)] {
+            let mut broken = data.clone();
+            broken[offset] ^= bits;
+            fs::write(&file, broken).unwrap();
+            assert_eq!(Index::open(&o.dir).is_empty(), offset == name, "{offset}");
+            assert!(update(&o, &RUN, &mut |_| {}).unwrap().rebuilt, "{offset}");
+            assert!(Index::open(&o.dir).find(&root.join("file")).is_some());
+        }
+    }
+
     static RUN: AtomicBool = AtomicBool::new(false);
     fn q(text: &str) -> Query {
         Query::parse(text, 133600000000000000, |_| None, |_| 1)
