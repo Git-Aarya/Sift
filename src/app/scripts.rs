@@ -192,6 +192,12 @@ impl App {
     }
 
     fn edit_script(&mut self, index: Option<usize>, s: Script) {
+        self.script_editor(index, s.clone(), s);
+    }
+
+    /// `original` is what the script at `index` was, which may be another one by the time it is saved.
+    fn script_editor(&mut self, index: Option<usize>, original: Script, s: Script) {
+        let expected = original.clone();
         let state = Rc::new(RefCell::new(s.clone()));
         let (form, save, ready) = (state.clone(), state.clone(), state.clone());
         let mut d = Dialog::new(if index.is_some() { "Edit script" } else { "New script" }, glyph::CODE, move |app| {
@@ -239,7 +245,7 @@ impl App {
                 !app.form.text(if ready.borrow().kind == Program { "program" } else { "script" }).trim().is_empty())
             .ok("Save", move |app| {
                 let s = draft(app, &save);
-                if let Some(old) = index.and_then(|i| app.cfg.scripts.get_mut(i)) { *old = s; }
+                if let Some(old) = index.and_then(|i| app.cfg.scripts.get_mut(i)).filter(|old| **old == expected) { *old = s; }
                 else { app.cfg.scripts.push(s); }
                 app.changed();
             });
@@ -258,7 +264,11 @@ impl App {
         self.open_dialog(d.dismissed(move |app| {
             let edited = draft(app, &state);
             if edited != s {
-                app.toast_with(glyph::CODE, "The script wasn\u{2019}t saved", "Open it again", move |app| app.edit_script(index, edited.clone()));
+                let original = original.clone();
+                app.toast_with(glyph::CODE, "The script wasn\u{2019}t saved", "Open it again", move |app| {
+                    let index = index.filter(|&i| app.cfg.scripts.get(i) == Some(&original));
+                    app.script_editor(index, original.clone(), edited.clone());
+                });
             }
         }));
     }

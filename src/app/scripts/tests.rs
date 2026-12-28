@@ -177,3 +177,20 @@ fn stop_reaches_grandchild() {
         CloseHandle(handle).unwrap();
     }
 }
+
+#[test]
+fn an_unsaved_script_replaces_no_other() {
+    let mut s = crate::app::stage::Stage::new("script-recover", &[]);
+    let first = Script { name: "First".into(), text: "1".into(), ..Default::default() };
+    let second = Script { name: "Second".into(), text: "2".into(), ..Default::default() };
+    s.0.cfg.scripts = vec![first.clone(), second.clone()];
+    s.0.edit_script(Some(0), first);
+    s.0.form.set("script", "3");
+    s.0.dismiss_dialog();
+    let reopen = s.0.next_id;
+    s.0.cfg.scripts.remove(0);
+    s.0.toast_action(reopen);
+    s.0.accept_dialog();
+    assert_eq!(s.0.cfg.scripts[0], second);
+    assert_eq!(s.0.cfg.scripts[1].text, "3");
+}
