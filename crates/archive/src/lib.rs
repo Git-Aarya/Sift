@@ -434,11 +434,18 @@ fn implied(entries: Vec<Entry>) -> Result<Vec<Entry>> {
 pub fn list(archive: &Path, _password: Option<&str>, ctl: &Control) -> Result<Vec<Entry>> {
     implied(catalog(archive, ctl)?.entries)
 }
-fn selected(path: &str, only: &[String]) -> bool {
-    only.is_empty()
-        || only
-            .iter()
-            .any(|v| path == v || path.strip_prefix(v).is_some_and(|s| s.starts_with('/')))
+/// Where an entry goes below the destination, or `None` when it wasn't asked for. Something that
+/// was picked inside a folder of the archive goes there directly, without the folders above it.
+fn chosen<'a>(path: &'a str, only: &[String]) -> Option<&'a str> {
+    if only.is_empty() {
+        return Some(path);
+    }
+    let of = |v: &&String| {
+        path.strip_prefix(v.as_str())
+            .is_some_and(|s| s.is_empty() || s.starts_with('/'))
+    };
+    let v = only.iter().find(of)?;
+    Some(&path[v.rfind('/').map_or(0, |i| i + 1)..])
 }
 fn unpack(
     path: &Path,
@@ -500,7 +507,7 @@ pub fn extract(
     let mut indices = vec![];
     let mut total = 0u64;
     for (i, e) in cat.entries.iter().enumerate() {
-        if selected(&e.path, only) && !e.is_dir {
+        if chosen(&e.path, only).is_some() && !e.is_dir {
             indices.push(i);
             total = total.checked_add(e.size).ok_or(Error::DiskFull)?
         }
@@ -536,10 +543,10 @@ pub fn extract(
     let mut tops = vec![];
     let mut directories = vec![];
     for (i, e) in cat.entries.iter().enumerate() {
-        if !selected(&e.path, only) {
+        let Some(below) = chosen(&e.path, only) else {
             continue;
-        }
-        let mut target = dest.join(&e.path);
+        };
+        let mut target = dest.join(below);
         if e.is_dir {
             let existed = target.exists();
             directory(&target, true)?;

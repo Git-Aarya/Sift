@@ -326,3 +326,22 @@ fn speed() {
         theirs.metadata().unwrap().len()
     );
 }
+#[test]
+fn picked_parts_land_without_the_folders_above_them() {
+    let d = temp();
+    fs::create_dir_all(d.0.join("a/b/deep")).unwrap();
+    for f in ["a/b/deep/x.txt", "a/b/y.txt", "a/bee.txt", "a/z.txt"] {
+        fs::write(d.0.join(f), f).unwrap();
+    }
+    let zip = d.0.join("x.zip");
+    let all = [d.0.join("a")];
+    create(&zip, &all, Format::Zip, Level::Fast, None, &CTL).unwrap();
+    let out = d.0.join("out");
+    let only = ["a/b".to_string(), "a/z.txt".to_string()];
+    let mut tops = extract(&zip, &only, &out, Conflict::KeepBoth, None, &CTL).unwrap();
+    tops.sort();
+    assert_eq!(tops, [out.join("b"), out.join("z.txt")]);
+    assert_eq!(fs::read(out.join("b/deep/x.txt")).unwrap(), b"a/b/deep/x.txt");
+    assert_eq!(fs::read(out.join("z.txt")).unwrap(), b"a/z.txt");
+    assert!(!out.join("bee.txt").exists() && !out.join("a").exists());
+}
