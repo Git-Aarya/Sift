@@ -538,7 +538,7 @@ pub fn write(
     password: Option<&str>,
     existing: Option<(&Path, Conflict)>,
     ctl: &Control,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Vec<PathBuf>)> {
     let mut out = BufWriter::with_capacity(1 << 17, File::create_new(dest)?);
     let mut records = vec![];
     let mut conflict = Conflict::KeepBoth;
@@ -655,7 +655,8 @@ pub fn write(
     out.write_all(&end(count, central.len() as u64, offset, &comment))?;
     out.flush()?;
     out.get_ref().sync_all()?;
-    Ok(new)
+    let changed = not_the_same(&input, ctl)?;
+    Ok((new, changed))
 }
 /// Copies an archive without what `fate` has no name for, and with other names for the rest where
 /// it has some. Everything stays packed, and encrypted if it is.
@@ -670,15 +671,18 @@ pub fn change(from: &Path, dest: &Path, fate: &dyn Fn(&str) -> Option<String>, c
     // Two things must not end up with one name. A folder doesn't have to be in the list itself, so
     // this looks at every part of every path.
     let mut origins: HashMap<String, String> = HashMap::new();
+    let mut exact = HashMap::new();
     for (r, new) in records.iter().zip(&names) {
         let Some(new) = new else { continue };
         let old: Vec<&str> = r.entry.path.split('/').collect();
         let mut at = 0;
         for (i, part) in new.split('/').enumerate() {
             at += part.len();
-            let was = key(&old[..old.len().min(i + 1)].join("/"));
+            let original = old[..old.len().min(i + 1)].join("/");
+            let was = key(&original);
             let there = origins.entry(key(&new[..at])).or_insert_with(|| was.clone());
-            if *there != was {
+            // A ZIP from another system can already have both "A" and "a".
+            if *there != was || exact.insert(&new[..at], original.clone()).is_some_and(|old| old != original) {
                 return Err(Error::Io("There is something else with that name already.".into()));
             }
             at += 1

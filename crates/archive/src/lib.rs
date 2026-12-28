@@ -599,36 +599,40 @@ fn gather(archive: &Path, only: &[String], near: &Path, conflict: Conflict, pass
     Ok((stage, tree, cat.links))
 }
 /// Moves something to its place. Folders that are there already get what is in this one.
-fn place(from: &Path, to: &Path, conflict: Conflict, ctl: &Control) -> Result<Option<PathBuf>> {
+fn place(from: &Path, to: &Path, conflict: Conflict, ctl: &Control, paths: &mut Vec<PathBuf>) -> Result<()> {
     let there = match fs::symlink_metadata(to) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             move_new(from, to)?;
-            return Ok(Some(to.into()));
+            paths.push(to.into());
+            return Ok(());
         }
         Err(e) => return Err(e.into()),
         Ok(m) => m,
     };
     let is_dir = from.is_dir();
-    if is_dir && to.is_dir() {
+    // Only the destination itself was chosen. A junction below it can lead anywhere.
+    if is_dir && there.is_dir() && !there.file_type().is_symlink() {
         for e in fs::read_dir(from)? {
             ctl.check()?;
             let e = e?;
-            place(&e.path(), &to.join(e.file_name()), conflict, ctl)?;
+            place(&e.path(), &to.join(e.file_name()), conflict, ctl, paths)?;
         }
-        return Ok(Some(to.into()));
+        // Undo must leave the old folder and its other files alone.
+        return Ok(());
     }
     match conflict {
-        Conflict::Skip => Ok(None),
+        Conflict::Skip => {}
         Conflict::Replace if !is_dir && !there.is_dir() => {
             fs::rename(from, to)?;
-            Ok(Some(to.into()))
+            paths.push(to.into())
         }
         _ => {
             let to = unique(to, is_dir);
             move_new(from, &to)?;
-            Ok(Some(to))
+            paths.push(to)
         }
     }
+    Ok(())
 }
 /// What came out of an archive.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -655,7 +659,7 @@ pub fn extract(
     let mut paths = vec![];
     for name in tops {
         ctl.check()?;
-        paths.extend(place(&tree.join(&name), &dest.join(&name), conflict, ctl)?)
+        place(&tree.join(&name), &dest.join(&name), conflict, ctl, &mut paths)?;
     }
     Ok(Unpacked { paths, links })
 }
@@ -681,6 +685,21 @@ pub fn extract_here(archive: &Path, password: Option<&str>, ctl: &Control) -> Re
 struct Source {
     path: PathBuf,
     entry: Entry,
+    modified: Option<SystemTime>,
+}
+/// Files that somebody worked on while they were read, such as the log of a program that runs. The
+/// archive is good, but it may not have all of them, or a mix of old and new.
+fn not_the_same(input: &[Source], ctl: &Control) -> Result<Vec<PathBuf>> {
+    let mut out = vec![];
+    for s in input.iter().filter(|s| !s.entry.is_dir) {
+        ctl.check()?;
+        // One that is gone by now was read completely.
+        let Ok(m) = fs::metadata(&s.path) else { continue };
+        if m.is_dir() || m.len() != s.entry.size || m.modified().ok() != s.modified {
+            out.push(s.path.clone());
+        }
+    }
+    Ok(out)
 }
 /// Everything that goes into an archive, and how many links to folders don't. What a link to a file
 /// leads to goes in there instead of it.
@@ -719,6 +738,7 @@ fn sources(paths: &[PathBuf], folder: &str, ctl: &Control) -> Result<(Vec<Source
         }
         items.push(Source {
             path,
+            modified: m.modified().ok(),
             entry: Entry {
                 path: name,
                 is_dir: m.is_dir(),
@@ -730,7 +750,15 @@ fn sources(paths: &[PathBuf], folder: &str, ctl: &Control) -> Result<(Vec<Source
     }
     Ok((items, links))
 }
-/// Makes an archive. Answers how many links to folders were left out of it.
+/// What to know about a new archive.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Packed {
+    /// How many links to folders were left out.
+    pub links: usize,
+    /// Files that changed while they were read.
+    pub changed: Vec<PathBuf>,
+}
+/// Makes an archive.
 pub fn create(
     dest: &Path,
     paths: &[PathBuf],
@@ -738,7 +766,7 @@ pub fn create(
     level: Level,
     password: Option<&str>,
     ctl: &Control,
-) -> Result<usize> {
+) -> Result<Packed> {
     ctl.check()?;
     if fs::symlink_metadata(dest).is_ok() {
         return Err(Error::Io("There is something else with that name already.".into()));
@@ -749,14 +777,17 @@ pub fn create(
     let (input, links) = sources(paths, "", ctl)?;
     let stage = Stage::new(parent(dest))?;
     let tmp = stage.0.join(format!("new.{}", format.ext()));
-    match format {
-        Format::Zip => zip::write(&tmp, input, level, password, None, ctl).map(|_| ())?,
+    let changed = match format {
+        Format::Zip => zip::write(&tmp, input, level, password, None, ctl)?.1,
         Format::SevenZ => seven::create(&tmp, input, level, ctl)?,
-        _ => system::create(&tmp, &input, format, level, ctl)?,
-    }
+        _ => {
+            system::create(&tmp, &input, format, level, ctl)?;
+            not_the_same(&input, ctl)?
+        }
+    };
     ctl.check()?;
     move_new(&tmp, dest)?;
-    Ok(links)
+    Ok(Packed { links, changed })
 }
 /// What came into a ZIP file.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -765,6 +796,8 @@ pub struct Added {
     pub paths: Vec<String>,
     /// How many links were left out.
     pub links: usize,
+    /// Files that changed while they were read.
+    pub changed: Vec<PathBuf>,
 }
 /// Puts files and folders into a folder of a ZIP file, which has an empty name at the top.
 pub fn add_to_zip(
@@ -776,12 +809,12 @@ pub fn add_to_zip(
 ) -> Result<Added> {
     ctl.check()?;
     let (input, links) = sources(paths, folder, ctl)?;
-    let mut paths = vec![];
+    let (mut paths, mut changed) = (vec![], vec![]);
     replaced(archive, ctl, |new| {
-        paths = zip::write(new, input, Level::Normal, None, Some((archive, conflict)), ctl)?;
+        (paths, changed) = zip::write(new, input, Level::Normal, None, Some((archive, conflict)), ctl)?;
         Ok(())
     })?;
-    Ok(Added { paths, links })
+    Ok(Added { paths, links, changed })
 }
 /// Something to do with what is in a ZIP file. All paths are the ones that [`list`] has.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -796,6 +829,12 @@ pub enum Change {
 pub fn change_zip(archive: &Path, change: &Change, ctl: &Control) -> Result<()> {
     // The part of a path below another one, with the slash in front.
     let below = |path: &str, top: &str| path.strip_prefix(top).filter(|r| r.is_empty() || r.starts_with('/')).map(str::to_owned);
+    let valid = |p: &str| !p.is_empty() && clean(p).is_ok_and(|s| s == p);
+    match change {
+        Change::NewFolder(p) if !valid(p) => return Err(unsafe_path()),
+        Change::Rename(names) if names.iter().any(|(_, p)| !valid(p)) => return Err(unsafe_path()),
+        _ => {}
+    }
     replaced(archive, ctl, |new| match change {
         Change::Remove(gone) => zip::change(archive, new, &|p| gone.iter().all(|g| below(p, g).is_none()).then(|| p.to_owned()), ctl),
         Change::Rename(names) => {
@@ -805,13 +844,14 @@ pub fn change_zip(archive: &Path, change: &Change, ctl: &Control) -> Result<()> 
         Change::NewFolder(path) => {
             let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
             let entry = Entry { path: path.clone(), is_dir: true, modified: now, ..Entry::default() };
-            let made = zip::write(new, vec![Source { path: PathBuf::new(), entry }], Level::Normal, None, Some((archive, Conflict::Skip)), ctl)?;
+            let made = zip::write(new, vec![Source { path: PathBuf::new(), entry, modified: None }], Level::Normal, None, Some((archive, Conflict::Skip)), ctl)?.0;
             if made.is_empty() { Err(Error::Io("There is something else with that name already.".into())) } else { Ok(()) }
         }
     })
 }
 /// Puts what `make` writes in place of an archive, once it is complete.
 fn replaced(archive: &Path, ctl: &Control, make: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let before = fs::metadata(archive)?;
     let stage = Stage::new(parent(archive))?;
     let new = stage.0.join("new.zip");
     make(&new)?;
@@ -819,6 +859,10 @@ fn replaced(archive: &Path, ctl: &Control, make: impl FnOnce(&Path) -> Result<()
         fs::write(zone(&new), b)?
     }
     ctl.check()?;
+    let now = fs::metadata(archive)?;
+    if now.len() != before.len() || now.modified()? != before.modified()? || now.created()? != before.created()? {
+        return Err(changed(archive));
+    }
     // It stays the same file for everybody: the day it was made, who may open it, and so on. Not
     // every drive can do that.
     if unsafe { ReplaceFileW(&wide(archive), &wide(&new), None, REPLACEFILE_IGNORE_MERGE_ERRORS, None, None) }.is_ok() {

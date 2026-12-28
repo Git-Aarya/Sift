@@ -146,7 +146,7 @@ impl Pack<'_> {
     }
 }
 
-pub fn create(dest: &Path, mut input: Vec<Source>, level: Level, ctl: &Control) -> Result<()> {
+pub fn create(dest: &Path, mut input: Vec<Source>, level: Level, ctl: &Control) -> Result<Vec<PathBuf>> {
     // Files of the same kind next to each other, because they have the most in common.
     let kind = |s: &Source| s.entry.path.rsplit('/').next().and_then(|n| n.rsplit_once('.')).map(|n| n.1.to_ascii_lowercase()).unwrap_or_default();
     input.sort_by_cached_key(|s| if s.entry.is_dir { (false, String::new()) } else { (true, kind(s)) });
@@ -217,7 +217,7 @@ pub fn create(dest: &Path, mut input: Vec<Source>, level: Level, ctl: &Control) 
     out.write_all(&start)?;
     out.flush()?;
     out.get_ref().sync_all()?;
-    Ok(())
+    not_the_same(&input, ctl)
 }
 
 #[cfg(test)]
