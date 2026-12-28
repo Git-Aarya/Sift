@@ -18,7 +18,7 @@ use super::copies;
 use super::remote::{self, Inner};
 use super::source::{unpack, Source};
 use super::table::Grid;
-use super::thumbs::Art;
+use super::thumbs::{Art, LATER};
 use super::App;
 use crate::helper::{Ask, Role, Tell, Words};
 use crate::sys::fmt::{self, Ticks};
@@ -173,6 +173,9 @@ pub struct View {
     pub size: u64,
     pub to: u64,
     check_at: f64,
+    /// When something that couldn't be shown is tried again, and how often it was.
+    again: Option<f64>,
+    tries: usize,
     pub born: f64,
 }
 
@@ -271,8 +274,9 @@ impl Look {
     pub fn next_due(&self) -> Option<f64> {
         let grown = self.now.as_ref().filter(|v| v.follow && matches!(v.body, Body::Text(_))).map(|v| v.check_at);
         let better = self.now.as_ref().and_then(|v| v.ask_at);
+        let again = self.now.as_ref().and_then(|v| v.again);
         let swap = self.next.as_ref().map(|v| v.born + KEEP);
-        self.due.into_iter().chain(grown).chain(better).chain(swap).min_by(f64::total_cmp)
+        self.due.into_iter().chain(grown).chain(better).chain(again).chain(swap).min_by(f64::total_cmp)
     }
 }
 
@@ -311,8 +315,16 @@ impl View {
             stick: false,
             to: 0,
             check_at: 0.0,
+            again: None,
+            tries: 0,
             born: now,
         }
+    }
+
+    /// It couldn't be shown, which may only be because someone is still busy with the file.
+    fn try_later(&mut self, now: f64) {
+        self.again = LATER.get(self.tries).map(|w| now + w);
+        self.tries += 1;
     }
 
     /// Whether there is something in it that only fits on a screen when it is zoomed out.
@@ -445,7 +457,38 @@ impl App {
         if self.look.next.as_ref().is_some_and(|n| !matches!(n.body, Body::Loading) || now - n.born >= KEEP || self.look.now.is_none()) {
             self.swap_look();
         }
+        if let Some(v) = self.look.now.as_mut().filter(|v| v.again.is_some_and(|t| t <= now)) {
+            (v.again, v.asked) = (None, (0, 0, 0));
+            let run = v.run;
+            self.begin_look(run, false);
+        }
         self.look_grown(now);
+    }
+
+    /// The one file that is looked at, to be asked for before it gets another name.
+    pub fn looked_file(&self) -> Option<Subject> {
+        self.look.now.as_ref().and_then(|_| self.looked_at()).map(|_| self.subject())
+    }
+
+    /// The file that is looked at has another name now. It is still the same file, so what is shown
+    /// of it stays, unless the name says that it is something else.
+    pub fn look_renamed(&mut self, was: Option<Subject>) {
+        let (Some(was), is, key) = (was, self.subject(), self.look_key_now()) else { return };
+        let same = is.kind == was.kind && is.ext().eq_ignore_ascii_case(was.ext());
+        let Some(v) = self.look.now.as_mut().filter(|v| same && v.of.key == was.key && v.of.stamp == was.stamp) else { return };
+        if let (Some(a), Some(b)) = (was.disk(), is.disk()) {
+            if v.file.as_deref() == Some(a) {
+                v.file = Some(b.to_path_buf());
+            }
+        }
+        v.of = Subject { far: v.of.far, ..is };
+        self.look.key = key;
+    }
+
+    /// What couldn't be shown gets another try, because something about it is different now.
+    pub fn look_again(&mut self) {
+        let now = self.ui.now;
+        self.look.now.iter_mut().filter(|v| matches!(v.body, Body::Failed(_))).for_each(|v| v.again = Some(now));
     }
 
     fn swap_look(&mut self) {
@@ -479,6 +522,11 @@ impl App {
 
     fn load_look(&mut self, now: f64) {
         let of = self.subject();
+        if of.disk().is_some_and(|p| self.names_to_come.iter().any(|n| n == p)) {
+            // The file is only just getting this name.
+            self.look.due = Some(now + 0.03);
+            return;
+        }
         let waiting = self.look.next.take();
         self.put_down(waiting);
         self.look.runs += 1;
@@ -552,7 +600,7 @@ impl App {
 
     /// Gets a copy of something that isn't on this PC, for as long as it is looked at.
     fn look_fetch(&mut self, run: u32, inner: Inner) {
-        let dir = copies::open_dir().join(format!("look-{run}"));
+        let dir = copies::open_dir().join(format!("look-{run}-{}", self.id()));
         let made = std::fs::create_dir_all(&dir);
         let Some(v) = self.look.view(run) else { return };
         if let Err(e) = made {
@@ -679,7 +727,7 @@ impl App {
     }
 
     fn picture_came(&mut self, run: u32, asked: (u32, u32, u32), tell: Tell, blob: Vec<u8>) {
-        let (dark, side) = (self.ui.t.dark, (9.0 * self.ui.c.scale) as usize);
+        let (dark, side, now) = (self.ui.t.dark, (9.0 * self.ui.c.scale) as usize, self.ui.now);
         let Some(v) = self.look.view(run) else { return };
         v.picture = None;
         match tell {
@@ -701,9 +749,12 @@ impl App {
             }
             // Nothing larger to be had, so the one that is there has to do.
             _ if matches!(v.body, Body::Picture(_)) => {}
-            _ => {
+            tell => {
                 v.other = Some(How::Hex);
                 v.body = Body::Plain;
+                if matches!(tell, Tell::NoPicture { later: true }) {
+                    v.try_later(now);
+                }
             }
         }
     }
@@ -751,7 +802,7 @@ impl App {
     }
 
     fn words_came(&mut self, run: u32, tell: Tell, blob: Vec<u8>, more: bool) {
-        let wrap = self.look.wrap;
+        let (wrap, now) = (self.look.wrap, self.ui.now);
         let Some(v) = self.look.view(run) else { return };
         v.reading = None;
         let pictured = way(v.of.kind, &v.of.name) == Way::Picture;
@@ -792,7 +843,10 @@ impl App {
             Words::Nothing if v.asked == (0, 0, 0) && v.how == How::Auto => self.look_picture(run),
             Words::Nothing => (v.body, v.other) = (Body::Plain, r.other),
             Words::Wrong(_) if more => {}
-            Words::Wrong(e) => v.body = Body::Failed(e),
+            Words::Wrong(e) => {
+                v.body = Body::Failed(e);
+                v.try_later(now);
+            }
         }
     }
 
@@ -998,7 +1052,9 @@ fn inside(l: Listing, all: &[archive::Entry], inner: &str) -> Inside {
 
 #[cfg(test)]
 mod tests {
+    use super::super::stage::Stage;
     use super::*;
+    use crate::cmd::Cmd;
     use crate::sys::kind;
 
     #[test]
@@ -1021,6 +1077,52 @@ mod tests {
         ] {
             assert_eq!(of(name), want, "{name}");
         }
+    }
+
+    #[test]
+    fn a_new_name_keeps_the_preview() {
+        let mut s = Stage::new("new-name", &["a.txt", "b.txt"]);
+        let enter = crate::cmd::Key::parse("Enter").unwrap();
+        let view = |s: &Stage| s.0.look.now.as_ref().map(|v| (v.run, v.of.name.clone(), v.file.clone())).unwrap();
+        s.0.cfg.preview = true;
+        s.0.here_mut().pick_only(0);
+        s.until(|a| a.look.now.as_ref().is_some_and(|v| v.of.name == "a.txt" && !matches!(v.body, Body::Loading)));
+        let (run, ..) = view(&s);
+        s.0.run(Cmd::Rename);
+        s.0.typed('z');
+        s.0.key(enter);
+        assert_eq!(view(&s), (run, "z.txt".into(), Some(s.1.join("z.txt"))), "shown at once");
+        s.settle();
+        assert_eq!(view(&s), (run, "z.txt".into(), Some(s.1.join("z.txt"))), "and not read again");
+        assert!(s.0.names_to_come.is_empty() && s.1.join("z.txt").is_file());
+        // The same with another ending is something else.
+        s.0.run(Cmd::Rename);
+        s.0.key(crate::cmd::Key::parse("Ctrl+A").unwrap());
+        "z.md".chars().for_each(|c| s.0.typed(c));
+        s.0.key(enter);
+        s.settle();
+        assert!(view(&s).0 != run && view(&s).1 == "z.md", "{:?}", view(&s));
+    }
+
+    #[test]
+    fn what_could_not_be_shown_is_tried_again() {
+        let mut s = Stage::new("try-again", &["a.txt"]);
+        s.0.cfg.preview = true;
+        s.0.here_mut().pick_only(0);
+        // Nobody reads files in tests, so this fails.
+        s.until(|a| a.look.now.as_ref().is_some_and(|v| matches!(v.body, Body::Failed(_))));
+        let now = s.0.ui.now;
+        let v = s.0.look.now.as_mut().unwrap();
+        for wait in LATER {
+            v.try_later(now);
+            assert_eq!(v.again, Some(now + wait));
+        }
+        v.try_later(now);
+        assert_eq!(v.again, None, "it was tried often enough");
+        s.0.look_again();
+        assert_eq!(s.0.look.next_due(), Some(now));
+        s.frame();
+        assert!(s.0.look.now.as_ref().unwrap().reading.is_some(), "it is being read once more");
     }
 
     #[test]

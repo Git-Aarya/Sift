@@ -356,6 +356,7 @@ impl App {
                 app.follow_inside(&file, names);
             }
             app.zip_changed(&file, if fine { &new } else { &[] });
+            app.look_again();
             if fine {
                 then(app);
             }
@@ -485,14 +486,14 @@ impl App {
         let Some(p) = self.pane_by_id(pane) else { return };
         if let Place::Archive { file, inner } = p.place.clone() {
             let name = p.list.name(row).into_owned();
-            p.list.rename(row, &new);
+            self.rename_row(pane, row, &new);
             return self.rename_inside(file, &inner, vec![(name, new)]);
         }
         let (Place::Cloud { account, .. }, Some(item)) = (p.place.clone(), p.list.remote.get(row).cloned()) else { return };
-        // It shows at once, and the list is read again when it is done.
-        p.list.rename(row, &new);
-        let id = account.clone();
         let place = p.place.clone();
+        // It shows at once, and the list is read again when it is done.
+        self.rename_row(pane, row, &new);
+        let id = account.clone();
         self.on_account(
             &account,
             move |p| p.rename(&item, &new, &Cancel::new()),
@@ -506,6 +507,7 @@ impl App {
                     Err(e) => app.warn(e.to_string()),
                 }
                 app.account_changed(&id);
+                app.look_again();
             },
         );
     }
