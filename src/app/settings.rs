@@ -145,6 +145,7 @@ impl App {
 
     fn settings_automation(&mut self) {
         self.settings_scripts();
+        self.settings_tidy();
     }
 
     /// Changes a setting and saves it.
@@ -291,7 +292,7 @@ impl App {
 
     fn export_settings(&mut self, dir: &Path) {
         // Where someone has been and who they are stays here.
-        let c = Config { scripts: Vec::new(), commands: Vec::new(), renames: Vec::new(), recent: Vec::new(), sent: Vec::new(), visits: Default::default(), launches: Default::default(), accounts: Vec::new(), tabs: Vec::new(), window: Default::default(), ..self.cfg.clone() };
+        let c = Config { scripts: Vec::new(), commands: Vec::new(), renames: Vec::new(), tidy: Vec::new(), put_away: Vec::new(), recent: Vec::new(), sent: Vec::new(), visits: Default::default(), launches: Default::default(), accounts: Vec::new(), tabs: Vec::new(), window: Default::default(), ..self.cfg.clone() };
         let to = fileops::free_name(&dir.join("Sift settings.json"));
         match c.save(&to) {
             Ok(()) => {
@@ -313,6 +314,9 @@ impl App {
             scripts: old.scripts.clone(),
             commands: old.commands.clone(),
             renames: old.renames.clone(),
+            tidy: old.tidy.clone(),
+            tidy_by: old.tidy_by.clone(),
+            put_away: old.put_away.clone(),
             recent: old.recent.clone(),
             sent: old.sent.clone(),
             visits: old.visits.clone(),
@@ -341,6 +345,7 @@ impl App {
         self.restyle();
         self.views_changed();
         self.reload_all();
+        self.keeper.again(self.ui.now);
         self.changed();
     }
 
@@ -613,6 +618,9 @@ fn kept(old: &Config, new: Config) -> Config {
         scripts: old.scripts,
         commands: old.commands,
         renames: old.renames,
+        tidy: old.tidy,
+        tidy_by: old.tidy_by,
+        put_away: old.put_away,
         visits: old.visits,
         launches: old.launches,
         recent: old.recent,
