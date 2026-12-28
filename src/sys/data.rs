@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
@@ -212,7 +213,21 @@ fn parse_hdrop(b: &[u8]) -> Vec<PathBuf> {
     }
     let n = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize;
     let names = b.get(n(0)..).unwrap_or_default();
-    let wide: Vec<u16> = if n(16) != 0 { wide_of(names) } else { names.iter().map(|c| *c as u16).collect() };
+    let wide: Vec<u16> = if n(16) != 0 {
+        wide_of(names)
+    } else if names.is_empty() {
+        Vec::new()
+    } else {
+        // ANSI CF_HDROP uses the active system code page, not Latin-1.
+        let need = unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), names, None) };
+        if need <= 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0u16; need as usize];
+        let got = unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), names, Some(&mut out)) };
+        out.truncate(got.max(0) as usize);
+        out
+    };
     wide.split(|c| *c == 0).take_while(|s| !s.is_empty()).map(|s| PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(s))).collect()
 }
 
@@ -284,33 +299,59 @@ unsafe fn dib_to_png(b: &[u8]) -> Option<Vec<u8>> {
     if b.len() < 40 {
         return None;
     }
-    let n = |i: usize| i32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-    let (head, w, h) = (n(0) as usize, n(4), n(8));
-    let (bits, packed, used) = (n(14) >> 16 & 0xffff, n(16), n(32) as usize);
-    let bits = if bits == 0 { u16::from_le_bytes([b[14], b[15]]) as i32 } else { bits };
-    if w <= 0 || h == 0 || w > 32_000 || h.abs() > 32_000 || head < 40 {
+    let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+    let i32_at = |i: usize| i32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+    let (head, w, h) = (u32_at(0) as usize, i32_at(4), i32_at(8));
+    let bits = u16::from_le_bytes([b[14], b[15]]) as u32;
+    let (packed, used) = (u32_at(16), u32_at(32));
+    if w <= 0 || h == 0 || w > 32_000 || h.unsigned_abs() > 32_000 || head < 40 {
         return None;
     }
-    // After the header come masks for the channels, or a table of colours.
-    let masks = if head == 40 && packed == 3 { 12 } else { 0 };
-    let colors = if bits <= 8 { (if used == 0 { 1 << bits } else { used }) * 4 } else { 0 };
-    let data = b.get(head + masks + colors..)?;
+    // After a 40-byte BI_BITFIELDS header come three channel masks; indexed formats have a palette.
+    let masks: usize = if head == 40 && packed == 3 { 12 } else { 0 };
+    let colors: usize = if bits <= 8 {
+        if bits == 0 {
+            return None;
+        }
+        let count = if used == 0 { 1usize << bits } else { (used as usize).min(256) };
+        count.checked_mul(4)?
+    } else {
+        0
+    };
+    let offset = head.checked_add(masks)?.checked_add(colors)?;
+    let data = b.get(offset..)?;
     let rows = h.unsigned_abs();
+    // Uncompressed DIBs (BI_RGB and BI_BITFIELDS) must hold all 4-byte-padded scanlines.
+    if packed == 0 || packed == 3 {
+        if bits == 0 || bits > 32 {
+            return None;
+        }
+        let stride = (w as u64).checked_mul(bits as u64)?.checked_add(31)? / 32 * 4;
+        let need = stride.checked_mul(rows as u64)?;
+        if (data.len() as u64) < need {
+            return None;
+        }
+    }
     let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: -(rows as i32), biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
     let dc = CreateCompatibleDC(None);
+    if dc.is_invalid() {
+        return None;
+    }
     let mut px: *mut core::ffi::c_void = std::ptr::null_mut();
-    let bmp = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut px, None, 0).ok()?;
-    let old = SelectObject(dc, bmp.into());
-    let done = SetDIBitsToDevice(dc, 0, 0, w as u32, rows, 0, 0, 0, rows, data.as_ptr() as *const _, b.as_ptr() as *const _, DIB_RGB_COLORS);
-    let _ = GdiFlush();
-    let out = (done != 0).then(|| {
-        let px: Vec<u32> = std::slice::from_raw_parts(px as *const u32, w as usize * rows as usize).iter().map(|p| p | 0xff00_0000).collect();
-        png::encode(w as u32, rows, &px).ok()
+    let out = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut px, None, 0).ok().and_then(|bmp| {
+        let old = SelectObject(dc, bmp.into());
+        let done = SetDIBitsToDevice(dc, 0, 0, w as u32, rows, 0, 0, 0, rows, data.as_ptr() as *const _, b.as_ptr() as *const _, DIB_RGB_COLORS);
+        let _ = GdiFlush();
+        let encoded = (done != 0).then(|| {
+            let px: Vec<u32> = std::slice::from_raw_parts(px as *const u32, w as usize * rows as usize).iter().map(|p| p | 0xff00_0000).collect();
+            png::encode(w as u32, rows, &px).ok()
+        });
+        SelectObject(dc, old);
+        let _ = DeleteObject(bmp.into());
+        encoded.flatten()
     });
-    SelectObject(dc, old);
-    let _ = DeleteObject(bmp.into());
     let _ = DeleteDC(dc);
-    out.flatten()
+    out
 }
 
 /// A name for text that was pasted into a folder, chosen by what it looks like.
@@ -413,6 +454,62 @@ mod tests {
         let png = unsafe { dib_to_png(&b) }.expect("a picture");
         assert!(png.starts_with(b"\x89PNG"));
         assert!(unsafe { dib_to_png(&b[..30]) }.is_none());
+        assert!(unsafe { dib_to_png(&b[..b.len() - 1]) }.is_none());
+    }
+
+    #[test]
+    fn bitfields_dib_decodes_all_four_pixels_and_rejects_truncated() {
+        use std::io::Read;
+        // 2x2 bottom-up 32-bit BI_BITFIELDS DIB with 40-byte header and RGB masks.
+        let mut b = Vec::new();
+        b.extend(40u32.to_le_bytes()); // biSize
+        b.extend(2i32.to_le_bytes()); // biWidth
+        b.extend(2i32.to_le_bytes()); // biHeight (bottom-up)
+        b.extend(1u16.to_le_bytes()); // biPlanes
+        b.extend(32u16.to_le_bytes()); // biBitCount
+        b.extend(3u32.to_le_bytes()); // biCompression = BI_BITFIELDS
+        b.extend([0u8; 20]); // rest of BITMAPINFOHEADER
+        for mask in [0x00ff_0000u32, 0x0000_ff00, 0x0000_00ff] {
+            b.extend(mask.to_le_bytes());
+        }
+        // Bottom row (y=1): blue, yellow; top row (y=0): red, green.
+        for px in [0x0000_00ffu32, 0x00ff_ff00, 0x00ff_0000, 0x0000_ff00] {
+            b.extend(px.to_le_bytes());
+        }
+        assert!(unsafe { dib_to_png(&b[..b.len() - 1]) }.is_none());
+        let png = unsafe { dib_to_png(&b) }.expect("valid BI_BITFIELDS DIB");
+        // Extract the IDAT chunk and undo the Up PNG filter to verify all four RGB pixels.
+        let mut at = 8;
+        let mut idat = Vec::new();
+        while at + 12 <= png.len() {
+            let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+            if &png[at + 4..at + 8] == b"IDAT" {
+                idat.extend_from_slice(&png[at + 8..at + 8 + len]);
+            }
+            at += 12 + len;
+        }
+        let mut raw = Vec::new();
+        flate2::read::ZlibDecoder::new(&idat[..]).read_to_end(&mut raw).unwrap();
+        assert_eq!(raw.len(), 2 * (1 + 2 * 3));
+        let mut row0 = raw[1..7].to_vec();
+        let mut row1 = raw[8..14].to_vec();
+        // png::encode writes filter type 2 (Up).
+        assert_eq!((raw[0], raw[7]), (2, 2));
+        for i in 0..6 {
+            row1[i] = row1[i].wrapping_add(row0[i]);
+        }
+        row0.extend_from_slice(&row1);
+        assert_eq!(row0, [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
+    }
+
+    #[test]
+    fn ansi_hdrop_parses_paths() {
+        let mut b = Vec::new();
+        for n in [20u32, 0, 0, 0, 0] {
+            b.extend_from_slice(&n.to_le_bytes());
+        }
+        b.extend_from_slice(b"C:\\one.txt\0C:\\two.txt\0\0");
+        assert_eq!(parse_hdrop(&b), vec![PathBuf::from("C:\\one.txt"), PathBuf::from("C:\\two.txt")]);
     }
 
     #[test]
