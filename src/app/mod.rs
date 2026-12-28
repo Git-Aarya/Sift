@@ -43,6 +43,7 @@ pub mod tidying;
 mod scripts;
 pub mod search;
 pub mod settings;
+mod sieve;
 mod sharing;
 pub mod shelf;
 pub mod side;
