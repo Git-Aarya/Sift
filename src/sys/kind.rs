@@ -85,6 +85,9 @@ impl Kind {
             "font" | "fonts" => &[Kind::Font],
             "book" | "books" | "ebook" | "ebooks" => &[Kind::Ebook],
             "data" => &[Kind::Data, Kind::Database],
+            "installer" | "installers" | "setup" => &[Kind::Installer],
+            "diskimage" | "iso" => &[Kind::DiskImage],
+            "system" => &[Kind::System],
             _ => return None,
         })
     }
