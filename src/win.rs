@@ -14,18 +14,22 @@ use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::DataExchange::{AddClipboardFormatListener, COPYDATASTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::input::{Mods, Mouse};
 use crate::app::place::Place;
-use crate::app::{Act, App};
+use crate::app::{remote, Act, App};
 use crate::cmd::Key;
 use crate::config::Config;
+use crate::sys::data::{self, Data};
+use crate::sys::drag::{self, Effect, Held, Taker};
 use crate::sys::reg;
 use crate::ui::{Cursor, Wid};
 
@@ -36,6 +40,9 @@ const WM_WAKE: u32 = WM_APP + 1;
 const OPEN_TAG: usize = 0x5349_4654;
 /// Without focus for this long, the app gives back memory it can rebuild.
 const TRIM_AFTER: f64 = 20.0;
+/// Paint while Windows runs a loop of its own: moving the window, and dragging files.
+const MOVE_TIMER: usize = 1;
+const DRAG_TIMER: usize = 2;
 
 struct Win {
     hwnd: Cell<HWND>,
@@ -54,8 +61,14 @@ struct Win {
     modal: Cell<bool>,
     left_at: Cell<Option<f64>>,
     before_full: Cell<Option<(WINDOWPLACEMENT, isize)>>,
+    /// The button on the taskbar, and the progress it shows in thousandths. Negative ones have a
+    /// meaning: nothing at all, or no telling how much.
+    taskbar: RefCell<Option<ITaskbarList3>>,
+    progress: Cell<i32>,
     quit: Cell<bool>,
 }
+
+const NO_PROGRESS: i32 = -2;
 
 thread_local! {
     static WIN: RefCell<Option<std::rc::Rc<Win>>> = const { RefCell::new(None) };
@@ -130,6 +143,8 @@ pub fn run(places: Vec<String>, new_window: bool) {
             modal: Cell::new(false),
             left_at: Cell::new(None),
             before_full: Cell::new(None),
+            taskbar: RefCell::new(None),
+            progress: Cell::new(NO_PROGRESS),
             quit: Cell::new(false),
         });
         WIN.with(|c| *c.borrow_mut() = Some(w.clone()));
@@ -146,8 +161,46 @@ pub fn run(places: Vec<String>, new_window: bool) {
         w.paint();
         cloak(hwnd, false);
         let _ = SetForegroundWindow(hwnd);
+        // The window is there. What follows isn't needed in the first moment.
+        data::OWNER.store(hwnd.0 as isize, Ordering::Relaxed);
+        let _ = AddClipboardFormatListener(hwnd);
+        let _ = drag::accept(hwnd, Drops);
         w.pump();
+        remote::clean_up(true);
         WIN.with(|c| c.borrow_mut().take());
+    }
+}
+
+/// Passes on what is dragged over the window.
+struct Drops;
+
+impl Drops {
+    fn to<R: Default>(x: i32, y: i32, f: impl FnOnce(&mut App, f32, f32) -> R) -> R {
+        let Some(w) = win() else { return R::default() };
+        let mut p = POINT { x, y };
+        unsafe {
+            let _ = ScreenToClient(w.hwnd.get(), &mut p);
+        }
+        let (x, y) = w.units(p.x, p.y);
+        w.with(|a| f(a, x, y)).unwrap_or_default()
+    }
+}
+
+impl Taker for Drops {
+    fn over(&self, paths: &[PathBuf], x: i32, y: i32, held: Held) -> Effect {
+        Self::to(x, y, |a, x, y| a.drag_over(paths, x, y, held))
+    }
+    fn left(&self) {
+        Self::to(0, 0, |a, _, _| a.drag_left())
+    }
+    fn dropped(&self, d: Data, x: i32, y: i32, held: Held) -> Effect {
+        let e = Self::to(x, y, |a, x, y| a.drag_dropped(d, x, y, held));
+        if let Some(w) = win() {
+            unsafe {
+                let _ = SetForegroundWindow(w.hwnd.get());
+            }
+        }
+        e
     }
 }
 
@@ -263,9 +316,34 @@ impl Win {
             let dc = GetDC(Some(h));
             screen.present(&mut app.ui.c, dc, self.all.replace(false));
             ReleaseDC(Some(h), dc);
+            let part = app.overall();
             drop(app);
+            self.show_progress(part);
             if restyled {
                 self.style();
+            }
+        }
+    }
+
+    /// How far along things are, on the taskbar.
+    unsafe fn show_progress(&self, part: Option<f32>) {
+        let v = match part {
+            None => NO_PROGRESS,
+            Some(v) if v < 0.0 => -1,
+            Some(v) => (v * 1000.0) as i32,
+        };
+        if self.progress.replace(v) == v {
+            return;
+        }
+        let mut bar = self.taskbar.borrow_mut();
+        if bar.is_none() {
+            *bar = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok();
+        }
+        if let Some(b) = &*bar {
+            let h = self.hwnd.get();
+            let _ = b.SetProgressState(h, if v == NO_PROGRESS { TBPF_NOPROGRESS } else if v < 0 { TBPF_INDETERMINATE } else { TBPF_NORMAL });
+            if v >= 0 {
+                let _ = b.SetProgressValue(h, v as u64, 1000);
             }
         }
     }
@@ -349,7 +427,31 @@ impl Win {
                             let _ = std::process::Command::new(exe).arg("--new-window").args(places).spawn();
                         }
                     }
-                    Act::Drag(_) => {}
+                    Act::Drag(files, right) => {
+                        // This doesn't return before the button is up, so a timer keeps painting.
+                        self.with(|a| a.giving = true);
+                        SetTimer(Some(h), DRAG_TIMER, 16, None);
+                        drag::give(&files, right, None);
+                        let _ = KillTimer(Some(h), DRAG_TIMER);
+                        self.with(|a| {
+                            a.giving = false;
+                            a.over = None;
+                            a.drop_grab();
+                        });
+                    }
+                    Act::WindowsMenu { paths, at } => {
+                        let k = self.dpi() * self.app.try_borrow().map(|a| a.cfg.zoom).unwrap_or(1.0);
+                        let mut p = POINT { x: (at.0 * k) as i32, y: (at.1 * k) as i32 };
+                        let _ = ClientToScreen(h, &mut p);
+                        self.with(|a| a.windows_menu_at(paths, p.x, p.y, mods().shift));
+                    }
+                    Act::Hide => {
+                        let _ = ShowWindow(h, SW_HIDE);
+                    }
+                    Act::Show => {
+                        let _ = ShowWindow(h, SW_SHOW);
+                        let _ = SetForegroundWindow(h);
+                    }
                 }
             }
         }
@@ -454,19 +556,24 @@ impl Win {
             WM_ENTERSIZEMOVE => {
                 // The loop above doesn't run while the window is being moved, so a timer does.
                 self.modal.set(true);
-                SetTimer(Some(h), 1, 16, None);
+                SetTimer(Some(h), MOVE_TIMER, 16, None);
                 done
             }
             WM_EXITSIZEMOVE => {
                 self.modal.set(false);
-                let _ = KillTimer(Some(h), 1);
+                let _ = KillTimer(Some(h), MOVE_TIMER);
                 self.remember_place();
                 done
             }
             WM_TIMER => {
-                if self.dirty.get() || self.app.try_borrow().is_ok_and(|a| a.ui.moving) {
+                let now = self.now();
+                if self.dirty.get() || self.app.try_borrow().is_ok_and(|a| a.ui.moving || a.next_due().is_some_and(|d| d <= now)) {
                     self.paint();
                 }
+                done
+            }
+            WM_CLIPBOARDUPDATE => {
+                self.with(|a| a.clipboard_changed());
                 done
             }
             WM_NCCALCSIZE if wp.0 != 0 => {
@@ -654,10 +761,7 @@ impl Win {
                 } else {
                     let asked = places.iter().filter_map(|p| Place::typed(p, None)).collect::<Vec<_>>();
                     self.with(|a| if asked.is_empty() { a.add_tab(vec![Place::Home], true) } else { open_all(a, asked) });
-                    if IsIconic(h).as_bool() {
-                        let _ = ShowWindow(h, SW_RESTORE);
-                    }
-                    let _ = SetForegroundWindow(h);
+                    self.come_back();
                 }
                 Some(LRESULT(1))
             }
@@ -667,12 +771,17 @@ impl Win {
                 Some(LRESULT(1))
             }
             WM_CLOSE => {
+                if self.with(|a| a.may_close()) == Some(false) {
+                    self.come_back();
+                    return done;
+                }
                 self.remember_place();
                 self.with(|a| a.save());
                 let _ = DestroyWindow(h);
                 done
             }
             WM_DESTROY => {
+                drag::release(h);
                 self.quit.set(true);
                 PostQuitMessage(0);
                 done
@@ -689,6 +798,20 @@ impl Win {
         } else if let Some(Ok(c)) = char::decode_utf16([HIGH.replace(0), u]).next() {
             self.with(|a| a.typed(c));
         }
+    }
+
+    /// Brings the window to the front, wherever it was.
+    unsafe fn come_back(&self) {
+        let h = self.hwnd.get();
+        // Someone wants to use it again, so it no longer closes by itself.
+        self.with(|a| a.close_when_done = false);
+        if !IsWindowVisible(h).as_bool() {
+            let _ = ShowWindow(h, SW_SHOW);
+        }
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(h);
     }
 
     /// Asks Windows to say when the mouse leaves.
