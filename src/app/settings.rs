@@ -225,7 +225,7 @@ impl App {
 
         self.f_head("Privacy");
         self.flag("Remember what I use", "Recent files, folders and programs, for better suggestions. It never leaves this PC.", |c| &mut c.remember, |app| app.read_home());
-        let used = !(self.cfg.recent.is_empty() && self.cfg.visits.is_empty() && self.cfg.launches.is_empty());
+        let used = !(self.cfg.recent.is_empty() && self.cfg.visits.is_empty() && self.cfg.launches.is_empty() && self.cfg.sent.is_empty());
         if used {
             self.f_button("Forget what I used so far", "Windows has a list of recent files of its own, which stays", "Forget", Button::Plain, |app| {
                 let old = app.cfg.clone();
@@ -233,11 +233,12 @@ impl App {
                     c.recent.clear();
                     c.visits.clear();
                     c.launches.clear();
+                    c.sent.clear();
                 });
                 app.read_home();
                 app.toast_with(glyph::RECENT, "Forgotten.", "Undo", move |app| {
                     let old = old.clone();
-                    app.set(|c| (c.recent, c.visits, c.launches) = (old.recent, old.visits, old.launches));
+                    app.set(|c| (c.recent, c.visits, c.launches, c.sent) = (old.recent, old.visits, old.launches, old.sent));
                     app.read_home();
                 });
             });
@@ -283,7 +284,7 @@ impl App {
 
     fn export_settings(&mut self, dir: &Path) {
         // Where someone has been and who they are stays here.
-        let c = Config { recent: Vec::new(), visits: Default::default(), launches: Default::default(), accounts: Vec::new(), tabs: Vec::new(), window: Default::default(), ..self.cfg.clone() };
+        let c = Config { recent: Vec::new(), sent: Vec::new(), visits: Default::default(), launches: Default::default(), accounts: Vec::new(), tabs: Vec::new(), window: Default::default(), ..self.cfg.clone() };
         let to = fileops::free_name(&dir.join("Sift settings.json"));
         match c.save(&to) {
             Ok(()) => {
@@ -303,6 +304,7 @@ impl App {
         let old = &self.cfg;
         let new = Config {
             recent: old.recent.clone(),
+            sent: old.sent.clone(),
             visits: old.visits.clone(),
             launches: old.launches.clone(),
             accounts: old.accounts.clone(),
@@ -582,6 +584,7 @@ fn kept(old: &Config, new: Config) -> Config {
         visits: old.visits,
         launches: old.launches,
         recent: old.recent,
+        sent: old.sent,
         accounts: old.accounts,
         google_app: old.google_app,
         microsoft_app: old.microsoft_app,

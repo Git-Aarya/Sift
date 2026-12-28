@@ -219,10 +219,9 @@ impl App {
         // Where people went and what they opened changes all the time and redraws nothing.
         let old = std::mem::replace(&mut self.cfg, new);
         let n = &mut self.cfg;
-        let looks = (&old.visits, &old.launches, &old.recent) != (&n.visits, &n.launches, &n.recent)
-            && Config { visits: n.visits.clone(), launches: n.launches.clone(), recent: n.recent.clone(), ..old.clone() } == *n;
+        let same = Config { visits: n.visits.clone(), launches: n.launches.clone(), recent: n.recent.clone(), sent: n.sent.clone(), ..old.clone() } == *n;
         self.side.stale = true;
-        if !looks {
+        if !same {
             self.keys = crate::cmd::Keymap::new(&self.cfg.keys);
             self.restyle();
             self.views_changed();

@@ -283,6 +283,8 @@ config! {
     /// The same for programs that were started from the search.
     launches: BTreeMap<String, u32> = BTreeMap::new(),
     recent: Vec<Opened> = Vec::new(),
+    /// The folders that things were moved or copied to last.
+    sent: Vec<PathBuf> = Vec::new(),
     /// Whether to remember what was opened and which folders are used most.
     remember: bool = true,
     keys: BTreeMap<String, String> = BTreeMap::new(),
@@ -422,6 +424,16 @@ impl Config {
         self.recent.retain(|r| r.path != path);
         self.recent.insert(0, Opened { path: path.into(), at: crate::sys::fmt::now() });
         self.recent.truncate(80);
+    }
+
+    /// Notes where something was moved or copied to.
+    pub fn sent_to(&mut self, dir: &Path) {
+        if !self.remember {
+            return;
+        }
+        self.sent.retain(|d| d != dir);
+        self.sent.insert(0, dir.into());
+        self.sent.truncate(8);
     }
 
     /// Notes a visit to a folder.
