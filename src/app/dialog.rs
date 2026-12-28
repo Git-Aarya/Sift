@@ -125,6 +125,10 @@ impl Dialog {
         self.other = Some((label.into(), Rc::new(f)));
         self
     }
+    #[cfg(test)]
+    pub fn is_ready(&self, app: &App) -> bool {
+        (self.ready)(app)
+    }
     pub fn cancel_says(mut self, s: &str) -> Self {
         self.cancel = s.into();
         self
@@ -223,6 +227,11 @@ impl App {
         }
         let run = d.run.clone();
         self.leave_with(run);
+    }
+
+    /// Whether there is a main button that Enter can press from anywhere.
+    pub fn takes_enter(&self) -> bool {
+        self.dialogs.last().is_some_and(|d| !d.ok.is_empty())
     }
 
     /// Closes the dialog and then does something, with its fields still readable.
