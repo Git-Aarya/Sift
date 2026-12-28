@@ -23,7 +23,7 @@ These numbers were measured on this PC. They will go up a little as more feature
 
 - [x] Tabs: open, close, reopen, duplicate, drag to reorder
 - [x] Two folders side by side in one tab (dual pane)
-- [ ] Columns view: each folder opens in the next column, as in macOS Finder (Miller columns)
+- [x] Columns view: each folder opens in the next column, as in macOS Finder (Miller columns)
 - [x] Clickable address bar that you can also type in, with suggestions
 - [x] Back, forward and up, returning to where you had scrolled
 - [x] Sidebar with pinned folders, drives, synced cloud folders and Linux (WSL) folders ★
@@ -59,7 +59,7 @@ Everything will work without a mouse. These are the defaults, and every one can 
 | Ctrl+J, Ctrl+B | Tag, add to the shelf |
 | Ctrl+U | See what's taking up space |
 | Ctrl+\`, F9 | Terminal here, open in your code editor |
-| Ctrl+1, 2, 3 | Details, tiles, grid |
+| Ctrl+1, 2, 3, 4 | Details, tiles, grid, columns |
 | Ctrl+Shift+K, Ctrl+, | Next theme, settings |
 | F1 | List of all shortcuts |
 
@@ -70,14 +70,14 @@ Everything will work without a mouse. These are the defaults, and every one can 
 
 ## Viewing files
 
-- [x] Details, tiles and grid, remembered for each folder
+- [x] Details, tiles and grid, remembered for each folder, and columns
 - [x] Sort and group by name, date, type or size
 - [x] Choose and resize columns
 - [x] Start typing to filter the folder
 - [x] Thumbnails for pictures, videos and documents
-- [ ] Quick Look with Space: pictures, PDFs, code with colours, archives, sound, video
-- [ ] Preview pane with details such as size, camera and length
-- [ ] Log files keep scrolling in the preview while a program writes to them
+- [x] Quick Look with Space: pictures, PDFs, Word and Excel files, code with colours, archives, fonts and more
+- [x] Preview pane with details such as size, camera and length, at the right or below
+- [x] Log files keep scrolling in the preview while a program writes to them
 - [ ] Folder sizes shown next to each folder
 - [ ] Git status next to files in a repository ★
 
