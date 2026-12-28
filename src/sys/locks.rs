@@ -12,7 +12,7 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::wide::{until_null, Wide};
+use super::wide::{literal, until_null, Wide};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct User {
@@ -48,9 +48,10 @@ pub fn who(paths: &[PathBuf]) -> Vec<User> {
                 found.push((pid, p.clone()));
             }
         }
-        let meta = std::fs::symlink_metadata(&p);
+        let lit = literal(&p);
+        let meta = std::fs::symlink_metadata(&lit);
         if meta.is_ok_and(|m| m.is_dir()) {
-            todo.extend(std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()));
+            todo.extend(std::fs::read_dir(&lit).into_iter().flatten().flatten().map(|e| p.join(e.file_name())));
         }
     }
     let own = std::process::id();
@@ -66,7 +67,7 @@ fn pids(p: &Path) -> Vec<u32> {
         let mut buf = vec![0usize; 64];
         loop {
             let mut io = IO_STATUS_BLOCK::default();
-            let r = NtQueryInformationFile(h, &mut io, buf.as_mut_ptr() as *mut _, (buf.len() * 8) as u32, FileProcessIdsUsingFileInformation);
+            let r = NtQueryInformationFile(h, &mut io, buf.as_mut_ptr() as *mut _, std::mem::size_of_val(buf.as_slice()) as u32, FileProcessIdsUsingFileInformation);
             if r == STATUS_INFO_LENGTH_MISMATCH && buf.len() < 1 << 16 {
                 buf.resize(buf.len() * 4, 0);
                 continue;
@@ -144,7 +145,11 @@ pub fn close(u: &User) -> bool {
         true.into()
     }
     unsafe {
-        let Some(h) = open(u, PROCESS_SYNCHRONIZE) else { return true };
+        let h = match open(u, PROCESS_SYNCHRONIZE) {
+            OpenState::Live(h) => h,
+            OpenState::Gone => return true,
+            OpenState::Denied => return false,
+        };
         let _ = EnumWindows(Some(each), LPARAM(u.pid as isize));
         let gone = WaitForSingleObject(h, 4000) == WAIT_OBJECT_0;
         let _ = CloseHandle(h);
@@ -158,7 +163,7 @@ pub fn end(u: &User) -> bool {
         return false;
     }
     unsafe {
-        let Some(h) = open(u, PROCESS_SYNCHRONIZE | PROCESS_TERMINATE) else { return false };
+        let OpenState::Live(h) = open(u, PROCESS_SYNCHRONIZE | PROCESS_TERMINATE) else { return false };
         let done = TerminateProcess(h, 1).is_ok() && WaitForSingleObject(h, 3000) == WAIT_OBJECT_0;
         let _ = CloseHandle(h);
         done
@@ -175,14 +180,26 @@ pub fn is_running(pid: u32) -> bool {
     }
 }
 
+enum OpenState {
+    Live(HANDLE),
+    Gone,
+    Denied,
+}
+
 /// The program, unless it has ended and something else has its number now.
-unsafe fn open(u: &User, access: PROCESS_ACCESS_RIGHTS) -> Option<HANDLE> {
-    let h = OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, false, u.pid).ok()?;
-    if started(h) != u.started {
-        let _ = CloseHandle(h);
-        return None;
+unsafe fn open(u: &User, access: PROCESS_ACCESS_RIGHTS) -> OpenState {
+    match OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, false, u.pid) {
+        Ok(h) => {
+            if started(h) != u.started {
+                let _ = CloseHandle(h);
+                OpenState::Gone
+            } else {
+                OpenState::Live(h)
+            }
+        }
+        Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => OpenState::Gone,
+        Err(_) => OpenState::Denied,
     }
-    Some(h)
 }
 
 #[cfg(test)]
@@ -211,8 +228,15 @@ mod tests {
         assert_eq!(user.file, dir);
         let other = User { started: user.started + 1, ..user.clone() };
         assert!(!end(&other), "a program with a different start isn't touched");
+        assert!(close(&other), "a replaced pid counts as gone");
         assert!(end(&user));
         let _ = child.wait();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn close_does_not_report_denied_process_as_gone() {
+        let sys = User { pid: 4, name: "System".into(), exe: String::new(), system: true, started: 0, file: PathBuf::new() };
+        assert!(!close(&sys));
     }
 }
