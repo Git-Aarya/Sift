@@ -73,6 +73,7 @@ pub struct Ui {
     pub f: Fonts,
     pub corner: f32,
     pub hits: Vec<Hit>,
+    pub speech: Option<Box<crate::app::voice::Speech>>,
     pub mouse: Option<(f32, f32)>,
     /// What the mouse is over, and what it was over when the button went down.
     pub hot: Wid,
@@ -123,6 +124,7 @@ impl Ui {
             f: Fonts::new(),
             corner: 10.0,
             hits: Vec::new(),
+            speech: None,
             mouse: None,
             hot: Wid::None,
             down: Wid::None,
@@ -154,6 +156,7 @@ impl Ui {
         self.again = false;
         self.wake = None;
         self.hits.clear();
+        if let Some(s) = &mut self.speech { s.clear(); }
         self.stops.clear();
         self.focus_rect = None;
         self.c.begin(w, h, scale);
@@ -253,6 +256,11 @@ impl Ui {
     }
 
     pub fn text(&mut self, s: &str, r: Rect, c: Color) -> f32 {
+        if self.speech.is_some() {
+            if let Some(hit) = self.hits.last().filter(|h| matches!(h.id, Wid::Act(_)) && h.r.contains(r.cx(), r.cy())) {
+                self.describe(hit.id, |n| { if n.name.is_empty() { n.name = s.into(); } });
+            }
+        }
         let f = self.f.body;
         self.c.text(s, r, f, Align::Left, c)
     }
@@ -317,8 +325,11 @@ impl Ui {
 
     pub fn button(&mut self, id: Wid, r: Rect, label: &str, icon: Option<char>, kind: Button, enabled: bool) {
         if enabled {
+            self.describe(id, |n| n.name = label.into());
             self.hit_with(id, r, Cursor::Arrow, None);
             self.focus_ring(id, r, 7.0);
+        } else {
+            self.disabled_button(id, r, label);
         }
         let g = if enabled { self.glow(id) } else { 0.0 };
         let t = &self.t;
@@ -348,6 +359,7 @@ impl Ui {
     }
 
     pub fn switch(&mut self, id: Wid, r: Rect, on: bool) {
+        self.describe(id, |n| { n.role = access::Role::Check; n.checked = Some(on); });
         let b = Rect::new(r.right() - 38.0, r.cy() - 10.0, 38.0, 20.0);
         self.focus_ring(id, b, 10.0);
         let v = self.ease(hash_of(&(2u8, id)), on as u8 as f32, on as u8 as f32, 0.05);
@@ -384,6 +396,11 @@ impl Ui {
     /// The text, caret and selection of a field.
     pub fn field(&mut self, id: Wid, f: &mut Field, r: Rect, hint: &str, focused: bool, style: Style) {
         self.hit_with(id, r, Cursor::Text, None);
+        self.describe(id, |n| {
+            n.role = access::Role::Edit;
+            n.name = hint.into();
+            if !f.secret { n.value = f.text.clone(); }
+        });
         self.c.push_clip(r);
         let k = self.c.scale;
         let text_c = self.t.text;

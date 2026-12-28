@@ -105,6 +105,18 @@ pub struct Palette {
     born: f64,
 }
 
+impl Palette {
+    pub(super) fn spoken_count(&self) -> Option<usize> {
+        (!self.waiting && self.ask_at.is_none() && !self.field.text.is_empty()).then_some(self.total.max(self.rows.len()))
+    }
+    pub(super) fn focus_result(&mut self, i: usize) {
+        if let Some(row) = self.rows.get(i) {
+            self.at = i;
+            self.chosen = Some(row.what.clone());
+        }
+    }
+}
+
 /// The programs on this PC, once somebody searched.
 #[derive(Default)]
 pub struct Programs {
@@ -1173,6 +1185,7 @@ impl App {
                 let id = Wid::PaletteChip(i as u8);
                 ui.hit(id, c);
                 let on = *only == p.only;
+                ui.describe(id, |n| { n.name = label.to_string(); n.selected = Some(on); });
                 if on {
                     let fill = ui.t.select;
                     ui.c.round(c, 14.0, fill);
@@ -1267,6 +1280,15 @@ impl App {
         let r = full.inset(8.0, 1.0);
         let id = Wid::PaletteRow(i as u16);
         ui.hit_with(id, r, Cursor::Arrow, None);
+        ui.describe(id, |n| {
+            n.name = row.title.clone();
+            n.value = row.note.clone();
+            n.help = row.keys.clone();
+            n.role = access::Role::Item;
+            n.selected = Some(p.at == i);
+            n.place = Some((i as u32 + 1, p.rows.len() as u32));
+        });
+        if p.at == i { ui.spoken_focus(id); }
         if p.at == i {
             let c = ui.t.select;
             ui.c.round(r, 8.0, c);

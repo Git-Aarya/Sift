@@ -298,6 +298,9 @@ impl App {
             used += self.ui.para(part, Rect::new(r.x, r.y + top + used, r.w, 0.0), f, 19.0, 12, Align::Left, c).max(if part.is_empty() { 8.0 } else { 0.0 });
         }
         self.form.at.y += used + top * 2.0;
+        if self.ui.speech.is_some() && !self.dialogs.is_empty() {
+            self.ui.spoken_text(Rect { h: used, ..r }, 0, text, None);
+        }
     }
 
     /// A text field. In dialogs its label goes above it, in the settings beside it.
@@ -322,6 +325,7 @@ impl App {
             r
         };
         self.field_in(r, name, hint);
+        if !label.is_empty() { self.ui.describe(Wid::Field(name), |n| n.name = label.into()); }
     }
     /// A text field anywhere.
     pub fn field_in(&mut self, r: Rect, name: &'static str, hint: &str) {
@@ -363,6 +367,7 @@ impl App {
         let id = self.on(f);
         self.ui.hit(id, r);
         self.ui.switch(id, r, on);
+        self.ui.describe(id, |n| { n.name = label.into(); n.help = note.into(); });
         r.cut_right(50.0);
         self.f_label(label, note, r);
     }
@@ -381,10 +386,10 @@ impl App {
         if !label.is_empty() {
             self.f_label(label, note, r);
         }
-        self.segments(b, options, &widths, at, f);
+        self.segments(b, label, options, &widths, at, f);
     }
 
-    fn segments(&mut self, b: Rect, options: &[&str], widths: &[f32], at: usize, f: impl Fn(&mut App, usize) + 'static) {
+    fn segments(&mut self, b: Rect, label: &str, options: &[&str], widths: &[f32], at: usize, f: impl Fn(&mut App, usize) + 'static) {
         let f = Rc::new(f);
         let start = self.form.next();
         let (back, edge) = (self.ui.t.field, self.ui.t.border);
@@ -406,6 +411,7 @@ impl App {
             let g = f.clone();
             let id = self.on(move |app| g(app, i));
             self.ui.hit(id, r);
+            self.ui.describe(id, |n| { n.name = format!("{label} {o}").trim().into(); n.role = access::Role::Radio; n.selected = Some(i == at); });
             if i == at {
                 self.ui.focus_ring(id, b, 8.0);
             }
@@ -440,6 +446,7 @@ impl App {
             let on = at == Some(i);
             let ui = &mut self.ui;
             ui.hit(id, r);
+            ui.describe(id, |n| { n.name = (*o).into(); n.role = access::Role::Radio; n.selected = Some(on); });
             let glow = ui.glow(id);
             let (fill, edge, ink) = if on { (ui.t.accent, Color::CLEAR, ui.t.on_accent) } else { (ui.t.field.mix(ui.t.hover, glow), ui.t.border, ui.t.text2.mix(ui.t.text, glow)) };
             ui.c.round(r, 8.0, fill);
@@ -471,10 +478,13 @@ impl App {
         if !label.is_empty() {
             self.f_label(label, note, r);
         }
+        let id = Wid::Act(self.form.next());
         self.pick_in(b, value, items);
+        if !label.is_empty() { self.ui.describe(id, |n| n.name = label.into()); }
     }
     pub fn pick_in(&mut self, b: Rect, value: &str, items: impl Fn(&App) -> Vec<Item> + 'static) {
         let id = self.on_drop_down(b, items);
+        self.ui.describe(id, |n| { n.name = value.into(); n.value = value.into(); n.expanded = Some(false); });
         self.ui.field_box(b, false);
         self.ui.hit(id, b);
         self.ui.wash(id, b, 8.0);
@@ -503,6 +513,7 @@ impl App {
         let id = self.on_slide(b, (v, 0.0), false, move |app, x, _| f(app, x));
         self.ui.focus_ring(id, b, 8.0);
         super::chrome::draw_slider(&mut self.ui, id, b, v);
+        self.ui.describe(id, |n| { n.name = label.into(); n.role = access::Role::Slider; n.value = (v * 100.0).to_string(); n.help = value.into(); });
     }
     fn on_slide(&mut self, r: Rect, at: (f32, f32), pad: bool, f: impl Fn(&mut App, f32, f32) + 'static) -> Wid {
         let id = Wid::Slide(self.form.base + self.form.slides.len() as u16);
@@ -536,6 +547,11 @@ impl App {
             let ui = &mut self.ui;
             ui.hit(id, dot.inset(-4.0, -4.0));
             let on = at == Some(i);
+            ui.describe(id, |n| {
+                n.name = if c == Color::CLEAR { "Choose a colour".into() } else { format!("{label} {}", c.to_hex()) };
+                n.role = access::Role::Radio;
+                n.selected = Some(on);
+            });
             let glow = ui.glow(id);
             if on || glow > 0.01 {
                 let ring = if on { ui.t.text } else { ui.t.text3.a(glow) };
@@ -615,6 +631,7 @@ impl App {
                 End::Switch(on) => {
                     ui.hit(id, Rect::new(b.right() - 70.0, b.y, 64.0, b.h));
                     ui.switch(id, r, *on);
+                    ui.describe(id, |n| n.name = title.clone());
                 }
                 End::Nothing => ui.focus_ring(id, b.inset(6.0, 2.0), 7.0),
                 End::Remove => {
@@ -669,6 +686,7 @@ impl App {
         self.f_label(label, note, r);
         let id = self.on(f);
         self.ui.button(id, b, button, None, kind, true);
+        self.ui.describe(id, |n| n.help = label.into());
     }
 
     /// A box to tick, for a detail that doesn't need a row of its own.
@@ -676,6 +694,7 @@ impl App {
         let r = self.f_row(32.0);
         let id = self.on(f);
         self.form.checks.push(id);
+        self.ui.describe(id, |n| { n.name = label.into(); n.checked = Some(on); n.role = access::Role::Check; });
         self.ui.hit(id, r);
         let c = self.ui.t.accent;
         let mark = Rect::new(r.x, r.y, 18.0, r.h);
@@ -718,6 +737,7 @@ impl App {
         let id = self.on(f);
         let ui = &mut self.ui;
         ui.hit(id, r);
+        ui.describe(id, |n| { n.name = title.into(); n.help = note.into(); });
         let (fill, edge) = (ui.t.field, ui.t.border);
         ui.c.round(r, 9.0, fill);
         ui.wash(id, r, 9.0);
@@ -739,6 +759,7 @@ impl App {
         let b = Rect::new(r.x, r.y, w, r.h);
         let id = self.on(f);
         self.ui.hit_with(id, b, Cursor::Hand, None);
+        self.ui.describe(id, |n| { n.name = label.into(); n.role = access::Role::Link; });
         self.ui.focus_ring(id, b, 4.0);
         let g = self.ui.glow(id);
         let c = self.ui.t.link.mix(self.ui.t.text, g * 0.5);

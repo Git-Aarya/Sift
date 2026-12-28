@@ -131,14 +131,14 @@ impl App {
                 Tell::Clash(c) => app.ask_clash(id, c),
                 Tell::Trouble { path, text, denied } => app.ask_trouble(id, path, text, denied),
                 Tell::Done(o) => {
-                    app.jobs.retain(|j| j.id != id);
+                    app.finish_job(id, !o.failed.is_empty());
                     if let Some(f) = done.take() {
                         f(app, o);
                     }
                     return false;
                 }
                 Tell::Gone => {
-                    app.jobs.retain(|j| j.id != id);
+                    app.finish_job(id, true);
                     let failed = vec![Failure { path: PathBuf::new(), text: "The part of Sift that does this stopped unexpectedly.".into(), denied: false }];
                     if let Some(f) = done.take() {
                         f(app, Outcome { failed, ..Default::default() });
@@ -173,6 +173,15 @@ impl App {
         }
     }
     pub fn end_job(&mut self, id: u32) {
+        self.finish_job(id, false);
+    }
+
+    fn finish_job(&mut self, id: u32, failed: bool) {
+        if let Some(s) = &mut self.ui.speech {
+            if let Some(job) = self.jobs.iter().find(|j| j.id == id) {
+                s.say.push(format!("{} {}", job.title, if failed { "failed" } else { "finished" }));
+            }
+        }
         self.jobs.retain(|j| j.id != id);
     }
 
@@ -376,6 +385,7 @@ impl App {
     fn toast_as(&mut self, ch: char, text: String, tint: Option<Color>, action: Option<(String, Do)>) {
         // Saying the same thing twice helps nobody.
         self.toasts.retain(|t| t.text != text);
+        if let Some(s) = &mut self.ui.speech { s.say.push(text.clone()); }
         let id = self.id();
         let secs = 3.6 + text.chars().count() as f64 * 0.03 + if action.is_some() { 2.5 } else { 0.0 };
         self.toasts.push(Toast { id, text, glyph: ch, tint, action, until: self.ui.now + secs });
@@ -417,6 +427,7 @@ impl App {
             let old = ui.c.set_fade(v);
             ui.panel(r, 11.0);
             ui.hit(Wid::Solid, r);
+            ui.spoken_text(r, t.id, &t.text, None);
             hovered |= ui.mouse.is_some_and(|(mx, my)| r.contains(mx, my));
             let (c1, mark) = (ui.t.text, t.tint.unwrap_or(ui.t.link));
             ui.c.icon(t.glyph, Rect::new(r.x + 14.0, r.y, 18.0, h), 15.0, mark);
@@ -461,6 +472,7 @@ impl App {
             let old = ui.c.set_fade(v);
             ui.panel(r, 11.0);
             ui.hit(Wid::Solid, r);
+            if ui.speech.is_some() { ui.spoken_text(r, j.id, &j.title, Some(j.part())); }
             let (c1, c3, link) = (ui.t.text, ui.t.text3, ui.t.link);
             ui.c.icon(j.glyph, Rect::new(r.x + 14.0, r.y + 11.0, 18.0, 20.0), 15.0, link);
             let mut top = Rect::new(r.x + 42.0, r.y + 11.0, w - 50.0, 20.0);

@@ -232,7 +232,7 @@ impl App {
         }
     }
 
-    fn field_of(&mut self, id: Wid) -> Option<(&mut Field, &mut gfx::Canvas)> {
+    pub(super) fn field_of(&mut self, id: Wid) -> Option<(&mut Field, &mut gfx::Canvas)> {
         let f = match id {
             Wid::SearchBox => &mut self.tabs[self.tab].pane_mut().filter,
             Wid::PathField => &mut self.path.field,
@@ -1044,7 +1044,7 @@ impl App {
         true
     }
 
-    fn field_changed(&mut self, id: Wid) {
+    pub(super) fn field_changed(&mut self, id: Wid) {
         match id {
             Wid::SearchBox => {
                 let App { tabs, tab, cfg, .. } = self;

@@ -51,6 +51,7 @@ const MOVE_TIMER: usize = 1;
 const DRAG_TIMER: usize = 2;
 
 struct Win {
+    access: std::cell::OnceCell<access::Access>,
     hwnd: Cell<HWND>,
     app: RefCell<App>,
     screen: RefCell<Screen>,
@@ -252,6 +253,7 @@ unsafe fn create(app: App, (x, y, cx, cy): (i32, i32, i32, i32), wait: bool) -> 
     };
     RegisterClassExW(&info);
     let w = std::rc::Rc::new(Win {
+        access: Default::default(),
         hwnd: Cell::new(HWND::default()),
         app: RefCell::new(app),
         screen: RefCell::new(Screen::new()),
@@ -457,13 +459,24 @@ impl Win {
             }
             self.dirty.set(false);
             let name = app.ui.t.name.clone();
+            let reader = self.access.get().filter(|a| a.wanted());
+            if reader.is_some() {
+                app.ui.speech.get_or_insert_with(Default::default);
+            } else {
+                app.ui.speech = None;
+            }
             app.frame(r.right, r.bottom, self.dpi(), self.now());
             let restyled = name != app.ui.t.name;
             let dc = GetDC(Some(h));
             screen.present(&mut app.ui.c, dc, self.all.replace(false));
             ReleaseDC(Some(h), dc);
             let (part, title) = (app.overall(), app.title());
+            let spoken = reader.and_then(|_| app.speak_frame());
             drop(app);
+            if let (Some(a), Some((snapshot, say))) = (reader, spoken) {
+                a.update(snapshot);
+                for text in say { a.say(&text); }
+            }
             self.show_progress(part);
             if *self.title.borrow() != title {
                 let _ = SetWindowTextW(h, &windows::core::HSTRING::from(&title));
@@ -699,6 +712,16 @@ impl Win {
             return None;
         }
         match m {
+            WM_GETOBJECT if lp.0 as i32 == windows::Win32::UI::Accessibility::UiaRootObjectId => {
+                if self.access.get().is_none() {
+                    let tx = self.app.try_borrow().ok()?.work.tx.clone();
+                    let _ = self.access.set(access::Access::new(h, move |id, action| {
+                        tx.send(move |app| app.spoken_action(id, action));
+                    }));
+                }
+                self.dirty.set(true);
+                self.access.get()?.answer(wp, lp)
+            }
             WM_SETTINGS => {
                 self.with(|a| a.read_settings());
                 done
@@ -1000,6 +1023,7 @@ impl Win {
                 done
             }
             WM_DESTROY => {
+                if let Some(a) = self.access.get() { a.close(); }
                 // This belongs to a part of Windows that is gone after the next line.
                 self.taskbar.borrow_mut().take();
                 drag::release(h);
@@ -1138,6 +1162,58 @@ mod tests {
             WIN.with(|c| c.borrow_mut().take());
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn reader_selects_in_hidden_window() {
+        use windows::Win32::System::Com::*;
+        use windows::Win32::UI::Accessibility::*;
+        struct Apartment;
+        impl Drop for Apartment {
+            fn drop(&mut self) { unsafe { CoUninitialize() } }
+        }
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap(); }
+        let _apt = Apartment;
+        let h = Hidden::new("reader");
+        let hwnd = h.w.hwnd.get().0 as isize;
+        let client = std::thread::spawn(move || unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let _apt = Apartment;
+            let automation: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
+            let root = automation.ElementFromHandle(HWND(hwnd as _)).unwrap();
+            let walker = automation.RawViewWalker().unwrap();
+            let start = Instant::now();
+            loop {
+                let mut next = walker.GetFirstChildElement(&root);
+                while let Ok(node) = next {
+                    if node.CurrentName().unwrap().to_string() == "Files" {
+                        let mut item = walker.GetFirstChildElement(&node).unwrap();
+                        while item.CurrentName().unwrap().to_string() != "Inner" {
+                            item = walker.GetNextSiblingElement(&item).unwrap();
+                        }
+                        item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).unwrap().Select().unwrap();
+                        return;
+                    }
+                    next = walker.GetNextSiblingElement(&node);
+                }
+                assert!(start.elapsed() < Duration::from_secs(4));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let start = Instant::now();
+        while !client.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(8));
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            h.w.paint();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        client.join().unwrap();
+        h.until(|a| a.here().is_picked(0));
     }
 
     #[test]
