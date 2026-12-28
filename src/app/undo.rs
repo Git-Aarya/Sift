@@ -2,12 +2,18 @@
 //!
 //! There are four kinds of change, and undoing one is always another of them. So redo is nothing
 //! more than undoing the undo.
+//!
+//! Hours can pass before somebody undoes something. So every file is looked at first: one that was
+//! worked on since isn't put away without asking, and one that only has the same name is left alone.
 
 use std::path::{Path, PathBuf};
 
 use fileops::bin::Binned;
+use fileops::{touched_since, Mark};
 
-use super::jobs::things;
+use super::dialog::Dialog;
+use super::jobs::{name_of, things};
+use super::ops::capital;
 use super::run::path_key;
 use super::App;
 use crate::helper::{Ask, Outcome};
@@ -25,35 +31,115 @@ pub enum Change {
     Renamed(Vec<(PathBuf, PathBuf)>),
 }
 
+impl Change {
+    fn len(&self) -> usize {
+        match self {
+            Change::New(v) => v.len(),
+            Change::Gone(v) => v.len(),
+            Change::Moved(v) | Change::Renamed(v) => v.len(),
+        }
+    }
+    /// Where its files are now, unless they are gone.
+    fn files(&self) -> Vec<PathBuf> {
+        match self {
+            Change::New(v) => v.clone(),
+            Change::Gone(_) => Vec::new(),
+            Change::Moved(v) | Change::Renamed(v) => v.iter().map(|p| p.1.clone()).collect(),
+        }
+    }
+    /// The same change with only some of its files.
+    fn only(&self, keep: impl Fn(usize) -> bool) -> Change {
+        fn some<T: Clone>(v: &[T], keep: impl Fn(usize) -> bool) -> Vec<T> {
+            v.iter().enumerate().filter(|(i, _)| keep(*i)).map(|(_, x)| x.clone()).collect()
+        }
+        match self {
+            Change::New(v) => Change::New(some(v, keep)),
+            Change::Gone(v) => Change::Gone(some(v, keep)),
+            Change::Moved(v) => Change::Moved(some(v, keep)),
+            Change::Renamed(v) => Change::Renamed(some(v, keep)),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Past {
     /// "copying 3 items", to go after "Undo".
     pub what: String,
     pub change: Change,
+    id: u32,
+    /// When it was done, and what the files were like right after. Those come a moment later, and
+    /// only for so many files.
+    at: u64,
+    marks: Vec<Option<Mark>>,
+}
+
+/// What became of the files of a change since then, by their position in it.
+#[derive(Default, Debug, PartialEq)]
+struct Since {
+    /// Gone, or another file has that name now.
+    strange: Vec<usize>,
+    /// Somebody worked on these, with the file inside that shows it for a folder.
+    changed: Vec<(usize, PathBuf)>,
 }
 
 const MOST: usize = 60;
+/// Looking at more files than this again isn't worth the time and memory.
+const MOST_MARKS: usize = 20_000;
+
+fn since(p: &Past) -> Since {
+    let mut out = Since::default();
+    let new = matches!(p.change, Change::New(_));
+    for (i, f) in p.change.files().iter().enumerate() {
+        let (was, is) = (p.marks.get(i).copied().flatten(), Mark::of(f));
+        match (was, is) {
+            (_, Err(fileops::Error::NotFound)) => out.strange.push(i),
+            (Some(a), Ok(b)) if !a.is_same(&b) => out.strange.push(i),
+            // Moving something back doesn't hurt what is in it.
+            _ if !new => {}
+            (Some(a), Ok(b)) if !f.is_dir() => {
+                if !a.is_untouched(&b) {
+                    out.changed.push((i, f.clone()));
+                }
+            }
+            _ => out.changed.extend(touched_since(f, p.at, &Default::default()).map(|t| (i, t))),
+        }
+    }
+    out
+}
 
 impl App {
     /// Remembers a change so that it can be undone.
     pub fn did(&mut self, what: impl Into<String>, change: Change) {
-        let empty = match &change {
-            Change::New(v) => v.is_empty(),
-            Change::Gone(v) => v.is_empty(),
-            Change::Moved(v) | Change::Renamed(v) => v.is_empty(),
-        };
-        if empty {
+        if change.len() == 0 {
             return;
         }
+        self.redo.clear();
+        let past = self.past(what.into(), change);
+        self.undo.push(past);
+        if self.undo.len() > MOST {
+            self.undo.remove(0);
+        }
+    }
+
+    /// Takes down a change, and what its files are like now.
+    fn past(&mut self, what: String, change: Change) -> Past {
         if let Change::Moved(v) | Change::Renamed(v) = &change {
             let v = v.clone();
             self.follow(&v);
         }
-        self.redo.clear();
-        self.undo.push(Past { what: what.into(), change });
-        if self.undo.len() > MOST {
-            self.undo.remove(0);
+        let (id, mut files) = (self.id(), change.files());
+        files.truncate(MOST_MARKS);
+        if !files.is_empty() {
+            self.work.maybe(
+                move || Some(files.iter().map(|f| Mark::of(f).ok()).collect::<Vec<_>>()),
+                move |app, marks| {
+                    if let Some(p) = app.undo.iter_mut().chain(&mut app.redo).find(|p| p.id == id) {
+                        p.marks = marks;
+                    }
+                },
+            );
         }
+        Past { what, change, id, at: fileops::now(), marks: Vec::new() }
     }
 
     pub fn undo_label(&self) -> Option<String> {
@@ -75,33 +161,74 @@ impl App {
     }
 
     fn reverted(&mut self, what: String, change: Change, redo: bool) {
-        let empty = matches!(&change, Change::New(v) if v.is_empty()) || matches!(&change, Change::Gone(v) if v.is_empty()) || matches!(&change, Change::Moved(v) | Change::Renamed(v) if v.is_empty());
-        if empty {
+        if change.len() == 0 {
             return;
         }
-        if let Change::Moved(v) | Change::Renamed(v) = &change {
-            let v = v.clone();
-            self.follow(&v);
-        }
-        let paths: Vec<PathBuf> = match &change {
-            Change::New(v) => v.clone(),
-            Change::Moved(v) | Change::Renamed(v) => v.iter().map(|p| p.1.clone()).collect(),
-            Change::Gone(_) => Vec::new(),
-        };
-        self.want_paths(&paths);
+        self.want_paths(&change.files());
         self.toast(if redo { glyph::REDO } else { glyph::UNDO }, format!("{} {what}", if redo { "Did again:" } else { "Undid" }));
-        let past = Past { what, change };
+        let past = self.past(what, change);
+        self.put_back(past, !redo);
+    }
+
+    /// Puts something on one of the two lists, so that it is what comes next there.
+    fn put_back(&mut self, p: Past, redo: bool) {
         if redo {
-            self.undo.push(past);
+            self.redo.push(p);
         } else {
-            self.redo.push(past);
+            self.undo.push(p);
         }
     }
 
+    /// Looks at the files first.
     fn revert(&mut self, p: Past, redo: bool) {
-        let what = p.what;
+        if matches!(p.change, Change::Gone(_)) {
+            return self.revert_now(p.what, p.change, redo);
+        }
+        self.work.run(
+            move || {
+                let s = since(&p);
+                (p, s)
+            },
+            move |app, (p, s)| app.revert_after(p, s, redo),
+        );
+    }
+
+    fn revert_after(&mut self, p: Past, s: Since, redo: bool) {
+        let files = p.change.files();
+        let all = |v: &[usize]| things(&v.iter().filter_map(|&i| files.get(i).cloned()).collect::<Vec<_>>());
+        if !s.strange.is_empty() {
+            let one = s.strange.len() == 1;
+            self.warn(format!("{} {} there any more, so {} left alone", capital(&all(&s.strange)), if one { "isn\u{2019}t" } else { "aren\u{2019}t" }, if one { "it was" } else { "they were" }));
+        }
+        let left = p.change.only(|i| !s.strange.contains(&i));
+        if left.len() == 0 {
+            return;
+        }
+        let Some((first, inside)) = s.changed.first() else { return self.revert_now(p.what, left, redo) };
+        let place = files.get(*first).cloned().unwrap_or_default();
+        let name = if *inside == place { format!("\u{201c}{}\u{201d}", name_of(&place)) } else { format!("\u{201c}{}\u{201d} in \u{201c}{}\u{201d}", name_of(inside), name_of(&place)) };
+        let text = match s.changed.len() {
+            1 => format!("{name} was changed or added since then. Undoing moves it to the Recycle Bin, with everything that was done to it."),
+            n => format!("{n} of these were changed since then, for example {name}. Undoing moves them to the Recycle Bin, with everything that was done to them."),
+        };
+        let others = p.change.only(|i| !s.strange.contains(&i) && s.changed.iter().all(|c| c.0 != i));
+        let mut d = Dialog::new(format!("Undo {}?", p.what), glyph::UNDO, move |app| {
+            app.f_note(&text);
+            app.f_gap(4.0);
+        });
+        let what = p.what.clone();
+        if others.len() > 0 {
+            let what = what.clone();
+            d = d.other("Only the others", move |app| app.revert_now(what.clone(), others.clone(), redo));
+        }
+        // Nothing has happened yet, so it is still there to be undone.
+        d = d.dismissed(move |app| app.put_back(p.clone(), redo));
+        self.queue_dialog(d.ok("Move to the Recycle Bin", move |app| app.revert_now(what.clone(), left.clone(), redo)));
+    }
+
+    fn revert_now(&mut self, what: String, change: Change, redo: bool) {
         let say = if redo { "Doing it again" } else { "Undoing" };
-        match p.change {
+        match change {
             Change::New(paths) => {
                 self.start(say, glyph::UNDO, Ask::Bin(paths.clone()), move |app, o: Outcome| {
                     if o.no_bin && o.binned.is_empty() {
@@ -208,6 +335,44 @@ fn rekey<V>(map: &mut std::collections::BTreeMap<String, V>, new: &dyn Fn(&str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_are_looked_at_before_undoing() {
+        let dir = std::env::temp_dir().join(format!("undo-{}", std::process::id()));
+        for d in ["a", "b", "c"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let f = |n: &str| dir.join(n);
+        for n in ["same.txt", "edited.txt", "replaced.txt", "deleted.txt", "a/x.txt", "b/x.txt"] {
+            std::fs::write(f(n), n).unwrap();
+        }
+        let all: Vec<PathBuf> = ["same.txt", "edited.txt", "replaced.txt", "deleted.txt", "a", "b", "c"].iter().map(|n| f(n)).collect();
+        let marks: Vec<Option<Mark>> = all.iter().map(|p| Mark::of(p).ok()).collect();
+        let mut p = Past { what: "copying".into(), change: Change::New(all.clone()), id: 1, at: fileops::now(), marks };
+        assert_eq!(since(&p), Since::default());
+
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        std::fs::write(f("edited.txt"), "more in it").unwrap();
+        // Another file that only has the name of the old one. For some seconds Windows would take it
+        // for the same one, as programs save like this too.
+        std::fs::rename(f("replaced.txt"), f("moved away.txt")).unwrap();
+        std::fs::write(f("replaced.txt"), "another").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        let open = std::fs::File::options().write(true).open(f("replaced.txt")).unwrap();
+        open.set_times(std::os::windows::fs::FileTimesExt::set_created(std::fs::FileTimes::new(), later)).unwrap();
+        drop(open);
+        std::fs::remove_file(f("deleted.txt")).unwrap();
+        std::fs::write(f("b/added.txt"), "added").unwrap();
+        let s = since(&p);
+        assert_eq!(s.strange, [2, 3]);
+        assert_eq!(s.changed, [(1, f("edited.txt")), (5, f("b/added.txt"))]);
+
+        // What was only moved can go back with its changes.
+        p.change = Change::Moved(all.iter().map(|x| (f("elsewhere"), x.clone())).collect());
+        assert_eq!(since(&p), Since { strange: vec![2, 3], changed: Vec::new() });
+        assert_eq!(p.change.only(|i| i == 4).files(), [f("a")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn what_belongs_to_a_file_moves_with_it() {
