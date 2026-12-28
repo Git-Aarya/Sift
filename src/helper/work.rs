@@ -13,6 +13,7 @@ use windows::Win32::Security::Cryptography::*;
 use windows::Win32::System::Threading::*;
 
 use super::{read, Ask, Failure, Out, Outcome, Tell, Why};
+use crate::sys::turn::Turn;
 use crate::sys::{list, wide};
 
 /// One running job, and what the window has said about it.
@@ -167,6 +168,18 @@ impl From<fileops::Report> for Outcome {
 }
 
 fn job(l: &Live, ask: Ask) -> Outcome {
+    // Every change writes the whole ZIP file anew, so two at once would lose what one of them did.
+    let _turn = match &ask {
+        Ask::AddToZip { archive, .. } | Ask::ChangeZip { archive, .. } => {
+            let path = archive.canonicalize().unwrap_or_else(|_| archive.clone());
+            let turn = Turn::wait("changes ZIP", &path, || l.go_on());
+            if turn.is_none() && !l.go_on() {
+                return Outcome { stopped: true, ..Default::default() };
+            }
+            turn
+        }
+        _ => None,
+    };
     match ask {
         Ask::Copy { from, to } => fileops::copy(&from, &to, l).into(),
         Ask::Move { from, to } => fileops::move_into(&from, &to, l).into(),
