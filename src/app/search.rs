@@ -1,0 +1,238 @@
+//! Finding files: keeping the index of everything on this PC fresh, and looking through drives it
+//! doesn't cover.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use connect::{Cancel, Item};
+use gfx::FxMap;
+
+use super::load::index_dir;
+use super::place::Place;
+use super::App;
+use crate::helper::{Ask, Role, Tell};
+use crate::sys::drives::DriveKind;
+use crate::sys::fmt;
+use crate::sys::list::{self, Listing, Meta, CLOUD_ONLY, DIRECTORY};
+
+/// The state of the index, as far as the window needs to know.
+#[derive(Default)]
+pub struct Indexer {
+    /// An update is running.
+    busy: bool,
+    /// When the last one ended, and when the next one is due, on the app's clock.
+    ended: Option<f64>,
+    pub next: Option<f64>,
+    /// How much the running one has read. Above zero only while everything is read for the first
+    /// time or again.
+    pub seen: u64,
+}
+
+/// How long results count as up to date.
+const FRESH: f64 = 12.0;
+/// How long to wait between updates while nobody searches.
+const EVERY: f64 = 600.0;
+
+impl Indexer {
+    pub fn is_fresh(&self, now: f64) -> bool {
+        self.ended.is_some_and(|t| now - t < FRESH)
+    }
+}
+
+impl App {
+    /// Whether the index covers the drive a folder is on.
+    pub fn is_indexed(&self, p: &Path) -> bool {
+        let own = &self.cfg.index_drives;
+        self.world.drive_of(p).is_some_and(|d| d.kind == DriveKind::Fixed && (own.is_empty() || own.iter().any(|o| d.root == Path::new(o))))
+    }
+
+    /// Brings the index up to date in the background. Lists that depend on it are read again
+    /// once it is done.
+    pub fn update_index(&mut self) {
+        if self.index.busy {
+            return;
+        }
+        // Without a window, only where a test has given it a folder of its own.
+        let allowed = !self.headless || std::env::var_os("SIFT_HOME").is_some();
+        let own = &self.cfg.index_drives;
+        let drives: Vec<PathBuf> = if own.is_empty() { self.world.drives.iter().filter(|d| d.kind == DriveKind::Fixed).map(|d| d.root.clone()).collect() } else { own.iter().map(PathBuf::from).collect() };
+        if drives.is_empty() || !allowed {
+            return self.index_done();
+        }
+        self.index.busy = true;
+        self.index.seen = 0;
+        let skip = self.cfg.index_skip.iter().map(PathBuf::from).collect();
+        // Someone who is looking at a search is waiting for this.
+        let fresh = self.tabs[self.tab].panes.iter().any(|p| matches!(p.place, Place::Search { .. }));
+        self.ask(Role::Quiet, Ask::Index { dir: index_dir(), skip, drives, fresh }, |app, tell, _| {
+            match tell {
+                Tell::Progress { p, .. } => {
+                    app.index.seen = p.files + p.bytes;
+                    return true;
+                }
+                Tell::Done(_) | Tell::Gone => app.index_done(),
+                _ => return true,
+            }
+            false
+        });
+    }
+
+    fn index_done(&mut self) {
+        let now = self.ui.now;
+        self.index = Indexer { busy: false, ended: Some(now), next: Some(now + EVERY), seen: 0 };
+        let ids: Vec<u32> = self.tabs.iter().flat_map(|t| &t.panes).filter(|p| matches!(p.place, Place::Search { .. }) && matches!(p.state, super::pane::State::Loading)).map(|p| p.id).collect();
+        ids.into_iter().for_each(|id| self.reload(id));
+    }
+}
+
+/// Rows for what the index found, best first.
+pub fn listing(ix: &index::Index, found: &index::Found) -> Listing {
+    let mut out = Listing::default();
+    let mut dirs: FxMap<PathBuf, u32> = FxMap::default();
+    for i in found.hits.iter().filter_map(|h| ix.info(h.id)) {
+        let (Some(dir), Some(name)) = (i.path.parent(), i.path.file_name()) else { continue };
+        let at = folder(&mut out, &mut dirs, dir);
+        out.push_os(name, Meta { size: i.size, modified: i.modified as i64, attrs: i.attrs, dir: at, ..Default::default() });
+    }
+    out
+}
+
+fn folder(out: &mut Listing, seen: &mut FxMap<PathBuf, u32>, dir: &Path) -> u32 {
+    if let Some(&i) = seen.get(dir) {
+        return i;
+    }
+    let i = out.dirs.len() as u32;
+    out.dirs.push(dir.to_path_buf());
+    seen.insert(dir.to_path_buf(), i);
+    i
+}
+
+/// Rows for files whose contents matched, with the line that did.
+pub fn matches(hits: &[(PathBuf, u32, String)]) -> Listing {
+    let mut out = Listing::default();
+    let mut dirs: FxMap<PathBuf, u32> = FxMap::default();
+    for (p, line, text) in hits {
+        let (Some(dir), Some(name), Ok(m)) = (p.parent(), p.file_name(), list::stat(p)) else { continue };
+        let at = folder(&mut out, &mut dirs, dir);
+        out.push_os(name, Meta { dir: at, ..m });
+        let line = if *line > 0 { format!("{line}: ") } else { String::new() };
+        out.remote.push(Item { note: line + text.trim(), ..Default::default() });
+    }
+    out
+}
+
+/// Looks through a folder and everything below it. Tells `part` what it has now and then.
+pub fn walk(root: &Path, q: &index::Query, most: usize, cancel: &Cancel, part: &mut dyn FnMut(&Listing)) -> Listing {
+    // More threads than a disk needs, because most of the time goes into waiting for an answer.
+    const THREADS: usize = 6;
+    let queue = Mutex::new(vec![root.to_path_buf()]);
+    let busy = AtomicUsize::new(0);
+    let left = AtomicUsize::new(THREADS);
+    let hits: Mutex<(Listing, FxMap<PathBuf, u32>)> = Mutex::default();
+    let base = root.to_string_lossy().len();
+    std::thread::scope(|s| {
+        for _ in 0..THREADS {
+            s.spawn(|| {
+                while !cancel.is_cancelled() {
+                    let next = {
+                        let mut all = queue.lock().unwrap();
+                        let next = all.pop();
+                        if next.is_some() {
+                            busy.fetch_add(1, Ordering::SeqCst);
+                        }
+                        next
+                    };
+                    let Some(dir) = next else {
+                        if busy.load(Ordering::SeqCst) == 0 {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(3));
+                        continue;
+                    };
+                    let l = list::read(&dir, &mut |_| !cancel.is_cancelled()).unwrap_or_default();
+                    let below: Vec<PathBuf> = (0..l.len()).filter(|&i| l.entries[i].is_dir() && !l.entries[i].link && l.entries[i].attrs & CLOUD_ONLY == 0).map(|i| l.path(i)).collect();
+                    queue.lock().unwrap().extend(below);
+                    // `in:` looks at the part of the path that isn't the same for everything.
+                    let whole = dir.to_string_lossy().to_lowercase();
+                    let tail = whole.get(base.min(whole.len())..).unwrap_or_default();
+                    if q.path.iter().all(|p| tail.contains(p.as_str())) {
+                        let found: Vec<usize> = (0..l.len()).filter(|&i| q.matches(l.name_bytes(i), l.ext(i), l.entries[i].known_size().unwrap_or(0), l.entries[i].modified as u64, l.entries[i].attrs)).collect();
+                        if !found.is_empty() {
+                            let mut h = hits.lock().unwrap();
+                            let (out, seen) = &mut *h;
+                            let at = folder(out, seen, &dir);
+                            for i in found {
+                                let e = &l.entries[i];
+                                out.push_os(crate::sys::wide::os(l.name_bytes(i)), Meta { size: e.known_size().unwrap_or(0), modified: e.modified, created: e.created, attrs: e.attrs, dir: at, link: e.link });
+                            }
+                            if out.len() >= most {
+                                queue.lock().unwrap().clear();
+                                cancel.cancel();
+                            }
+                        }
+                    }
+                    busy.fetch_sub(1, Ordering::SeqCst);
+                }
+                left.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+        let mut next = Instant::now() + Duration::from_millis(200);
+        while left.load(Ordering::SeqCst) > 0 {
+            std::thread::sleep(Duration::from_millis(5));
+            if Instant::now() > next {
+                next = Instant::now() + Duration::from_millis(600);
+                let now = hits.lock().unwrap().0.clone();
+                if !now.is_empty() {
+                    part(&now);
+                }
+            }
+        }
+    });
+    hits.into_inner().unwrap().0
+}
+
+/// "12,345 files so far", while everything is read for the first time.
+pub fn progress(seen: u64) -> String {
+    format!("Getting to know your files: {} so far. This only happens once.", fmt::count(seen))
+}
+
+/// Whether an entry stands for a folder, for rows that come from elsewhere.
+pub fn is_folder(attrs: u32) -> bool {
+    attrs & DIRECTORY != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walks_through_folders() {
+        let root = std::env::temp_dir().join(format!("walk-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        for f in ["report.txt", "a/Report 2.txt", "a/b/c/old report.md", "a/b/other.txt"] {
+            std::fs::write(root.join(f), b"x").unwrap();
+        }
+        let find = |text: &str| {
+            let l = walk(&root, &crate::app::parse_query(text), 100, &Cancel::new(), &mut |_| {});
+            let mut v: Vec<String> = (0..l.len()).map(|i| l.path(i).strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/")).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(find("report"), ["a/Report 2.txt", "a/b/c/old report.md", "report.txt"]);
+        assert_eq!(find("report ext:txt"), ["a/Report 2.txt", "report.txt"]);
+        assert_eq!(find("in:b report"), ["a/b/c/old report.md"]);
+        assert_eq!(find("is:folder"), ["a", "a/b", "a/b/c"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rows_for_matching_lines() {
+        let p = std::env::temp_dir().join(format!("match-test-{}.txt", std::process::id()));
+        std::fs::write(&p, b"x").unwrap();
+        let l = matches(&[(p.clone(), 3, "  hello ".into()), ("C:\\not\\there.txt".into(), 1, String::new())]);
+        assert_eq!((l.len(), l.path(0), l.remote[0].note.as_str()), (1, p.clone(), "3: hello"));
+        std::fs::remove_file(&p).unwrap();
+    }
+}
