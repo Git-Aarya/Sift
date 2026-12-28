@@ -1,0 +1,6 @@
+[package]
+name = "note"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Light Markdown and to-do lists for Sift notes"
