@@ -29,9 +29,11 @@ pub mod page;
 pub mod pane;
 pub mod place;
 pub mod remote;
+mod repo;
 pub mod run;
 pub mod search;
 pub mod settings;
+mod sharing;
 pub mod shelf;
 pub mod side;
 pub mod source;
@@ -42,6 +44,7 @@ pub mod thumbs;
 pub mod tools;
 pub mod undo;
 pub mod viewer;
+pub mod voice;
 pub mod work;
 pub mod world;
 
@@ -216,6 +219,8 @@ pub struct App {
     pub page_form: Form,
     form_said: Form,
     pub dialogs: Vec<Dialog>,
+    sharing: Option<sharing::Sharing>,
+    repos: repo::Cache,
     /// Dialogs that wait for the open one to be closed.
     queued: Vec<Dialog>,
     /// The focused control should be scrolled into view.
@@ -326,6 +331,8 @@ impl App {
             page_form: Form::default(),
             form_said: Form::default(),
             dialogs: Vec::new(),
+            sharing: None,
+            repos: Default::default(),
             queued: Vec::new(),
             reveal_stop: false,
             recording: None,
@@ -636,12 +643,7 @@ impl App {
         self.draw_top(top, right || sw < 1.0);
         let nav = all.cut_top(44.0);
         self.draw_nav(nav);
-        if self.cfg.status {
-            let status = all.cut_bottom(30.0);
-            self.draw_status(status);
-        } else {
-            all.cut_bottom(8.0);
-        }
+        let status = all.cut_bottom(if self.cfg.status { 30.0 } else { 8.0 });
         all.cut_right(8.0);
         let left = if right { 0.0 } else { sw };
         if left < 8.0 {
@@ -658,6 +660,7 @@ impl App {
         }
         self.form.clear();
         self.draw_panes(all);
+        if self.cfg.status { self.draw_status(status); }
         if below {
             std::mem::swap(&mut self.form, &mut self.page_form);
             self.ui.focus = focus;
@@ -685,6 +688,7 @@ impl App {
 /// What the window tells the app about itself.
 impl App {
     pub fn focus_changed(&mut self, on: bool) {
+        self.git_focus(on);
         self.ui.window_active = on;
         if on {
             // Switches may have been thrown in Windows' own settings meanwhile.

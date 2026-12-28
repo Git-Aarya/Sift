@@ -74,6 +74,7 @@ impl App {
                 let id = self.on(move |app| app.open_settings(i));
                 let ui = &mut self.ui;
                 ui.hit(id, b);
+                ui.describe(id, |node| { node.name = name.into(); node.selected = Some(on); });
                 if on {
                     let c = ui.t.select;
                     ui.c.round(b, 7.0, c);
@@ -417,6 +418,7 @@ impl App {
         self.flag("File extensions", "The part after the dot, such as .txt", |c| &mut c.show_ext, |_| {});
         self.flag("Sizes of folders", "", |c| &mut c.folder_sizes, App::reload_all);
         self.flag("Notes on folders", "Above the files of a folder that has one", |c| &mut c.show_notes, |_| {});
+        self.flag("Git status", "Marks what changed in a repository, and shows its branch at the bottom", |c| &mut c.git, App::git_setting);
         self.flag("Friendly dates", "\u{201c}Yesterday 14:05\u{201d} in place of the date", |c| &mut c.friendly_dates, |_| {});
 
         self.f_head("Columns");

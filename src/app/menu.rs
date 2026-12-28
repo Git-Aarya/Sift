@@ -99,6 +99,12 @@ pub struct Menu {
 const PAD: f32 = 5.0;
 
 impl App {
+    pub(super) fn focus_menu_item(&mut self, level: usize, index: usize, collapse: bool) {
+        let Some(menu) = &mut self.menu else { return };
+        if collapse { menu.levels.truncate(level + 1); }
+        if let Some(l) = menu.levels.get_mut(level) { l.picked = Some(index); }
+    }
+
     /// Opens a menu at a point, or below a button.
     pub fn open_menu(&mut self, items: Vec<Item>, from: Rect, owner: Wid) {
         if items.is_empty() {
@@ -336,6 +342,7 @@ fn draw_level(ui: &mut Ui, l: &mut Level, n: u8, sw: f32, sh: f32, deepest: bool
             for (k, on) in on.iter().enumerate() {
                 let c = Rect::new(b.x + 13.0 + k as f32 * 26.0, b.cy() - 12.0, 24.0, 24.0);
                 let id = Wid::Swatch(i as u16, k as u8);
+                ui.describe(id, |n| { n.role = access::Role::MenuItem; n.checked = Some(*on); });
                 ui.hit_with(id, c, Default::default(), Some(if k < TAGS.len() { TAGS[k].0 } else { "None" }));
                 let g = ui.glow(id);
                 let d = 15.0 + 3.0 * g;
@@ -354,6 +361,15 @@ fn draw_level(ui: &mut Ui, l: &mut Level, n: u8, sw: f32, sh: f32, deepest: bool
         }
         let id = Wid::Menu(n, i as u16);
         ui.hit(id, b);
+        ui.describe(id, |node| {
+            node.name = item.label.clone();
+            node.role = access::Role::MenuItem;
+            node.enabled = item.can_pick();
+            node.help = item.keys.clone();
+            node.checked = item.on.then_some(true);
+            node.expanded = (!item.sub.is_empty()).then_some(!deepest && l.picked == Some(i));
+        });
+        if deepest && l.picked == Some(i) { ui.spoken_focus(id); }
         let q = b.inset(PAD, 0.5);
         let lit = l.picked == Some(i) && (deepest || !item.sub.is_empty()) && item.can_pick();
         if lit {
@@ -617,6 +633,9 @@ impl App {
             item.label = if self.compare_pair_ready() { "Compare" } else { "Compare with\u{2026}" }.into();
             out.push(item);
         }
+        if p.on_disk() {
+            out.push(self.item(Cmd::QuickShare));
+        }
         if self.tabs[self.tab].panes.len() > 1 {
             out.push(self.item(Cmd::CopyOther));
             out.push(self.item(Cmd::MoveOther));
@@ -679,6 +698,7 @@ impl App {
             out.push(self.item(if p.place.folder().is_some_and(|f| self.is_pinned(f)) { Cmd::Unpin } else { Cmd::Pin }));
             out.push(self.note_item(p.place.folder()));
             out.push(self.item(Cmd::Tidy).line());
+            out.push(Item::new("Receive files over Wi-Fi\u{2026}", glyph::SHARE, |app| app.quick_share(true)).keys(self.keys.label(Cmd::QuickShare)));
             out.push(self.item(Cmd::Space));
             out.push(self.item(Cmd::Duplicates));
             out.push(self.item(Cmd::Properties).line());
