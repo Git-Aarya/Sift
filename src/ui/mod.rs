@@ -31,7 +31,7 @@ pub struct Hit {
     pub r: Rect,
     pub id: Wid,
     pub cursor: Cursor,
-    tip: Option<Box<str>>,
+    pub tip: Option<Box<str>>,
 }
 
 struct Anim {

@@ -16,6 +16,7 @@ pub mod home;
 pub mod input;
 pub mod jobs;
 pub mod keys;
+pub mod letters;
 pub mod load;
 pub mod look;
 pub mod looks;
@@ -100,6 +101,8 @@ pub enum Focus {
     Filter,
     Path,
     Rename,
+    /// The rows of the sidebar.
+    Side,
     /// The controls of a dialog or page.
     Form,
     /// The box that finds everything.
@@ -268,6 +271,8 @@ pub struct App {
     pub jump: (String, f64),
     /// The filter has the keyboard, but the files were touched after it.
     pub on_rows: bool,
+    /// Shown on everything that can be pressed, after tapping Alt.
+    letters: Option<letters::Letters>,
     next_id: u32,
 }
 
@@ -348,6 +353,7 @@ impl App {
             picked_at: 0.0,
             jump: (String::new(), 0.0),
             on_rows: false,
+            letters: None,
             next_id: 1,
         };
         app.first_pins();
@@ -646,6 +652,7 @@ impl App {
         self.draw_dialogs();
         self.draw_palette();
         self.draw_menu();
+        self.draw_letters();
     }
 }
 
@@ -658,6 +665,7 @@ impl App {
             self.desktop.fresh = false;
         } else {
             self.menu = None;
+            self.letters = None;
             self.drop_grab();
         }
     }
