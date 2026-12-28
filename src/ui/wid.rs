@@ -76,6 +76,9 @@ pub enum Wid {
     /// A control on a page or in a dialog, numbered as it was drawn.
     Act(u16),
     Slide(u16),
+    /// A row of a long list in a dialog, and the box to tick in it.
+    Line(u32),
+    LineCheck(u32),
     /// The handle of a row in a list that can be put in another order: the list, then the row.
     Grip(u16, u16),
     Field(&'static str),
