@@ -145,7 +145,7 @@ fn tables(all: Vec<(String, Table)>, dir: &Path, out: &Path, to: &str, title: &s
             "jsonl" => save(&path, &objects(t).iter().map(|v| v.to_string() + "\n").collect::<String>())?,
             _ => return Err(Error::Unsupported),
         }
-        made.push(Piece { path, note: if many { file_note(name) } else { String::new() } });
+        made.push(Piece { path, note: if many { file_note(name) } else { String::new() }, links: 0 });
     }
     Ok(made)
 }
@@ -168,18 +168,17 @@ pub fn separated(s: &str, tabs: bool) -> Table {
 
 /// What separates the columns. Excel writes semicolons where the comma is used in numbers.
 fn separator(s: &str) -> char {
+    let some = &s[..s.floor_char_boundary(200_000)];
     let count = |sep: char| {
-        let mut per_line = Vec::new();
-        for l in s.lines().filter(|l| !l.trim().is_empty()).take(20) {
-            let mut quoted = false;
-            per_line.push(l.chars().filter(|&c| {
-                quoted ^= c == '"';
-                c == sep && !quoted
-            }).count());
+        // The way it would be read, so a line break or a semicolon in quotes doesn't count.
+        let mut rows = csv(some, sep);
+        if some.len() < s.len() {
+            rows.pop();
         }
-        let first = per_line.first().copied().unwrap_or(0);
-        // The right one is there equally often in every line.
-        (per_line.iter().filter(|n| **n == first && first > 0).count(), first)
+        let per_row: Vec<usize> = rows.iter().filter(|r| r.iter().any(|v| !v.trim().is_empty())).take(20).map(|r| r.len() - 1).collect();
+        let first = per_row.first().copied().unwrap_or(0);
+        // The right one is there equally often in every row.
+        (per_row.iter().filter(|n| **n == first && first > 0).count(), first)
     };
     [',', ';', '\t', '|'].into_iter().rev().max_by_key(|s| count(*s)).unwrap_or(',')
 }
@@ -208,7 +207,7 @@ fn csv(s: &str, sep: char) -> Table {
             value.push(c);
         }
     }
-    if !value.is_empty() || !row.is_empty() {
+    if !value.is_empty() || !row.is_empty() || s.ends_with('"') {
         row.push(value);
         t.push(row);
     }
@@ -250,12 +249,13 @@ fn plain(v: &Value) -> String {
 }
 
 /// Puts the parts of an object next to each other, as in "address.city".
-fn spread(v: &Map<String, Value>, before: &str, out: &mut Vec<(String, String)>) {
+fn spread<'a>(v: &'a Map<String, Value>, before: &[&'a str], out: &mut Vec<(Vec<&'a str>, String)>) {
     for (k, v) in v {
-        let k = if before.is_empty() { k.clone() } else { format!("{before}.{k}") };
+        let mut path = before.to_vec();
+        path.push(k);
         match v {
-            Value::Object(m) if !m.is_empty() && k.matches('.').count() < 6 => spread(m, &k, out),
-            v => out.push((k, plain(v))),
+            Value::Object(m) if !m.is_empty() && path.len() <= 6 => spread(m, &path, out),
+            v => out.push((path, plain(v))),
         }
     }
 }
@@ -270,18 +270,27 @@ fn flatten(v: &Value) -> Table {
             return std::iter::once(vec!["value".into()]).chain(a.iter().map(|v| vec![plain(v)])).collect();
         }
         let mut keys: Vec<String> = Vec::new();
-        let mut at: HashMap<String, usize> = HashMap::new();
+        let mut at: HashMap<Vec<&str>, usize> = HashMap::new();
+        let mut used = HashSet::new();
         let mut rows = Vec::new();
         for v in a {
             let mut parts = Vec::new();
             match v {
-                Value::Object(m) => spread(m, "", &mut parts),
-                v => parts.push(("value".into(), plain(v))),
+                Value::Object(m) => spread(m, &[], &mut parts),
+                v => parts.push((vec!["value"], plain(v))),
             }
             let mut row = vec![String::new(); keys.len()];
             for (k, v) in parts {
-                let i = *at.entry(k.clone()).or_insert_with(|| {
-                    keys.push(k);
+                // A literal "a.b" and the b inside a need separate columns.
+                let i = *at.entry(k).or_insert_with_key(|path| {
+                    let base = path.join(".");
+                    let mut name = base.clone();
+                    let mut n = 1;
+                    while !used.insert(name.clone()) {
+                        n += 1;
+                        name = format!("{base} {n}");
+                    }
+                    keys.push(name);
                     keys.len() - 1
                 });
                 if row.len() <= i {
@@ -303,17 +312,23 @@ fn flatten(v: &Value) -> Table {
                 return list(a);
             }
             if m.len() > 1 && m.values().all(Value::is_object) {
+                let mut key = "key".to_string();
+                let mut n = 1;
+                while m.values().any(|v| v.get(&key).is_some()) {
+                    n += 1;
+                    key = format!("key {n}");
+                }
                 let rows: Vec<Value> = m.iter().map(|(k, v)| {
                     let mut r = Map::new();
-                    r.insert("key".into(), Value::String(k.clone()));
+                    r.insert(key.clone(), Value::String(k.clone()));
                     r.extend(v.as_object().cloned().unwrap_or_default());
                     Value::Object(r)
                 }).collect();
                 return list(&rows);
             }
             let mut parts = Vec::new();
-            spread(m, "", &mut parts);
-            std::iter::once(vec!["key".into(), "value".into()]).chain(parts.into_iter().map(|(k, v)| vec![k, v])).collect()
+            spread(m, &[], &mut parts);
+            std::iter::once(vec!["key".into(), "value".into()]).chain(parts.into_iter().map(|(k, v)| vec![k.join("."), v])).collect()
         }
         v => vec![vec!["value".into()], vec![plain(v)]],
     }
@@ -352,7 +367,7 @@ fn yaml(v: &Value, depth: usize, in_list: bool, out: &mut String) {
     let word = |s: &str| {
         let odd = s.is_empty()
             || s.trim() != s
-            || s.contains(['\n', '\t', '"', '\\'])
+            || s.contains(char::is_control) || s.contains(['"', '\\'])
             || s.contains(": ")
             || s.contains(" #")
             || s.ends_with(':')
@@ -542,6 +557,33 @@ fn subtitles(s: &str, to: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiline_csv_header() {
+        let table = separated("\"name\nsurname\";age\n\"Doe; Jane\";29", false);
+        assert_eq!(table, [["name\nsurname", "age"], ["Doe; Jane", "29"]]);
+        assert_eq!(separated("one\n\"\"", false), [["one"], [""]]);
+        // A quote in the middle of a value is only a sign for inches.
+        assert_eq!(separated("size 5\";name\n3\";a, b\n4\";c", false), [["size 5\"", "name"], ["3\"", "a, b"], ["4\"", "c"]]);
+    }
+
+    #[test]
+    fn distinct_json_paths() {
+        let t = flatten(&json(r#"[{"a.b":1,"a":{"b":2}},{"a":{"b":3},"a.b":4}]"#).unwrap());
+        assert_eq!(t[0].len(), 2);
+        assert_ne!(t[0][0], t[0][1]);
+        assert_eq!(t[1], ["1", "2"]);
+        assert_eq!(t[2], ["4", "3"]);
+        let t = flatten(&json(r#"{"x":{"key":1},"y":{"key":2}}"#).unwrap());
+        assert_eq!(t[1], ["x", "1"]);
+    }
+
+    #[test]
+    fn yaml_controls() {
+        let mut s = String::new();
+        yaml(&Value::String("x\ry\0z".into()), 0, false, &mut s);
+        assert_eq!(s, "\"x\\ry\\u0000z\"\n");
+    }
 
     #[test]
     fn encodings() {
