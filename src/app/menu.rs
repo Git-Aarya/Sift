@@ -453,6 +453,10 @@ impl App {
         out.push(toggle(Cmd::ToggleHidden, self.cfg.show_hidden).line());
         out.push(toggle(Cmd::ToggleExt, self.cfg.show_ext));
         out.push(toggle(Cmd::TogglePreview, self.cfg.preview));
+        if self.cfg.preview {
+            let below = self.cfg.preview_below;
+            out.push(Item::plain("Preview below the files", move |app| app.set(|c| c.preview_below = !below)).on(below));
+        }
         out.push(toggle(Cmd::ToggleSidebar, self.cfg.sidebar));
         out.push(self.item(Cmd::ColumnMenu).line());
         if p.own_view {
