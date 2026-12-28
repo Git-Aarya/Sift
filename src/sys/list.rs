@@ -1,10 +1,13 @@
 //! Reading folders, and the compact table every view in the app is built on.
 
 use std::borrow::Cow;
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows::Win32::Storage::FileSystem::*;
 
 use super::fmt::Ticks;
@@ -216,8 +219,19 @@ impl Drop for Handle {
 /// Reads a folder. Slow ones (network drives, mostly) report what they have so far through
 /// `partial`, which returns false to stop early.
 pub fn read(dir: &Path, partial: &mut dyn FnMut(&Listing) -> bool) -> Result<Listing, Trouble> {
-    let path = Wide::path(dir);
-    let mut out = Listing::of(dir.to_path_buf());
+    // A bare "C:" would read C:\ via Wide::path, so normalize it here too or joined paths stay relative.
+    let dir: Cow<'_, Path> = {
+        let w: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        if w.len() == 2 && w[1] == b':' as u16 {
+            let mut rooted = w;
+            rooted.push(b'\\' as u16);
+            Cow::Owned(PathBuf::from(OsString::from_wide(&rooted)))
+        } else {
+            Cow::Borrowed(dir)
+        }
+    };
+    let path = Wide::path(&dir);
+    let mut out = Listing::of(dir.into_owned());
     let h = unsafe { CreateFileW(path.ptr(), FILE_LIST_DIRECTORY.0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, None) }.map_err(|_| Trouble::from_code(last()))?;
     let h = Handle(h);
     // u64s, because the records in it must be aligned to 8 bytes.
@@ -286,18 +300,26 @@ pub fn real_name(p: &Path) -> PathBuf {
         let h = Handle(h);
         GetFinalPathNameByHandleW(h.0, &mut buf, VOLUME_NAME_DOS) as usize
     };
-    if n == 0 || n > buf.len() {
+    if n == 0 || n >= buf.len() {
         return p.into();
     }
-    let long = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&buf[..n]).to_string_lossy().into_owned();
-    let real = match long.strip_prefix("\\\\?\\UNC\\") {
-        Some(rest) => format!("\\\\{rest}"),
-        None => long.trim_start_matches("\\\\?\\").to_string(),
+    let raw = &buf[..n];
+    let starts = |s: &[u16], lit: &str| s.len() >= lit.len() && lit.bytes().zip(s).all(|(a, &b)| a as u16 == b);
+    let real: Vec<u16> = if starts(raw, "\\\\?\\UNC\\") {
+        let mut v = Vec::with_capacity(raw.len() - 6);
+        v.extend_from_slice(&[b'\\' as u16, b'\\' as u16]);
+        v.extend_from_slice(&raw[8..]);
+        v
+    } else if starts(raw, "\\\\?\\") {
+        raw[4..].to_vec()
+    } else {
+        raw.to_vec()
     };
+    let asked: Vec<u16> = p.as_os_str().encode_wide().collect();
     // On the far side of a link or a mapped drive it goes by another name. Then the one that was
-    // asked for is the better one.
-    if real.to_lowercase() == p.to_string_lossy().to_lowercase() {
-        real.into()
+    // asked for is the better one. Comparing in UTF-16 preserves lone surrogates.
+    if unsafe { CompareStringOrdinal(&real, &asked, true) } == CSTR_EQUAL {
+        OsString::from_wide(&real).into()
     } else {
         p.into()
     }
@@ -353,5 +375,30 @@ mod tests {
         for (n, e) in [("a.txt", "txt"), (".gitignore", ""), ("a.tar.gz", "gz"), ("none", ""), ("Dr. No and friends", ""), ("x.", "")] {
             assert_eq!(extension(n.as_bytes()), e.as_bytes(), "{n}");
         }
+    }
+
+    #[test]
+    fn bare_drive_produces_absolute_paths() {
+        let l = read(Path::new("C:"), &mut |_| true).unwrap();
+        assert_eq!(l.dirs, [PathBuf::from("C:\\")]);
+        assert!(!l.is_empty());
+        for i in 0..l.len() {
+            let p = l.path(i);
+            assert!(p.is_absolute() && p.starts_with("C:\\"), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn real_name_keeps_lone_surrogates() {
+        let dir = std::env::temp_dir().join(format!("list-surr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let odd_name = OsString::from_wide(&[b'A' as u16, 0xd800, b'b' as u16, b'.' as u16, b'T' as u16]);
+        let odd_low = OsString::from_wide(&[b'a' as u16, 0xd800, b'b' as u16, b'.' as u16, b't' as u16]);
+        let actual = dir.join(&odd_name);
+        let asked = dir.join(&odd_low);
+        std::fs::write(crate::sys::wide::literal(&actual), b"x").unwrap();
+        let got = real_name(&asked);
+        assert_eq!(got.file_name().unwrap().encode_wide().collect::<Vec<_>>(), odd_name.encode_wide().collect::<Vec<_>>());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
