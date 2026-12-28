@@ -107,7 +107,10 @@ fn run(exe: &Path, args: &[OsString], dir: &Path, most: Duration, c: &Control, m
     const NO_WINDOW: u32 = 0x0800_0000;
     let job = Job::new()?;
     let mut child = Command::new(exe).args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(NO_WINDOW).spawn()?;
-    unsafe { AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())) }?;
+    if let Err(e) = unsafe { AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())) } {
+        let _ = child.kill();
+        return Err(e.into());
+    }
     let out = child.stdout.take().ok_or_else(bad)?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
