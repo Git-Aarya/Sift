@@ -33,6 +33,9 @@ use windows::Win32::UI::Shell::{
     KF_FLAG_CREATE, KNOWN_FOLDER_FLAG, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
 };
 
+pub mod jump;
+pub mod shares;
+
 pub type Result<T> = std::result::Result<T, String>;
 
 const WINE_CMD_KEY: &str =
@@ -295,6 +298,7 @@ pub fn remove(p: &Places, settings: bool) -> Result<()> {
     reg_delete_tree_and_prune(p, SIFT_KEY)?;
 
     notify_shell_assoc(p);
+    let _ = jump::clear();
 
     if settings {
         remove_sift_user_dir(&p.settings, "settings")?;
@@ -369,11 +373,11 @@ fn os_eq_ignore_ascii_case(a: &OsStr, b: &OsStr) -> bool {
     aw == bw
 }
 
-fn to_wide(s: &OsStr) -> Vec<u16> {
+pub(crate) fn to_wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-fn str_to_wide(s: &str) -> Vec<u16> {
+pub(crate) fn str_to_wide(s: &str) -> Vec<u16> {
     to_wide(OsStr::new(s))
 }
 
@@ -667,12 +671,12 @@ fn set_startup(p: &Places, on: bool, exe: &Path) -> Result<()> {
 
 // --- Shortcuts (COM IShellLinkW + IPersistFile) ---
 
-struct ComGuard {
+pub(crate) struct ComGuard {
     should_uninit: bool,
 }
 
 impl ComGuard {
-    fn init() -> Result<Self> {
+    pub(crate) fn init() -> Result<Self> {
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr == S_OK || hr == S_FALSE {
             // Both S_OK and S_FALSE increment the thread COM count and must be balanced.
