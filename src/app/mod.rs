@@ -31,8 +31,9 @@ use connect::{Caps, Item, Provider};
 use gfx::{Canvas, FxMap, FxSet, Rect};
 
 use crate::cmd::Keymap;
-use crate::config::Config;
+use crate::config::{Config, Pin};
 use crate::sys::data::Data;
+use crate::sys::drives::Known;
 use crate::sys::{fmt, kind, reg};
 use crate::ui::icons::Icons;
 use crate::ui::{Field, Theme, Ui, Wid};
@@ -283,9 +284,27 @@ impl App {
             jump: (String::new(), 0.0),
             next_id: 1,
         };
+        app.first_pins();
         app.restyle();
         app.look_around();
         app
+    }
+
+    /// The folders everybody uses are pinned from the start.
+    fn first_pins(&mut self) {
+        if std::mem::replace(&mut self.cfg.pins_ready, true) {
+            return;
+        }
+        for k in [Known::Desktop, Known::Downloads, Known::Documents, Known::Pictures] {
+            if let Some(p) = self.world.known(k).map(|p| p.to_path_buf()).filter(|p| !self.is_pinned(p)) {
+                self.cfg.pins.push(Pin { path: p, name: String::new() });
+            }
+        }
+    }
+
+    /// Where windows and tabs start: with the person's own folders, until there is a home page.
+    pub fn start_place(&self) -> Place {
+        self.world.known(Known::Home).map_or(Place::Home, |p| Place::Folder(p.into()))
     }
 
     pub fn id(&mut self) -> u32 {
