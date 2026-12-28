@@ -253,12 +253,8 @@ impl App {
             Cmd::ShelfMove | Cmd::ShelfCopy => self.shelf_here(c == Cmd::ShelfMove),
             Cmd::ShelfZip => self.zip_shelf(),
             Cmd::ShelfClear => self.empty_shelf(),
-            Cmd::Tidy => self.not_ready(c),
+            Cmd::Tidy => self.tidy(),
         }
-    }
-
-    fn not_ready(&mut self, c: Cmd) {
-        self.toast(c.icon(), format!("\u{201c}{}\u{201d} isn't ready yet", c.title().trim_end_matches('\u{2026}')));
     }
 
     /// Where opening an item leads, when it is a folder of some kind.
