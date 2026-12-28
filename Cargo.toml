@@ -22,6 +22,7 @@ windows-future = "0.3.2"
 connect = { path = "crates/connect" }
 archive = { path = "crates/archive" }
 convert = { path = "crates/convert" }
+access = { path = "crates/access" }
 gfx = { path = "crates/gfx" }
 fileops = { path = "crates/fileops" }
 git = { path = "crates/git" }
@@ -122,18 +123,25 @@ publish.workspace = true
 description = "A small, fast file explorer for Windows"
 
 [dependencies]
+access.workspace = true
 archive.workspace = true
 connect.workspace = true
 convert.workspace = true
+diff.workspace = true
 fileops.workspace = true
 flate2.workspace = true
 gfx.workspace = true
+git.workspace = true
 index.workspace = true
 integrate.workspace = true
 memchr.workspace = true
+note.workspace = true
+rename.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+share.workspace = true
 syntax.workspace = true
+tidy.workspace = true
 windows.workspace = true
 windows-core.workspace = true
 

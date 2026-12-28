@@ -269,18 +269,25 @@ dependencies = [
 name = "sift"
 version = "1.0.0"
 dependencies = [
+ "access",
  "archive",
  "connect",
  "convert",
+ "diff",
  "fileops",
  "flate2",
  "gfx",
+ "git",
  "index",
  "integrate",
  "memchr",
+ "note",
+ "rename",
  "serde",
  "serde_json",
+ "share",
  "syntax",
+ "tidy",
  "windows",
  "windows-core",
 ]
