@@ -5,10 +5,12 @@ use gfx::Rect;
 use super::chrome::slider_at;
 use super::files::marquee;
 use super::place::Place;
+use super::remote::Inner;
 use super::side::{pin_gap, What};
 use super::{Act, App, Focus, Grab};
 use crate::cmd::{Cmd, Key};
 use crate::config::{Mode, Typing};
+use crate::sys::drag::Held;
 use crate::ui::field::Move;
 use crate::ui::wid::Bar;
 use crate::ui::{Field, Scroll, Wid};
@@ -51,9 +53,13 @@ impl App {
 
     /// Finishes whatever was being typed when attention moves elsewhere.
     fn leave_fields(&mut self) {
+        // A dialog keeps the keyboard until it is closed.
+        if !self.dialogs.is_empty() {
+            return;
+        }
         match self.focus {
             Focus::Rename => self.finish_rename(true),
-            Focus::Path | Focus::Filter => self.focus = Focus::Files,
+            Focus::Path | Focus::Filter | Focus::Form => self.focus = Focus::Files,
             Focus::Files => {}
         }
     }
@@ -62,16 +68,23 @@ impl App {
         self.ui.mouse = Some((x, y));
         match self.grab.clone() {
             Grab::None => {}
-            Grab::Rows { at, side, .. } => {
+            Grab::Rows { at, side, right, .. } => {
                 if (x - at.0).hypot(y - at.1) > SLOP {
                     self.grab = Grab::None;
                     self.ui.down = Wid::None;
                     let p = &self.tabs[self.tab].panes[side as usize];
-                    let files = if p.on_disk() { p.chosen_paths() } else { Vec::new() };
-                    if !files.is_empty() {
-                        self.acts.push(Act::Drag(files));
+                    if p.on_disk() {
+                        let files = p.chosen_paths();
+                        if !files.is_empty() {
+                            self.acts.push(Act::Drag(files, right));
+                        }
+                    } else if let Some(inner) = Inner::of(p) {
+                        self.carry(inner);
                     }
                 }
+            }
+            Grab::Carry => {
+                self.drag_over(&[], x, y, Held::default());
             }
             Grab::Marquee { side, from, keep } => {
                 self.edge_scroll(side, y);
@@ -137,10 +150,8 @@ impl App {
                     self.grab = Grab::Pin { from, at, moved: true };
                 }
             }
+            Grab::Slide(i) => self.slide_to(i, x),
             Grab::Text(id) => {
-                let App { ui, .. } = self;
-                let now = ui.now;
-                let _ = now;
                 if let Some((f, c)) = self.field_of(id) {
                     f.caret = f.index_at(c, x);
                 }
@@ -181,6 +192,7 @@ impl App {
             Bar::Side => Some((&mut self.side.scroll, self.side.area)),
             Bar::Pane(s) => self.side_pane(s).map(|p| (&mut p.scroll, p.area)),
             Bar::Menu(l) => self.menu_scroll(l),
+            Bar::Dialog => self.dialog_scroll(),
             _ => None,
         }
     }
@@ -190,6 +202,7 @@ impl App {
             Wid::SearchBox => &mut self.tabs[self.tab].pane_mut().filter,
             Wid::PathField => &mut self.path.field,
             Wid::RenameField => &mut self.rename.as_mut()?.field,
+            Wid::Field(name) => self.form.fields.get_mut(name)?,
             _ => return None,
         };
         Some((f, &mut self.ui.c))
@@ -197,8 +210,11 @@ impl App {
 
     /// The field that is being typed in.
     fn typing_in(&self) -> Option<Wid> {
+        if self.in_form() {
+            return Some(self.ui.focus).filter(|f| matches!(f, Wid::Field(_)));
+        }
         match self.focus {
-            Focus::Files => None,
+            Focus::Files | Focus::Form => None,
             Focus::Filter => Some(Wid::SearchBox),
             Focus::Path => Some(Wid::PathField),
             Focus::Rename => Some(Wid::RenameField),
@@ -214,7 +230,8 @@ impl App {
             // button that opened it only closes it.
             let owner = self.menu.as_ref().map(|m| m.owner).unwrap_or_default();
             self.menu = None;
-            let cut = self.ui.hits.iter().position(|h| h.id == Wid::Scrim).unwrap_or(self.ui.hits.len());
+            // A dialog below the menu has one of these too.
+            let cut = self.ui.hits.iter().rposition(|h| h.id == Wid::Scrim).unwrap_or(self.ui.hits.len());
             self.ui.hits.truncate(cut);
             id = self.ui.at(x, y);
             if owner != Wid::None && id == owner {
@@ -223,8 +240,12 @@ impl App {
         }
         self.ui.hot = id;
         match b {
-            Mouse::Back => return self.go_back(false),
-            Mouse::Forward => return self.go_back(true),
+            Mouse::Back | Mouse::Forward => {
+                if self.dialogs.is_empty() {
+                    self.go_back(b == Mouse::Forward);
+                }
+                return;
+            }
             _ => self.ui.down = id,
         }
         if b == Mouse::Middle {
@@ -243,6 +264,11 @@ impl App {
                     let p = self.here_mut();
                     if (pos as usize) < p.len() && !p.is_picked(pos as usize) {
                         p.pick_only(pos as usize);
+                    }
+                    // Dragging with this button asks at the end what to do.
+                    if p.on_disk() {
+                        self.find_tools();
+                        self.grab = Grab::Rows { side, pos: pos as usize, at: (x, y), was_picked: false, right: true };
                     }
                 }
                 Wid::Blank(side) => {
@@ -301,9 +327,24 @@ impl App {
                     }
                 }
             }
-            Wid::SearchBox | Wid::PathField | Wid::RenameField => {
-                if id == Wid::SearchBox {
-                    self.focus = Focus::Filter;
+            Wid::Act(_) | Wid::DialogOk | Wid::DialogCancel | Wid::DialogOther => {
+                self.focus = Focus::Form;
+                self.ui.focus = id;
+            }
+            Wid::Slide(i) => {
+                self.focus = Focus::Form;
+                self.ui.focus = id;
+                self.grab = Grab::Slide(i);
+                self.slide_to(i, x);
+            }
+            Wid::SearchBox | Wid::PathField | Wid::RenameField | Wid::Field(_) => {
+                match id {
+                    Wid::SearchBox => self.focus = Focus::Filter,
+                    Wid::Field(_) => {
+                        self.focus = Focus::Form;
+                        self.ui.focus = id;
+                    }
+                    _ => {}
                 }
                 let now = self.ui.now;
                 if let Some((f, c)) = self.field_of(id) {
@@ -336,7 +377,6 @@ impl App {
     fn press_row(&mut self, side: u8, pos: usize, x: f32, y: f32, clicks: u8, m: Mods) {
         self.activate(side);
         self.picked_at = self.ui.now;
-        let boxes = self.cfg.checkboxes;
         let p = self.here_mut();
         if pos >= p.len() {
             return;
@@ -360,8 +400,7 @@ impl App {
                 return;
             }
         }
-        let _ = boxes;
-        self.grab = Grab::Rows { side, pos, at: (x, y), was_picked: was_picked && !m.ctrl && !m.shift };
+        self.grab = Grab::Rows { side, pos, at: (x, y), was_picked: was_picked && !m.ctrl && !m.shift, right: false };
     }
 
     pub fn mouse_up(&mut self, b: Mouse, x: f32, y: f32, m: Mods) {
@@ -391,7 +430,8 @@ impl App {
                     }
                     return;
                 }
-                Grab::Tab { moved: true, .. } | Grab::Marquee { .. } | Grab::Bar { .. } | Grab::SideEdge | Grab::PreviewEdge | Grab::PaneEdge | Grab::Column { .. } | Grab::Text(_) | Grab::Zoom => return,
+                Grab::Carry => return self.drop_carried(),
+                Grab::Tab { moved: true, .. } | Grab::Marquee { .. } | Grab::Bar { .. } | Grab::SideEdge | Grab::PreviewEdge | Grab::PaneEdge | Grab::Column { .. } | Grab::Text(_) | Grab::Slide(_) | Grab::Zoom => return,
                 _ => {}
             }
         }
@@ -540,6 +580,15 @@ impl App {
             }
             Wid::PageButton(side, n) => self.page_button(side, n),
             Wid::Menu(..) | Wid::Swatch(..) => self.menu_click(id),
+            Wid::Act(_) => self.form_click(id),
+            Wid::DialogOk => self.accept_dialog(),
+            Wid::DialogCancel => self.dismiss_dialog(),
+            Wid::DialogOther => self.dialog_other(),
+            Wid::Scrim if self.dialogs.last().is_some_and(|d| d.light) => self.dismiss_dialog(),
+            Wid::ToastAction(i) => self.toast_action(i),
+            Wid::ToastClose(i) => self.close_toast(i),
+            Wid::JobStop(i) => self.stop_job(i),
+            Wid::JobPause(i) => self.pause_job(i),
             _ => {}
         }
     }
@@ -550,7 +599,7 @@ impl App {
         if self.menu.is_some() {
             return self.menu_wheel(dy * 60.0);
         }
-        if m.ctrl {
+        if m.ctrl && self.dialogs.is_empty() {
             return self.run(if dy < 0.0 { Cmd::Bigger } else { Cmd::Smaller });
         }
         let smooth = dy.fract() == 0.0;
@@ -562,6 +611,9 @@ impl App {
                 s.jump(to);
             }
         };
+        if let Some((s, _)) = self.dialog_scroll() {
+            return push(s, 60.0);
+        }
         if self.side.area.contains(x, y) && self.cfg.sidebar {
             return push(&mut self.side.scroll, 90.0);
         }
@@ -580,10 +632,20 @@ impl App {
             self.menu_key(k);
             return true;
         }
+        if k.code == 0x1b && self.grab == Grab::Carry {
+            self.drop_grab();
+            return true;
+        }
         if let Some(id) = self.typing_in() {
             if self.field_key(id, k) {
                 return true;
             }
+        }
+        if !self.dialogs.is_empty() {
+            return self.dialog_key(k);
+        }
+        if (self.focus == Focus::Form || self.here().place.is_page()) && self.form_key(k) {
+            return true;
         }
         if k.code == 0x1b {
             return self.escape();
@@ -604,7 +666,7 @@ impl App {
     fn escape(&mut self) -> bool {
         match self.focus {
             Focus::Rename => self.finish_rename(false),
-            Focus::Path => self.focus = Focus::Files,
+            Focus::Path | Focus::Form => self.focus = Focus::Files,
             _ if !self.here().filter.text.is_empty() => {
                 let App { tabs, tab, cfg, .. } = self;
                 let p = tabs[*tab].pane_mut();
@@ -732,7 +794,6 @@ impl App {
         };
         let Some((f, _)) = self.field_of(id) else { return false };
         f.touched = now;
-        let old = f.text.len();
         let before = f.text.clone();
         match (k.code, k.ctrl) {
             (0x25, w) => f.go(if w { Move::WordLeft } else { Move::Left }, k.shift),
@@ -754,7 +815,6 @@ impl App {
                 None => return false,
             },
         }
-        let _ = old;
         if self.field_of(id).is_some_and(|(f, _)| f.text != before) {
             self.field_changed(id);
         }
@@ -776,6 +836,7 @@ impl App {
                     r.problem = fileops::name_problem(&r.field.text);
                 }
             }
+            Wid::Field(name) => self.field_edited(name),
             _ => {}
         }
     }
@@ -794,7 +855,7 @@ impl App {
             }
             return;
         }
-        if ch == ' ' || self.here().place.is_page() {
+        if ch == ' ' || !self.dialogs.is_empty() || self.here().place.is_page() {
             return;
         }
         match self.cfg.typing {
