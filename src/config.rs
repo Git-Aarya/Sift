@@ -259,30 +259,38 @@ macro_rules! config {
             /// tells which ones that were.
             pub fn decode(v: &Value) -> (Self, Vec<&'static str>) {
                 let (mut c, mut odd) = (Self::default(), Vec::new());
-                $(if let Some(x) = v.get(stringify!($name)) {
-                    match <$ty>::deserialize(x) {
-                        Ok(x) => c.$name = x,
-                        Err(_) => {
-                            odd.push(stringify!($name));
-                            if let Some(x) = parts(x) { c.$name = x; }
-                        }
-                    }
-                })*
+                $(take(v, stringify!($name), &mut c.$name, &mut odd);)*
                 (c, odd)
             }
         }
     };
 }
 
+/// Reads one of the settings, if it is there.
+fn take<T: DeserializeOwned>(all: &Value, name: &'static str, to: &mut T, odd: &mut Vec<&'static str>) {
+    let Some(v) = all.get(name) else { return };
+    let new = read(v).or_else(|| {
+        odd.push(name);
+        read(&parts(v, &|v| read::<T>(v).is_some())?)
+    });
+    if let Some(x) = new {
+        *to = x;
+    }
+}
+
+/// On its own, so that the program holds this once for every kind of value and not for every setting.
+#[inline(never)]
+fn read<T: DeserializeOwned>(v: &Value) -> Option<T> {
+    T::deserialize(v).ok()
+}
+
 /// As much of a list or a table as can be read.
-fn parts<T: DeserializeOwned>(v: &Value) -> Option<T> {
-    let good = |v: Value| T::deserialize(&v).is_ok();
-    let rest = match v {
-        Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), v.clone())).filter(|(k, v)| good(Value::Object([(k.clone(), v.clone())].into_iter().collect()))).collect()),
-        Value::Array(a) => Value::Array(a.iter().filter(|v| good(Value::Array(vec![(*v).clone()]))).cloned().collect()),
+fn parts(v: &Value, good: &dyn Fn(&Value) -> bool) -> Option<Value> {
+    Some(match v {
+        Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), v.clone())).filter(|(k, v)| good(&Value::Object([(k.clone(), v.clone())].into_iter().collect()))).collect()),
+        Value::Array(a) => Value::Array(a.iter().filter(|v| good(&Value::Array(vec![(*v).clone()]))).cloned().collect()),
         _ => return None,
-    };
-    T::deserialize(&rest).ok()
+    })
 }
 
 /// Goes up when something in the settings file changes its meaning.
