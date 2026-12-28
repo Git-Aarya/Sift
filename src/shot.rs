@@ -142,9 +142,11 @@ impl Stage {
                     self.app.drag_dropped(Data::Files { paths, cut: false }, at.0, at.1, held);
                 }
             }
-            // Puts something on the clipboard of this run, which is not the real one.
+            // Puts something on the clipboard of this run, which is not the real one. A PNG file
+            // stands for the picture in it.
             "clip" => {
-                app.set_clip(Data::Text(rest.replace("\\n", "\n")));
+                let picture = rest.ends_with(".png").then(|| std::fs::read(rest).ok()).flatten();
+                app.set_clip(picture.map_or_else(|| Data::Text(rest.replace("\\n", "\n")), Data::Picture));
             }
             "wheel" => {
                 let n = rest.split_whitespace().nth(1).and_then(|n| n.parse().ok()).unwrap_or(1.0);
