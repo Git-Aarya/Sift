@@ -459,7 +459,7 @@ fn act(ask: Ask) -> Tell {
                 done(SHOpenWithDialog(None, &info), p)
             }
             Ask::Programs => Tell::Handlers(programs().unwrap_or_default()),
-            Ask::Handlers(p) => Tell::Handlers(handlers(&p).into_iter().map(|h| Handler { id: h.0, name: h.1 }).collect()),
+            Ask::Openers(list) => Tell::Openers(list.into_iter().map(|e| openers(e)).collect()),
             Ask::OpenBy { paths, handler } => {
                 let first = paths.first().cloned().unwrap_or_default();
                 done(open_by(&paths, &handler), first)
@@ -630,12 +630,7 @@ unsafe fn map_drive(p: Option<&Path>) -> Res<PathBuf> {
 /// What is in a folder of Windows' own, with names of the given kind.
 unsafe fn children(all: &IShellItem, what: SIGDN) -> Res<Vec<Handler>> {
     let list: IEnumShellItems = all.BindToHandler(None, &BHID_EnumItems)?;
-    let text = |i: &IShellItem, what: SIGDN| -> Res<String> {
-        let s = i.GetDisplayName(what)?;
-        let t = s.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(s.0 as *const _));
-        Ok(t)
-    };
+    let text = |i: &IShellItem, what: SIGDN| i.GetDisplayName(what).map(|s| taken(s));
     let mut out: Vec<Handler> = Vec::new();
     loop {
         let mut some: [Option<IShellItem>; 16] = Default::default();
@@ -655,25 +650,39 @@ unsafe fn children(all: &IShellItem, what: SIGDN) -> Res<Vec<Handler>> {
     }
 }
 
-/// Programs that say they can open this type, as (path, name).
-unsafe fn handlers(p: &Path) -> Vec<(String, String)> {
-    let ext = format!(".{}", p.extension().map(|e| e.to_string_lossy()).unwrap_or_default());
-    let mut out = Vec::new();
-    for h in all_handlers(&ext) {
-        let take = |s: Res<PWSTR>| {
-            s.ok().map(|s| {
-                let t = s.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(s.0 as *const _));
-                t
-            })
-        };
-        if let (Some(id), Some(name)) = (take(h.GetName()), take(h.GetUIName())) {
-            if !out.iter().any(|(_, n): &(String, String)| *n == name) {
-                out.push((id, name));
+/// The program that Windows opens files with that end like this, and all that say they can.
+unsafe fn openers(what: String) -> (String, String, Vec<Handler>) {
+    let called = |of: &str, how: ASSOCF| {
+        let mut buf = [0u16; 260];
+        let mut n = buf.len() as u32;
+        let r = AssocQueryStringW(how, ASSOCSTR_FRIENDLYAPPNAME, &HSTRING::from(of), None, Some(PWSTR(buf.as_mut_ptr())), &mut n);
+        if r.is_ok() { String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(0)]) } else { String::new() }
+    };
+    if what.contains('\\') {
+        let name = called(&what, ASSOCF_INIT_BYEXENAME);
+        return (what, name, Vec::new());
+    }
+    let ext = format!(".{what}");
+    (what, called(&ext, ASSOCF_INIT_IGNOREUNKNOWN), handlers(&ext))
+}
+
+/// Programs that say they can open files with this ending.
+unsafe fn handlers(ext: &str) -> Vec<Handler> {
+    let mut out: Vec<Handler> = Vec::new();
+    for h in all_handlers(ext) {
+        if let (Ok(id), Ok(name)) = (id_of(&h), h.GetUIName().map(|s| taken(s))) {
+            if !out.iter().any(|o| o.name == name) {
+                out.push(Handler { id, name });
             }
         }
     }
     out
+}
+/// What a program goes by, the same after every update: the name of an app from the Store, or the
+/// path of any other.
+unsafe fn id_of(h: &IAssocHandler) -> Res<String> {
+    let app = h.cast::<IObjectWithAppUserModelID>().and_then(|o| o.GetAppID()).map(|s| taken(s));
+    app.ok().filter(|a| a.contains('!')).map_or_else(|| h.GetName().map(|s| taken(s)), Ok)
 }
 unsafe fn all_handlers(ext: &str) -> Vec<IAssocHandler> {
     let mut out = Vec::new();
@@ -692,18 +701,71 @@ unsafe fn all_handlers(ext: &str) -> Vec<IAssocHandler> {
     }
     out
 }
+/// Opens files with a program: one that offers itself for them, one from the start menu, or any
+/// other by its path.
 unsafe fn open_by(paths: &[PathBuf], id: &str) -> Res<()> {
-    let ext = format!(".{}", paths.first().and_then(|p| p.extension()).map(|e| e.to_string_lossy()).unwrap_or_default());
-    let data: IDataObject = items(paths)?.BindToHandler(None, &BHID_DataObject)?;
-    for h in all_handlers(&ext) {
-        let name = h.GetName()?;
-        let same = name.to_string().unwrap_or_default() == id;
-        CoTaskMemFree(Some(name.0 as *const _));
-        if same {
-            return h.Invoke(&data);
+    let Some(first) = paths.first() else { return Ok(()) };
+    // Apps from the Store have no path, and the start menu knows where the others are.
+    let store = id.contains('!') && !id.contains('\\');
+    let (program, args) = if id.starts_with("shell:") { started_by(id)? } else { (id.to_string(), String::new()) };
+    let ext = format!(".{}", first.extension().map(|e| e.to_string_lossy()).unwrap_or_default());
+    for h in all_handlers(&ext).into_iter().filter(|_| args.is_empty()) {
+        if id_of(&h).is_ok_and(|i| i.eq_ignore_ascii_case(&program)) {
+            return h.Invoke(&items(paths)?.BindToHandler::<_, IDataObject>(None, &BHID_DataObject)?);
         }
     }
-    Err(E_FAIL.into())
+    // It doesn't offer itself for these files, which doesn't mean that it can't open them. Players
+    // make a playlist of what they get at once, and everything else gets files one by one.
+    let player = paths.iter().all(|p| matches!(kind::of(p.extension().unwrap_or_default().as_encoded_bytes()), Kind::Video | Kind::Audio));
+    let lines = lines(paths, player);
+    if store {
+        const HOST: PROPERTYKEY = key(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3, 14);
+        const LIKE_ANY_OTHER: u32 = 2;
+        let starter: IApplicationActivationManager = CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
+        let app = HSTRING::from(&program);
+        let Err(no) = starter.ActivateForFile(&app, &items(paths)?, w!("open")) else { return Ok(()) };
+        // Windows refuses, but a program that only comes from the Store can be started with a file.
+        let entry: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(format!("shell:AppsFolder\\{program}")), None)?;
+        if entry.GetUInt32(&HOST) != Ok(LIKE_ANY_OTHER) {
+            return Err(no);
+        }
+        return lines.iter().try_for_each(|l| starter.ActivateApplication(&app, &HSTRING::from(l), AO_NONE).map(|_| ()));
+    }
+    let program = PathBuf::from(program);
+    if !program.is_file() {
+        return Err(ERROR_FILE_NOT_FOUND.to_hresult().into());
+    }
+    lines.iter().try_for_each(|l| execute(&program, "", format!("{args} {l}").trim(), first.parent()))
+}
+
+/// Files as programs want to be given them: all at once, or one by one. A command can only be so
+/// long.
+fn lines(paths: &[PathBuf], together: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in paths {
+        let q = integrate::jump::quoted(p);
+        match out.last_mut().filter(|l| together && l.len() + q.len() < 20_000) {
+            Some(l) => *l += &format!(" {q}"),
+            None => out.push(q),
+        }
+    }
+    out
+}
+
+/// The program behind an entry of the start menu, and what it is started with.
+unsafe fn started_by(entry: &str) -> Res<(String, String)> {
+    const TARGET: PROPERTYKEY = key(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25, 2);
+    const ARGUMENTS: PROPERTYKEY = key(0x436f2667_14e2_4feb_b30a_146c53b5b674, 100);
+    let i: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(entry), None)?;
+    let program = taken(i.GetString(&TARGET)?);
+    Ok((program, i.GetString(&ARGUMENTS).map(|a| taken(a)).unwrap_or_default()))
+}
+
+/// A text that Windows made room for, which goes back to it.
+unsafe fn taken(s: PWSTR) -> String {
+    let t = s.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(s.0 as *const _));
+    t
 }
 
 /// Files as the shell refers to them.

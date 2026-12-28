@@ -113,7 +113,9 @@ pub enum Ask {
     // Things Windows does.
     Open { paths: Vec<PathBuf>, verb: String, args: String, dir: Option<PathBuf> },
     OpenWith(PathBuf),
-    Handlers(PathBuf),
+    /// What Windows opens files with that end like this, and what else offers to. The path of a
+    /// program asks for its name.
+    Openers(Vec<String>),
     /// Everything the start menu can start.
     Programs,
     OpenBy { paths: Vec<PathBuf>, handler: String },
@@ -193,6 +195,8 @@ pub enum Tell {
     /// The blob has a list of everything in an archive.
     Inside,
     Handlers(Vec<Handler>),
+    /// For each ending the program that Windows takes, and all that offer themselves.
+    Openers(Vec<(String, String, Vec<Handler>)>),
     /// The command someone chose in Windows' own menu that only this app can do.
     Verb(String),
     /// How things are after a [`Wish`], and what went wrong with it.
