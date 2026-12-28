@@ -4,6 +4,7 @@
 pub mod accounts;
 pub mod arrange;
 pub mod chrome;
+pub mod columns;
 pub mod desktop;
 pub mod dialog;
 pub mod doc;
@@ -68,6 +69,8 @@ use world::World;
 /// One or two panes next to each other.
 pub struct Tab {
     pub panes: Vec<Pane>,
+    /// The folders shown beside those, for the panes that show folders in columns.
+    pub strips: Vec<Pane>,
     pub active: usize,
     /// How much of the width the first pane gets.
     pub share: f32,
@@ -79,6 +82,13 @@ impl Tab {
     }
     pub fn pane_mut(&mut self) -> &mut Pane {
         &mut self.panes[self.active]
+    }
+    /// All lists in it, with the columns beside them.
+    pub fn lists(&self) -> impl Iterator<Item = &Pane> {
+        self.panes.iter().chain(&self.strips)
+    }
+    pub fn lists_mut(&mut self) -> impl Iterator<Item = &mut Pane> {
+        self.panes.iter_mut().chain(&mut self.strips)
     }
 }
 
@@ -129,6 +139,8 @@ pub enum Grab {
     PaneEdge,
     Column { side: u8, col: u8, from: f32, width: f32 },
     Tab { from: usize, at: f32, moved: bool },
+    /// The edge of a column in the columns view.
+    StripEdge { side: u8, n: u8 },
     Pin { from: usize, at: f32, moved: bool },
     Text(Wid),
     Slide(u16),
@@ -403,7 +415,7 @@ impl App {
         self.tabs[self.tab].pane_mut()
     }
     pub fn pane_by_id(&mut self, id: u32) -> Option<&mut Pane> {
-        self.tabs.iter_mut().flat_map(|t| &mut t.panes).find(|p| p.id == id)
+        self.tabs.iter_mut().flat_map(Tab::lists_mut).find(|p| p.id == id)
     }
     /// The pane on one side of the open tab.
     pub fn side_pane(&mut self, side: u8) -> Option<&mut Pane> {
@@ -414,7 +426,7 @@ impl App {
         let ids: Vec<u32> = places.iter().take(2).map(|_| self.id()).collect();
         let panes = places.into_iter().zip(&ids).map(|(p, &id)| Pane::new(id, p, &self.cfg)).collect();
         let at = if self.tabs.is_empty() { 0 } else { self.tab + 1 };
-        self.tabs.insert(at, Tab { panes, active: 0, share: 0.5 });
+        self.tabs.insert(at, Tab { panes, strips: Vec::new(), active: 0, share: 0.5 });
         if show {
             self.show_tab(at);
         }
@@ -453,6 +465,7 @@ impl App {
             self.closed.remove(0);
         }
         self.let_go(t.panes);
+        self.let_go(t.strips);
     }
 
     /// Everything that has to happen before a frame, and whatever is due by the clock.
@@ -461,7 +474,7 @@ impl App {
             f(self);
         }
         if let Some(until) = self.hold.take() {
-            while self.tabs[self.tab].panes.iter().any(|p| matches!(p.state, pane::State::Loading)) {
+            while self.tabs[self.tab].lists().any(|p| matches!(p.state, pane::State::Loading)) {
                 let left = until.saturating_duration_since(std::time::Instant::now());
                 match (!left.is_zero()).then(|| self.work.wait(left)).flatten() {
                     Some(f) => f(self),
@@ -469,7 +482,7 @@ impl App {
                 }
             }
         }
-        let due: Vec<u32> = self.tabs.iter().flat_map(|t| &t.panes).filter(|p| p.stale.is_some_and(|s| s <= now)).map(|p| p.id).collect();
+        let due: Vec<u32> = self.tabs.iter().flat_map(Tab::lists).filter(|p| p.stale.is_some_and(|s| s <= now)).map(|p| p.id).collect();
         for id in due {
             self.reload(id);
         }
@@ -482,6 +495,7 @@ impl App {
             self.work.run(|| remote::clean_up(false), |_, ()| {});
         }
         self.drag_tick();
+        self.drop_columns();
         self.look_tick(now);
         if self.close_when_done && self.jobs.is_empty() && self.dialogs.is_empty() {
             self.close_when_done = false;
@@ -554,7 +568,7 @@ impl App {
 
     /// When something is due next, on the app's own clock.
     pub fn next_due(&self) -> Option<f64> {
-        let panes = self.tabs.iter().flat_map(|t| &t.panes).filter_map(|p| p.stale);
+        let panes = self.tabs.iter().flat_map(Tab::lists).filter_map(|p| p.stale);
         panes.chain(self.ui.wake).chain(self.save_at).chain(self.rest_at).chain(self.index.next).chain(self.look.next_due()).min_by(f64::total_cmp)
     }
 

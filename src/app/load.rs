@@ -12,7 +12,7 @@ use super::arrange::Section;
 use super::pane::{Fix, Loaded, Spot, State};
 use super::place::{Place, Step};
 use super::work::Tx;
-use super::{App, Focus};
+use super::{App, Focus, Tab};
 use crate::config::{Config, Mode, Opened};
 use crate::helper::{Ask, Role, Tell};
 use crate::sys::fmt::{self, Ticks};
@@ -124,18 +124,13 @@ impl App {
     pub fn go_up(&mut self) {
         let p = self.here();
         let Some(up) = p.place.parent() else { return };
-        let from = match &p.place {
-            Place::Archive { file, inner } => match inner.rsplit('/').next() {
-                Some(n) if !n.is_empty() => Some(n.into()),
-                _ => file.file_name().map(|n| n.to_os_string()),
-            },
-            Place::Cloud { trail, .. } => trail.last().map(|s| s.name.clone().into()),
-            p => p.folder().and_then(Path::file_name).map(|n| n.to_os_string()),
-        };
-        let id = p.id;
+        let (id, from) = (p.id, p.place.leaf());
         self.go_in(id, up);
         if let (Some(p), Some(n)) = (self.pane_by_id(id), from) {
             p.want = vec![n];
+            if p.find_wanted() {
+                p.see = Some(false);
+            }
         }
     }
 
@@ -152,26 +147,34 @@ impl App {
             self.form.fields.clear();
             self.form.seek.clear();
         }
+        let spare = self.id();
         let cfg = &self.cfg;
-        let Some(p) = self.tabs.iter_mut().flat_map(|t| &mut t.panes).find(|p| p.id == id) else { return };
+        let Some(t) = self.tabs.iter_mut().find(|t| t.panes.iter().any(|p| p.id == id)) else { return };
+        let Some(p) = t.panes.iter_mut().find(|p| p.id == id) else { return };
+        // A column that shows this place already is taken over as it is, and what was open until
+        // now becomes a column.
+        let known = p.view.mode == Mode::Columns && p.place != place && p.swap_column(&mut t.strips, spare, &place, cfg);
         p.place = place;
-        p.watch = None;
         p.space = None;
         p.filter.set("");
         p.query = Default::default();
         p.want.clear();
+        p.want_first = false;
         p.restore = None;
         p.use_view(cfg);
         if let Some(s) = spot {
             p.want = s.name.into_iter().collect();
             p.restore = Some(s.scroll);
         }
-        // Until the new list is here the pane is empty, not full of the old folder's files.
-        p.show(Loaded { partial: true, ..Default::default() }, cfg, false);
-        p.scroll.jump(0.0);
-        p.cursor = None;
-        p.groups.clear();
-        self.load(id, false);
+        if !known {
+            p.watch = None;
+            // Until the new list is here the pane is empty, not full of the old folder's files.
+            p.show(Loaded { partial: true, ..Default::default() }, cfg, false);
+            p.scroll.jump(0.0);
+            p.cursor = None;
+            p.groups.clear();
+        }
+        self.load(id, known);
     }
 
     /// Reads a pane's place again, keeping what is selected.
@@ -180,13 +183,13 @@ impl App {
     }
 
     pub fn reload_all(&mut self) {
-        let ids: Vec<u32> = self.tabs.iter().flat_map(|t| &t.panes).map(|p| p.id).collect();
+        let ids: Vec<u32> = self.tabs.iter().flat_map(Tab::lists).map(|p| p.id).collect();
         ids.into_iter().for_each(|id| self.reload(id));
     }
 
-    fn load(&mut self, id: u32, same: bool) {
+    pub fn load(&mut self, id: u32, same: bool) {
         let now = self.ui.now;
-        let Some(p) = self.tabs.iter_mut().flat_map(|t| &mut t.panes).find(|p| p.id == id) else { return };
+        let Some(p) = self.tabs.iter_mut().flat_map(Tab::lists_mut).find(|p| p.id == id) else { return };
         p.cancel.cancel();
         p.cancel = Default::default();
         p.run += 1;
@@ -302,7 +305,7 @@ impl App {
             },
             move |app, sizes| {
                 let App { tabs, cfg, .. } = app;
-                let Some(p) = tabs.iter_mut().flat_map(|t| &mut t.panes).find(|p| p.id == run.id && p.run == run.run) else { return };
+                let Some(p) = tabs.iter_mut().flat_map(Tab::lists_mut).find(|p| p.id == run.id && p.run == run.run) else { return };
                 let Some(sizes) = sizes.filter(|s| !s.is_empty()) else { return };
                 for i in 0..p.list.len() {
                     // A link's contents belong to where they really are.
@@ -535,7 +538,7 @@ impl App {
     pub fn loaded(&mut self, run: Run, got: Result<Loaded, Fault>) {
         let cfg = &self.cfg;
         let same = run.same;
-        let Some(p) = self.tabs.iter_mut().flat_map(|t| &mut t.panes).find(|p| p.id == run.id && p.run == run.run) else { return };
+        let Some(p) = self.tabs.iter_mut().flat_map(Tab::lists_mut).find(|p| p.id == run.id && p.run == run.run) else { return };
         match got {
             Ok(got) => {
                 let done = !got.partial;
@@ -547,6 +550,9 @@ impl App {
                         p.scroll.jump(y);
                     } else if !same {
                         p.scroll.to = p.scroll.to.max(0.0);
+                    }
+                    if std::mem::take(&mut p.want_first) && p.picked.count == 0 && p.len() > 0 {
+                        p.pick_only(p.cursor.unwrap_or(0));
                     }
                 }
                 if p.view.mode == Mode::Details && p.cursor.is_none() && !p.order.is_empty() && done && !same {
@@ -569,7 +575,7 @@ impl App {
     /// Asks every watched folder whether it changed.
     pub fn check_watches(&mut self) {
         let now = self.ui.now.max(0.0);
-        for p in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+        for p in self.tabs.iter_mut().flat_map(Tab::lists_mut) {
             if p.watch.as_mut().is_some_and(|w| w.changed()) {
                 // Programs often change many files in a row, so give them a moment to finish.
                 p.stale = p.stale.or(Some(now + 0.15));

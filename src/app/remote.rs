@@ -164,7 +164,7 @@ impl App {
         let start = format!("{account}|");
         self.seen.retain(|s| !s.0.starts_with(&start));
         let now = self.ui.now;
-        for p in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+        for p in self.tabs.iter_mut().flat_map(super::Tab::lists_mut) {
             if matches!(&p.place, Place::Cloud { account: a, .. } if a == account) {
                 p.stale = Some(now);
             }

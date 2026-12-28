@@ -247,7 +247,7 @@ impl App {
         let keys: FxSet<String> = dirs.iter().map(|d| path_key(d)).collect();
         let now = self.ui.now;
         let mut counted = false;
-        for p in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+        for p in self.tabs.iter_mut().flat_map(super::Tab::lists_mut) {
             if let Place::Space(d) = &p.place {
                 counted |= dirs.iter().any(|t| t.starts_with(d));
             }
