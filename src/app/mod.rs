@@ -165,7 +165,7 @@ pub enum Grab {
     Tab { from: usize, at: f32, moved: bool },
     /// The edge of a column in the columns view.
     StripEdge { side: u8, n: u8 },
-    Pin { from: usize, at: f32, moved: bool },
+    Pin { section: &'static str, from: usize, at: f32, moved: bool },
     Text(Wid),
     Slide(u16),
     /// A row of a list that is put in order.

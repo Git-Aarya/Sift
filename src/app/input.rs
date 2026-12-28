@@ -7,7 +7,7 @@ use super::files::marquee;
 use super::form::Press;
 use super::place::Place;
 use super::remote::Inner;
-use super::side::{pin_gap, What};
+use super::side::{gap_at, What};
 use super::{Act, App, Focus, Grab};
 use crate::cmd::{Cmd, Key};
 use crate::config::{Mode, Typing};
@@ -171,9 +171,9 @@ impl App {
                 }
                 self.grab = Grab::Tab { from: to, at, moved: true };
             }
-            Grab::Pin { from, at, moved } => {
+            Grab::Pin { section, from, at, moved } => {
                 if moved || (y - at).abs() > SLOP {
-                    self.grab = Grab::Pin { from, at, moved: true };
+                    self.grab = Grab::Pin { section, from, at, moved: true };
                 }
             }
             Grab::Slide(i) => self.slide_to(i, x, y),
@@ -351,8 +351,8 @@ impl App {
                 self.grab = Grab::Tab { from: i as usize, at, moved: false };
             }
             Wid::Side(i) => {
-                if let Some(r) = self.side.rows.get(i as usize).filter(|r| r.section == "pinned") {
-                    self.grab = Grab::Pin { from: r.index, at: y, moved: false };
+                if let Some((section, from)) = self.side.rows.get(i as usize).and_then(|r| Some((r.section, r.own?))) {
+                    self.grab = Grab::Pin { section, from, at: y, moved: false };
                 }
             }
             Wid::Row(side, pos) => self.press_row(side, pos as usize, x, y, clicks, m),
@@ -499,11 +499,9 @@ impl App {
                     }
                     return;
                 }
-                Grab::Pin { from, moved: true, .. } => {
-                    if let Some((to, _)) = pin_gap(&self.side, y) {
-                        let pin = self.cfg.pins.remove(from);
-                        self.cfg.pins.insert(if to > from { to - 1 } else { to }.min(self.cfg.pins.len()), pin);
-                        self.changed();
+                Grab::Pin { section, from, moved: true, .. } => {
+                    if let Some((to, _)) = gap_at(&self.side, section, y) {
+                        self.move_in_side(section, from, to);
                     }
                     return;
                 }

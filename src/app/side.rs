@@ -1,10 +1,11 @@
 //! The sidebar: pinned folders, drives, cloud accounts, tags and saved searches.
 
-use connect::Service;
+use connect::{Account, Service};
 use gfx::{Color, Rect};
 
-use super::place::{drive_glyph, service_glyph, Names, Place};
+use super::home::service_name;
 use super::input::Mods;
+use super::place::{drive_glyph, service_glyph, Names, Place};
 use super::{App, Focus, Grab};
 use crate::cmd::{Cmd, Key};
 use crate::config::Config;
@@ -41,9 +42,11 @@ pub struct Row {
     /// How full a drive is.
     pub used: Option<f32>,
     pub note: String,
+    /// More about it, for the mouse that rests there and for the search box.
+    pub tip: String,
     pub section: &'static str,
-    /// Position within its section, for reordering.
-    pub index: usize,
+    /// Its place in the list it comes from, if it can be moved there.
+    pub own: Option<usize>,
 }
 
 pub enum What {
@@ -54,8 +57,16 @@ pub enum What {
 }
 
 impl Row {
-    fn new(what: What, title: impl Into<String>, glyph: char, section: &'static str, index: usize) -> Self {
-        Self { what, title: title.into(), glyph, tint: None, used: None, note: String::new(), section, index }
+    fn new(what: What, title: impl Into<String>, glyph: char, section: &'static str) -> Self {
+        Self { what, title: title.into(), glyph, tint: None, used: None, note: String::new(), tip: String::new(), section, own: None }
+    }
+    fn own(mut self, i: usize) -> Self {
+        self.own = Some(i);
+        self
+    }
+    fn account(a: &Account, section: &'static str, i: usize) -> Self {
+        let to = Place::Cloud { account: a.id.clone(), trail: Vec::new() };
+        Self { tip: format!("{}, {}", service_name(a.service), a.label), ..Self::new(What::Go(to), a.title(), service_glyph(a.service), section).own(i) }
     }
     fn height(&self) -> f32 {
         match self.what {
@@ -69,6 +80,14 @@ impl Row {
             What::Go(p) => Some(p),
             _ => None,
         }
+    }
+}
+
+fn section_of(s: Service) -> &'static str {
+    match s {
+        Service::GitHub => "code",
+        s if s.is_mail() => "mail",
+        _ => "cloud",
     }
 }
 
@@ -89,24 +108,31 @@ impl Default for Side {
     }
 }
 
-fn is_mail(s: Service) -> bool {
-    matches!(s, Service::Gmail | Service::Outlook | Service::Imap)
-}
-
 pub fn make(cfg: &Config, names: Names) -> Vec<Row> {
     let world = names.world;
-    let go = |p: Place, section, index| {
+    let go = |p: Place, section| {
         let (title, glyph) = (names.title(&p), names.glyph(&p));
-        Row::new(What::Go(p), title, glyph, section, index)
+        Row::new(What::Go(p), title, glyph, section)
     };
-    let mut out = vec![go(Place::Home, "", 0), go(Place::Recent, "", 1)];
+    let mut out = vec![go(Place::Home, ""), go(Place::Recent, "")];
+    let accounts = |section: &'static str| {
+        let here = cfg.accounts.iter().enumerate().filter(move |(_, a)| section_of(a.service) == section);
+        here.clone().map(move |(i, a)| {
+            let mut r = Row::account(a, section, i);
+            // One address can be the name of several accounts.
+            if here.clone().filter(|(_, b)| b.title().eq_ignore_ascii_case(a.title())).count() > 1 {
+                r.note = service_name(a.service).trim_start_matches("Google ").into();
+            }
+            r
+        })
+    };
     for id in &cfg.sections {
         let Some(&(id, title)) = SECTIONS.iter().find(|s| s.0 == id) else { continue };
         let mut rows: Vec<Row> = Vec::new();
         match id {
             "pinned" => {
                 for (i, pin) in cfg.pins.iter().enumerate() {
-                    let mut r = go(Place::at(pin.path.clone()), id, i);
+                    let mut r = go(Place::at(pin.path.clone()), id).own(i);
                     if !pin.name.is_empty() {
                         r.title = pin.name.clone();
                     }
@@ -115,63 +141,57 @@ pub fn make(cfg: &Config, names: Names) -> Vec<Row> {
                 }
             }
             "drives" => {
-                for (i, d) in world.drives.iter().enumerate() {
-                    let mut r = Row::new(What::Go(Place::Folder(d.root.clone())), d.title(), drive_glyph(d.kind), id, i);
+                for d in &world.drives {
+                    let mut r = Row::new(What::Go(Place::Folder(d.root.clone())), d.title(), drive_glyph(d.kind), id);
                     if let Some(free) = d.room() {
                         r.used = Some(d.used_part());
                         r.note = format!("{} free", fmt::size(free));
                     }
                     rows.push(r);
                 }
-                for (i, (name, path)) in world.linux.iter().enumerate() {
-                    rows.push(Row::new(What::Go(Place::Folder(path.clone())), name.clone(), glyph::LINUX, id, 100 + i));
+                for (name, path) in &world.linux {
+                    rows.push(Row::new(What::Go(Place::Folder(path.clone())), name.clone(), glyph::LINUX, id));
                 }
-                rows.push(go(Place::Net(String::new()), id, 200));
+                rows.push(go(Place::Net(String::new()), id));
             }
             "cloud" => {
-                for (i, s) in world.synced.iter().enumerate() {
-                    rows.push(Row::new(What::Go(Place::Folder(s.path.clone())), s.name.clone(), glyph::CLOUD, id, i));
+                for s in &world.synced {
+                    rows.push(Row::new(What::Go(Place::Folder(s.path.clone())), s.name.clone(), glyph::CLOUD, id));
                 }
-                for (i, a) in cfg.accounts.iter().enumerate().filter(|(_, a)| matches!(a.service, Service::GoogleDrive | Service::OneDrive | Service::Rclone)) {
-                    rows.push(Row::new(What::Go(Place::Cloud { account: a.id.clone(), trail: Vec::new() }), a.label.clone(), service_glyph(a.service), id, 100 + i));
-                }
-                rows.push(Row::new(What::Do(Cmd::Accounts), "Connect an account\u{2026}", glyph::ADD, id, 999));
+                rows.extend(accounts(id));
+                rows.push(Row::new(What::Do(Cmd::Accounts), "Connect an account\u{2026}", glyph::ADD, id));
             }
-            "mail" | "code" => {
-                for (i, a) in cfg.accounts.iter().enumerate().filter(|(_, a)| if id == "mail" { is_mail(a.service) } else { a.service == Service::GitHub }) {
-                    rows.push(Row::new(What::Go(Place::Cloud { account: a.id.clone(), trail: Vec::new() }), a.label.clone(), service_glyph(a.service), id, i));
-                }
-            }
+            "mail" | "code" => rows.extend(accounts(id)),
             "tags" => {
                 let used = |t: u8| cfg.tags.values().any(|v| v.contains(&t)) || cfg.tag_names.get(t as usize).is_some_and(|n| !n.is_empty());
                 for t in (0..TAGS.len() as u8).filter(|&t| used(t)) {
-                    let mut r = go(Place::Tag(t), id, t as usize);
+                    let mut r = go(Place::Tag(t), id);
                     r.glyph = glyph::DOT;
                     r.tint = Some(TAGS[t as usize].1);
                     rows.push(r);
                 }
             }
             "smart" => {
-                for (i, (name, text, glyph)) in SMART.iter().enumerate() {
-                    rows.push(Row::new(What::Go(Place::Search { text: (*text).into(), within: None }), *name, *glyph, id, i));
+                for (name, text, glyph) in SMART {
+                    rows.push(Row::new(What::Go(Place::Search { text: text.into(), within: None }), name, glyph, id));
                 }
                 for (i, s) in cfg.searches.iter().enumerate() {
-                    rows.push(Row::new(What::Go(Place::Search { text: s.text.clone(), within: s.within.clone() }), s.name.clone(), glyph::SEARCH, id, 100 + i));
+                    rows.push(Row::new(What::Go(Place::Search { text: s.text.clone(), within: s.within.clone() }), s.name.clone(), glyph::SEARCH, id).own(i));
                 }
             }
-            _ => rows.extend(cfg.workspaces.iter().enumerate().map(|(i, w)| Row::new(What::Workspace(i), w.name.clone(), glyph::TILES, id, i))),
+            _ => rows.extend(cfg.workspaces.iter().enumerate().map(|(i, w)| Row::new(What::Workspace(i), w.name.clone(), glyph::TILES, id).own(i))),
         }
         if rows.is_empty() {
             continue;
         }
         let folded = cfg.folded.iter().any(|f| f == id);
-        out.push(Row::new(What::Head { folded }, title, ' ', id, 0));
+        out.push(Row::new(What::Head { folded }, title, ' ', id));
         if !folded {
             out.append(&mut rows);
         }
     }
-    out.push(Row::new(What::Head { folded: false }, "", ' ', "end", 0));
-    out.push(go(Place::Bin, "end", 0));
+    out.push(Row::new(What::Head { folded: false }, "", ' ', "end"));
+    out.push(go(Place::Bin, "end"));
     out
 }
 
@@ -231,6 +251,18 @@ impl App {
         let Some(row) = self.side.rows.get(at) else { return false };
         let folded = if let What::Head { folded } = row.what { Some(folded) } else { None };
         let rows = &self.side.rows;
+        // The same keys move rows in the lists of the settings.
+        if let (0x26 | 0x28, true, false, Some(from)) = (k.code, k.alt, k.ctrl || k.shift, row.own) {
+            let (section, down) = (row.section, k.code == 0x28);
+            let near = |i: &usize| rows[*i].section == section && rows[*i].own.is_some();
+            if let Some(to) = if down { (at + 1..n).find(near) } else { (0..at).rev().find(near) } {
+                let gap = rows[to].own.unwrap_or(from) + down as usize;
+                self.move_in_side(section, from, gap);
+                self.side.at = to;
+            }
+            self.side.see = true;
+            return true;
+        }
         let to = match k.code {
             _ if k.alt => return false,
             0x26 => (0..at).rev().find(|&i| named(&rows[i])),
@@ -266,7 +298,11 @@ impl App {
                 self.focus = Focus::Files;
                 None
             }
-            0x27 | 0x2e | 0x71 => None,
+            0x71 => {
+                self.name_row(at);
+                None
+            }
+            0x27 | 0x2e => None,
             _ => return false,
         };
         if let Some(to) = to.filter(|&t| t < n) {
@@ -279,6 +315,56 @@ impl App {
     fn click_side(&mut self, at: usize, m: Mods) {
         let head = matches!(self.side.rows.get(at).map(|r| &r.what), Some(What::Head { .. }));
         self.click(if head { Wid::SideFold(at as u16) } else { Wid::Side(at as u16) }, m);
+    }
+
+    /// Moves something in the sidebar to a gap in its section.
+    pub fn move_in_side(&mut self, section: &str, from: usize, gap: usize) {
+        fn shift<T>(list: &mut Vec<T>, from: usize, gap: usize) {
+            if from < list.len() {
+                let x = list.remove(from);
+                list.insert(if gap > from { gap - 1 } else { gap }.min(list.len()), x);
+            }
+        }
+        let c = &mut self.cfg;
+        match section {
+            "pinned" => shift(&mut c.pins, from, gap),
+            "smart" => shift(&mut c.searches, from, gap),
+            "workspaces" => shift(&mut c.workspaces, from, gap),
+            _ => shift(&mut c.accounts, from, gap),
+        }
+        self.changed();
+    }
+
+    /// Gives something in the sidebar another name. The folder or account behind it keeps its own.
+    pub fn name_row(&mut self, i: usize) {
+        let Some(row) = self.side.rows.get(i) else { return };
+        let title = row.title.clone();
+        let old = title.clone();
+        let put: Box<dyn Fn(&mut Config, String)> = match (&row.what, row.section, row.own) {
+            (What::Go(Place::Tag(t)), ..) => {
+                let t = *t as usize;
+                Box::new(move |c, s| {
+                    c.tag_names.resize(c.tag_names.len().max(TAGS.len()), String::new());
+                    c.tag_names[t] = if s == TAGS[t].0 { String::new() } else { s };
+                })
+            }
+            (_, "pinned", Some(n)) => {
+                let Some(path) = self.cfg.pins.get(n).map(|p| p.path.clone()) else { return };
+                let real = self.names().title(&Place::at(path.clone()));
+                Box::new(move |c, s| c.pins.iter_mut().filter(|p| p.path == path).for_each(|p| p.name = if s == real { String::new() } else { s.clone() }))
+            }
+            (What::Go(Place::Cloud { account, .. }), ..) => {
+                let id = account.clone();
+                Box::new(move |c, s| c.accounts.iter_mut().filter(|a| a.id == id).for_each(|a| a.name = if s == a.label { String::new() } else { s.clone() }))
+            }
+            (_, "smart", Some(_)) => Box::new(move |c, s| c.searches.iter_mut().filter(|q| q.name == old).for_each(|q| q.name = s.clone())),
+            (What::Workspace(_), ..) => Box::new(move |c, s| c.workspaces.iter_mut().filter(|w| w.name == old).for_each(|w| w.name = s.clone())),
+            _ => return,
+        };
+        self.prompt("Rename in the sidebar", glyph::RENAME, "Name", &title, "Rename", move |app, s| {
+            put(&mut app.cfg, s);
+            app.changed();
+        });
     }
 
     /// Goes to the next row that starts with a letter.
@@ -383,9 +469,10 @@ impl App {
             }
             let id = Wid::Side(i as u16);
             let r = Rect::new(b.x, b.y + 0.5, b.w, h - 1.0);
-            ui.hit_with(id, r, Cursor::Arrow, row.place().and_then(|p| p.folder()).map(|p| p.to_string_lossy()).as_deref());
+            let path = row.place().and_then(|p| p.folder()).map(|p| p.to_string_lossy());
+            ui.hit_with(id, r, Cursor::Arrow, path.as_deref().or(Some(row.tip.as_str()).filter(|t| !t.is_empty())));
             let on = row.place() == Some(here);
-            let lifted = matches!(grab, Grab::Pin { from, moved: true, .. } if row.section == "pinned" && *from == row.index);
+            let lifted = matches!(grab, Grab::Pin { section, from, moved: true, .. } if row.section == *section && row.own == Some(*from));
             if on {
                 let c = ui.t.select;
                 ui.c.round(r, 7.0, c);
@@ -427,9 +514,9 @@ impl App {
                 ui.c.round(Rect::new(track.x, track.y, (track.w * used).max(3.0), 3.0), 1.5, fill);
             }
         }
-        // Where a dragged pin would go.
-        if let Grab::Pin { moved: true, .. } = grab {
-            if let Some(y) = ui.mouse.and_then(|m| pin_gap(side, m.1)).map(|g| g.1) {
+        // Where a dragged row would go.
+        if let Grab::Pin { section, moved: true, .. } = grab {
+            if let Some(y) = ui.mouse.and_then(|m| gap_at(side, section, m.1)).map(|g| g.1) {
                 let c = ui.t.link;
                 ui.c.round(Rect::new(r.x + 16.0, y - 1.0, r.w - 26.0, 2.0), 1.0, c);
             }
@@ -442,8 +529,9 @@ impl App {
     }
 }
 
-/// The gap between pins closest to a height: the position in the list, and where to draw a line.
-pub fn pin_gap(side: &Side, y: f32) -> Option<(usize, f32)> {
+/// The gap between the rows of a section that is closest to a height: the position in the list they
+/// come from, and where to draw a line.
+pub fn gap_at(side: &Side, section: &str, y: f32) -> Option<(usize, f32)> {
     let mut top = side.area.y - side.scroll.at;
     let mut best: Option<(usize, f32)> = None;
     let mut consider = |i: usize, at: f32| {
@@ -453,11 +541,91 @@ pub fn pin_gap(side: &Side, y: f32) -> Option<(usize, f32)> {
     };
     for r in &side.rows {
         let h = r.height();
-        if r.section == "pinned" && !matches!(r.what, What::Head { .. }) {
-            consider(r.index, top);
-            consider(r.index + 1, top + h);
+        if let Some(i) = r.own.filter(|_| r.section == section) {
+            consider(i, top);
+            consider(i + 1, top + h);
         }
         top += h;
     }
     best.filter(|b| (b.1 - y).abs() < 60.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::stage::Stage;
+    use super::*;
+    use crate::config::{Pin, SavedSearch};
+
+    #[test]
+    fn own_rows_can_be_moved_and_named() {
+        let mut s = Stage::new("side-rows", &["One/1", "Two/2"]);
+        let account = |id: &str, service, label: &str| Account { id: id.into(), service, label: label.into(), name: String::new(), client_id: String::new(), host: String::new(), write: false };
+        s.0.cfg.sections = SECTIONS.map(|s| s.0.to_string()).to_vec();
+        s.0.cfg.pins = ["One", "Two"].map(|n| Pin { path: s.1.join(n), name: String::new() }).to_vec();
+        s.0.cfg.accounts = vec![account("a", Service::Gmail, "a@x"), account("b", Service::GoogleDrive, "b@x"), account("c", Service::Gmail, "c@x")];
+        s.0.cfg.searches = vec![SavedSearch { name: "Old".into(), text: "old".into(), within: None }];
+        s.0.changed();
+        s.frame();
+        let titles = |s: &Stage, section: &str| s.0.side.rows.iter().filter(|r| r.section == section && r.own.is_some()).map(|r| r.title.clone()).collect::<Vec<_>>();
+        let go = |s: &mut Stage, title: &str| {
+            s.0.focus_side();
+            s.0.side.at = s.0.side.rows.iter().position(|r| r.title == title).unwrap();
+        };
+        let press = |s: &mut Stage, key: &str| {
+            s.0.key(Key::parse(key).unwrap());
+            s.frame();
+        };
+        assert_eq!(titles(&s, "mail"), ["a@x", "c@x"]);
+
+        // Up past the other one of its kind, whatever is between them in the settings.
+        go(&mut s, "c@x");
+        press(&mut s, "Alt+Up");
+        assert_eq!((titles(&s, "mail"), titles(&s, "cloud")), (vec!["c@x".to_string(), "a@x".into()], vec!["b@x".to_string()]));
+        press(&mut s, "Alt+Up");
+        assert_eq!(s.0.side.rows[s.0.side.at].title, "c@x", "it stays in its section");
+        press(&mut s, "Alt+Down");
+        assert_eq!(titles(&s, "mail"), ["a@x", "c@x"]);
+        go(&mut s, "One");
+        press(&mut s, "Alt+Down");
+        assert_eq!(titles(&s, "pinned"), ["Two", "One"]);
+
+        let name = |s: &mut Stage, old: &str, new: &str| {
+            go(s, old);
+            press(s, "F2");
+            assert_eq!(s.0.form.text("text"), old);
+            s.0.form.set("text", new);
+            s.0.accept_dialog();
+            s.frame();
+        };
+        name(&mut s, "One", "First");
+        name(&mut s, "c@x", "Work");
+        name(&mut s, "Old", "New");
+        assert_eq!((titles(&s, "pinned"), titles(&s, "mail"), titles(&s, "smart")), (vec!["Two".to_string(), "First".into()], vec!["a@x".to_string(), "Work".into()], vec!["New".to_string()]));
+        let work = |s: &Stage| s.0.cfg.accounts.iter().find(|a| a.id == "c").map(|a| (a.name.clone(), a.label.clone())).unwrap();
+        assert!(s.0.cfg.pins[1].path.ends_with("One"), "the folder keeps its name");
+        assert_eq!(work(&s), ("Work".to_string(), "c@x".to_string()));
+        // Their own name again is no name.
+        name(&mut s, "First", "One");
+        name(&mut s, "Work", "c@x");
+        assert!(s.0.cfg.pins[1].name.is_empty() && work(&s).0.is_empty());
+    }
+
+    #[test]
+    fn tags_have_names() {
+        let mut s = Stage::new("tag-names", &["a"]);
+        let shown = |s: &Stage| s.0.side.rows.iter().filter(|r| r.section == "tags" && !matches!(r.what, What::Head { .. })).map(|r| r.title.clone()).collect::<Vec<_>>();
+        s.0.run(Cmd::TagNames);
+        s.frame();
+        s.0.form.set("tag 0", " Urgent ");
+        s.0.accept_dialog();
+        s.frame();
+        assert_eq!(shown(&s), ["Urgent"]);
+        s.0.run(Cmd::TagNames);
+        s.frame();
+        assert_eq!(s.0.form.text("tag 0"), "Urgent");
+        s.0.form.set("tag 0", "");
+        s.0.accept_dialog();
+        s.frame();
+        assert!(shown(&s).is_empty() && s.0.cfg.tag_names.is_empty());
+    }
 }

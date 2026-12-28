@@ -11,7 +11,7 @@ use super::ops::capital;
 use super::place::Place;
 use super::remote::Inner;
 use super::run::path_key;
-use super::side::pin_gap;
+use super::side::gap_at;
 use super::{App, Grab};
 use crate::ui::{glyph, Wid};
 use crate::config::Pin;
@@ -155,7 +155,7 @@ impl App {
         let id = self.ui.at(x, y);
         let panes = &self.tabs[self.tab].panes;
         // Folders can be pinned by dropping them between two pins.
-        if let (Wid::Side(_) | Wid::SideBlank | Wid::SideFold(_), Some((at, line))) = (id, pin_gap(&self.side, y)) {
+        if let (Wid::Side(_) | Wid::SideBlank | Wid::SideFold(_), Some((at, line))) = (id, gap_at(&self.side, "pinned", y)) {
             let on_pin = matches!(id, Wid::Side(i) if self.side.rows.get(i as usize).is_some_and(|r| r.section == "pinned"));
             let near = if on_pin { 5.0 } else { 14.0 };
             if (line - y).abs() < near && !paths.is_empty() && paths.iter().all(|p| !self.is_pinned(p)) {
@@ -424,7 +424,7 @@ impl App {
             Wid::Blank(s) => self.tabs[self.tab].panes.get(s as usize).map(|p| (p.area.inset(2.0, 2.0), self.ui.corner - 2.0)),
             id => self.ui.rect_of(id).map(|r| (r.inset(1.0, 1.0), 7.0)),
         };
-        let gap = matches!(o.target, Target::Pins(_)).then(|| pin_gap(&self.side, my)).flatten();
+        let gap = matches!(o.target, Target::Pins(_)).then(|| gap_at(&self.side, "pinned", my)).flatten();
         let text = if say.is_empty() { capital(&what) } else { say };
         let muted = o.effect == Effect::None;
         let ui = &mut self.ui;
