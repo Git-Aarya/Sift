@@ -32,6 +32,8 @@ pub enum Error {
     BadName,
     /// The Recycle Bin can't take it: too large, or the drive has none.
     NoBin,
+    /// Somebody stopped it.
+    Stopped,
     Other(String),
 }
 
@@ -47,6 +49,7 @@ impl std::fmt::Display for Error {
             Error::IntoItself => "A folder can't be put inside itself.",
             Error::BadName => "That name can't be used on this drive.",
             Error::NoBin => "The Recycle Bin can't take this.",
+            Error::Stopped => "It was stopped.",
             Error::Other(m) => m,
         })
     }
@@ -123,7 +126,7 @@ pub struct Report {
 }
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File, Metadata},
     io,
     os::windows::{
@@ -372,58 +375,81 @@ fn rename(src: &Path, dest: &Path, replace: bool) -> Result<(), Error> {
     }
     Ok(())
 }
+/// Gives many files new names at once, each within its folder. Names may trade places. When one of
+/// them can't be changed, all of them keep their names.
 pub fn rename_all(pairs: &[(PathBuf, PathBuf)]) -> Result<(), (usize, Error)> {
+    rename_all_with(pairs, &mut |_, _| true)
+}
+/// The same, saying how many of how many steps are done. Answering `false` takes everything back.
+pub fn rename_all_with(
+    pairs: &[(PathBuf, PathBuf)],
+    step: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<(), (usize, Error)> {
+    // Most of the time all files are in one folder, which only has to be looked up once.
+    let mut folders: HashMap<PathBuf, String> = HashMap::new();
+    let mut key = |p: &Path| -> Result<(String, String), Error> {
+        let dir = parent(p);
+        let folder = match folders.get(dir) {
+            Some(f) => f.clone(),
+            None => {
+                let f = real(dir)?.to_string_lossy().to_lowercase();
+                folders.insert(dir.to_owned(), f.clone());
+                f
+            }
+        };
+        let name = p.file_name().ok_or(Error::BadName)?;
+        let whole = Path::new(&folder).join(name.to_string_lossy().to_lowercase());
+        Ok((folder, whole.to_string_lossy().into_owned()))
+    };
     let mut srcs = HashSet::new();
     let mut dests = HashSet::new();
-    let mut planned = vec![];
+    let mut to = vec![];
     for (i, (a, b)) in pairs.iter().enumerate() {
+        let (from_dir, from_key) = key(a).map_err(|e| (i, e))?;
+        let (to_dir, to_key) = key(b).map_err(|e| (i, e))?;
         if b.file_name()
             .and_then(|s| s.to_str())
             .is_none_or(|n| name_problem(n).is_some())
-            || !same(
-                &real(parent(a)).map_err(|e| (i, e))?,
-                &real(parent(b)).map_err(|e| (i, e))?,
-            )
+            || from_dir != to_dir
         {
             return Err((i, Error::BadName));
         }
         safe_root(a).map_err(|e| (i, e))?;
-        let key = |p: &Path| -> Result<String, Error> {
-            Ok(real(parent(p))?
-                .join(p.file_name().ok_or(Error::BadName)?)
-                .to_string_lossy()
-                .to_lowercase())
-        };
-        if !srcs.insert(key(a).map_err(|e| (i, e))?) || !dests.insert(key(b).map_err(|e| (i, e))?) {
+        if !srcs.insert(from_key) || !dests.insert(to_key.clone()) {
             return Err((i, Error::BadName));
         }
-        planned.push((a, b, unique(parent(a)).map_err(|e| (i, e))?))
+        to.push(to_key);
     }
-    for (i, (_, b, _)) in planned.iter().enumerate() {
-        if fs::symlink_metadata(b).is_ok()
-            && !srcs.contains(
-                &real(parent(b))
-                    .map_err(|e| (i, e))?
-                    .join(b.file_name().ok_or((i, Error::BadName))?)
-                    .to_string_lossy()
-                    .to_lowercase(),
-            )
-        {
+    for (i, ((_, b), key)) in pairs.iter().zip(&to).enumerate() {
+        if !srcs.contains(key) && fs::symlink_metadata(b).is_ok() {
             return Err((i, Error::BadName));
         }
     }
-    let mut history: Vec<(&Path, &Path)> = vec![];
     let overlap = !srcs.is_disjoint(&dests);
+    // Through names nobody has, when some of the new names are still in use.
+    let planned: Vec<(&Path, &Path, PathBuf)> = pairs
+        .iter()
+        .enumerate()
+        .map(|(i, (a, b))| {
+            let tmp = if overlap { unique(parent(a)).map_err(|e| (i, e))? } else { PathBuf::new() };
+            Ok((a.as_path(), b.as_path(), tmp))
+        })
+        .collect::<Result<_, (usize, Error)>>()?;
+    let total = planned.len() * (1 + usize::from(overlap));
+    let mut history: Vec<(&Path, &Path)> = vec![];
     for phase in 0..=usize::from(overlap) {
         for (i, (from, to, tmp)) in planned.iter().enumerate() {
-            let (a, b) = if !overlap {
-                (*from, *to)
+            let (a, b): (&Path, &Path) = if !overlap {
+                (from, to)
             } else if phase == 0 {
-                (*from, tmp)
+                (from, tmp)
             } else {
-                (tmp, *to)
+                (tmp, to)
             };
-            if let Err(e) = rename(a, b, false) {
+            let done = history.len();
+            let go_on = done % 32 != 0 || step(done, total);
+            let tried = if go_on { rename(a, b, false) } else { Err(Error::Stopped) };
+            if let Err(e) = tried {
                 for (a, b) in history.into_iter().rev() {
                     // Another program can get in the way of this too. Then people have to know
                     // where their file is.
@@ -1743,6 +1769,28 @@ mod tests {
         drop(locked);
         assert_eq!(fs::read(&a).unwrap(), b"y");
         assert!(!c.exists());
+        // Stopping halfway leaves everything as it was, also when names trade places.
+        let swap = [(a.clone(), b.clone()), (b.clone(), a.clone())];
+        let before = (fs::read(&a).unwrap(), fs::read(&b).unwrap());
+        let mut steps = vec![];
+        rename_all_with(&swap, &mut |n, of| {
+            steps.push((n, of));
+            true
+        })
+        .unwrap();
+        assert_eq!(steps, [(0, 4)]);
+        assert_eq!((fs::read(&b).unwrap(), fs::read(&a).unwrap()), before);
+        rename_all(&swap).unwrap();
+        let many: Vec<_> = (0..70).map(|i| (d.0.join(format!("m{i}")), d.0.join(format!("m{}", i + 1)))).collect();
+        many.iter().for_each(|m| fs::write(&m.0, m.0.to_string_lossy().as_bytes()).unwrap());
+        let stopped = rename_all_with(&many, &mut |n, _| n < 96);
+        assert!(matches!(stopped, Err((_, Error::Stopped))));
+        for (from, _) in &many {
+            assert_eq!(fs::read(from).unwrap(), from.to_string_lossy().as_bytes());
+        }
+        assert!(fs::read_dir(&d.0).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".op-")));
+        rename_all(&many).unwrap();
+        assert_eq!(fs::read(d.0.join("m70")).unwrap(), d.0.join("m69").to_string_lossy().as_bytes());
         rename_all(&[(a.clone(), d.0.join("A"))]).unwrap();
         assert!(fs::read_dir(&d.0)
             .unwrap()
