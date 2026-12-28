@@ -124,6 +124,7 @@ commands! {
     AsDetails, "Details view", g::LIST, "Ctrl+1", "list columns table";
     AsTiles, "Tiles view", g::TILES, "Ctrl+2", "compact";
     AsGrid, "Grid view", g::GRID, "Ctrl+3", "icons thumbnails gallery large";
+    AsColumns, "Columns view", g::BESIDE, "Ctrl+4", "miller finder folders side by side";
     Bigger, "Larger icons", g::ADD, "Ctrl+Equals Ctrl+Plus", "zoom in";
     Smaller, "Smaller icons", g::MINIMIZE, "Ctrl+Minus", "zoom out";
     SortMenu, "Sort and group", g::SORT, "", "order arrange";

@@ -15,6 +15,9 @@ pub enum Mode {
     Details,
     Tiles,
     Grid,
+    /// Folders beside each other. Not how one folder looks but a way of getting around, so it isn't
+    /// kept for each folder.
+    Columns,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Serialize, Deserialize, Default)]
@@ -259,6 +262,9 @@ config! {
     /// Sidebar sections in order. Leaving one out hides it.
     sections: Vec<String> = ["pinned", "drives", "cloud", "mail", "code", "tags", "smart", "workspaces"].map(String::from).to_vec(),
     folded: Vec<String> = Vec::new(),
+    /// Open folders beside each other, and how wide each of them is.
+    in_columns: bool = false,
+    column_width: f32 = 236.0,
     preview: bool = false,
     preview_width: f32 = 300.0,
     /// Below the files, not beside them.
@@ -358,6 +364,7 @@ impl Config {
         fix(&mut self.zoom, 0.75, 2.0, 1.0);
         fix(&mut self.corner, 0.0, 16.0, 10.0);
         fix(&mut self.sidebar_width, 160.0, 480.0, 224.0);
+        fix(&mut self.column_width, 140.0, 600.0, 236.0);
         fix(&mut self.preview_width, 220.0, 900.0, 300.0);
         fix(&mut self.preview_height, 120.0, 900.0, 260.0);
         fix(&mut self.default_view.icon, 48.0, 256.0, 96.0);

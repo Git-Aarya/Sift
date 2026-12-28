@@ -47,6 +47,11 @@ pub enum Wid {
     HeadEdge(u8, u8),
     /// Empty space in a file list.
     Blank(u8),
+    /// Pane, then column, then position in a folder that is shown beside the open one.
+    Strip(u8, u8, u32),
+    StripBlank(u8, u8),
+    /// The right edge of a column.
+    StripEdge(u8, u8),
     FilterField(u8),
     FilterClear(u8),
     PaneEdge,
@@ -99,6 +104,8 @@ pub enum Wid {
 pub enum Bar {
     Side,
     Pane(u8),
+    /// Pane, then column.
+    Strip(u8, u8),
     Preview,
     Palette,
     Page,
