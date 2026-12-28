@@ -12,6 +12,7 @@ use super::place::Place;
 use super::App;
 use crate::cmd::{Cmd, Keymap};
 use crate::config::{Column, Config, Group, Mode, Typing, View};
+use crate::store;
 use crate::sys::drives::DriveKind;
 use crate::sys::fmt;
 use crate::ui::{glyph, Button, Scroll};
@@ -260,7 +261,7 @@ impl App {
             app.pick_file("Choose a settings file", glyph::IMPORT, &["json"], |app, p| app.import_settings(&p));
         });
         self.f_button("Look at the file itself", "It is plain text and can be changed with any editor", "Show it", Button::Plain, |app| {
-            app.save();
+            app.save_now();
             app.reveal(&Config::file());
         });
         self.f_button("Start over", "Pins, tags, notes, accounts and shortcuts stay", "Reset\u{2026}", Button::Danger, |app| {
@@ -292,29 +293,54 @@ impl App {
 
     fn export_settings(&mut self, dir: &Path) {
         // Where someone has been and who they are stays here.
-        let c = Config { scripts: Vec::new(), commands: Vec::new(), renames: Vec::new(), tidy: Vec::new(), put_away: Vec::new(), servers: Vec::new(), recent: Vec::new(), sent: Vec::new(), visits: Default::default(), launches: Default::default(), accounts: Vec::new(), tabs: Vec::new(), window: Default::default(), ..self.cfg.clone() };
-        let to = fileops::free_name(&dir.join("Sift settings.json"));
-        match c.save(&to) {
-            Ok(()) => {
-                let name = to.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                self.toast_with(glyph::EXPORT, format!("Saved as \u{201c}{name}\u{201d}"), "Show", move |app| app.reveal(&to));
-            }
-            Err(e) => self.warn(fileops::Error::from(e).to_string()),
-        }
+        let c = Config { google_app: Default::default(), microsoft_app: Default::default(), github_app: Default::default(), scripts: Vec::new(), commands: Vec::new(), renames: Vec::new(), tidy: Vec::new(), put_away: Vec::new(), servers: Vec::new(), recent: Vec::new(), sent: Vec::new(), visits: Default::default(), launches: Default::default(), accounts: Vec::new(), tabs: Vec::new(), window: Default::default(), ..self.cfg.clone() };
+        let dir = dir.to_owned();
+        self.work.slow(move |tx| {
+            let to = fileops::free_name(&dir.join("Sift settings.json"));
+            let result = store::write(&to, &c);
+            tx.send(move |app| match result {
+                Ok(()) => {
+                    let name = to.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    app.toast_with(glyph::EXPORT, format!("Saved as \u{201c}{name}\u{201d}"), "Show", move |app| app.reveal(&to));
+                }
+                Err(e) => app.warn(fileops::Error::from(e).to_string()),
+            });
+        });
     }
 
     fn import_settings(&mut self, from: &Path) {
-        let v = std::fs::read(from).ok().and_then(|t| serde_json::from_slice::<serde_json::Value>(&t).ok());
-        let Some(v) = v.filter(|v| v.get("theme_mode").is_some() && v.get("toolbar").is_some()) else {
-            return self.warn("That file doesn\u{2019}t hold settings of Sift.");
-        };
-        let c = Config::from_value(&v);
+        let from = from.to_owned();
+        let id = self.id();
+        self.pending_import = Some(id);
+        self.work.slow(move |tx| {
+            let result = store::import(&from);
+            tx.send(move |app| {
+                if app.pending_import != Some(id) {
+                    return;
+                }
+                app.pending_import = None;
+                match result {
+                    Ok(c) => app.apply_import(c),
+                    Err(why) => app.warn(why),
+                }
+            });
+        });
+    }
+
+    fn apply_import(&mut self, c: Config) {
         let old = &self.cfg;
         // A file from somebody else has none of these, and that is no reason to lose the own ones.
         fn or<T: Clone + Default + PartialEq>(new: &T, old: &T) -> T {
             if *new == T::default() { old.clone() } else { new.clone() }
         }
         let new = Config {
+            google_app: old.google_app.clone(),
+            microsoft_app: old.microsoft_app.clone(),
+            github_app: old.github_app.clone(),
+            pins: or(&c.pins, &old.pins),
+            keys: or(&c.keys, &old.keys),
+            custom_themes: or(&c.custom_themes, &old.custom_themes),
+            tag_names: or(&c.tag_names, &old.tag_names),
             tags: or(&c.tags, &old.tags),
             folder_colors: or(&c.folder_colors, &old.folder_colors),
             notes: or(&c.notes, &old.notes),
@@ -352,6 +378,7 @@ impl App {
         });
     }
     fn config_replaced(&mut self) {
+        self.pending_import = None;
         self.keys = Keymap::new(&self.cfg.keys);
         self.restyle();
         self.views_changed();
@@ -708,7 +735,47 @@ Icons come from the symbol font that is part of Windows.";
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::stage::Stage;
     use crate::config::Pin;
+
+    #[test]
+    fn reset_supersedes_pending_import() {
+        let mut s = Stage::new("settings-replaced", &[]);
+        let file = s.1.join("copy.json");
+        std::fs::write(&file, r#"{"theme_mode":"light","toolbar":[],"zoom":1.5}"#).unwrap();
+        s.0.import_settings(&file);
+        s.0.use_config(Config::default(), "Reset");
+        s.settle();
+        assert_eq!(s.0.cfg.zoom, 1.0);
+    }
+
+    #[test]
+    fn export_leaves_account_setup_here() {
+        let mut s = Stage::new("settings-export", &[]);
+        s.0.cfg.google_app.client_id = "local".into();
+        s.0.cfg.zoom = 1.5;
+        s.0.export_settings(&s.1);
+        s.settle();
+        let copy = store::import(&s.1.join("Sift settings.json")).unwrap();
+        assert_eq!((copy.google_app, copy.zoom), (Default::default(), 1.5));
+    }
+
+    #[test]
+    fn partial_import_keeps_local_setup() {
+        let mut s = Stage::new("settings-import", &[]);
+        s.0.cfg.microsoft_app.client_id = "local".into();
+        s.0.cfg.keys.insert("Copy".into(), "Ctrl+T".into());
+        s.0.cfg.pins = vec![Pin { path: s.1.clone(), name: "Test".into() }];
+        s.0.cfg.custom_themes.push(s.0.cfg.palette(false));
+        let file = s.1.join("copy.json");
+        std::fs::write(&file, r#"{"theme_mode":"light","toolbar":["address"],"zoom":1.5}"#).unwrap();
+        s.0.import_settings(&file);
+        s.settle();
+        let c = &s.0.cfg;
+        assert_eq!(c.zoom, 1.5);
+        assert_eq!(c.microsoft_app.client_id, "local");
+        assert_eq!((c.pins.len(), c.keys.len(), c.custom_themes.len()), (1, 1, 1));
+    }
 
     #[test]
     fn a_reset_keeps_what_people_made() {
