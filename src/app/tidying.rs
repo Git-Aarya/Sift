@@ -120,6 +120,8 @@ fn care(dir: &Path, l: &Listing) -> Option<&'static str> {
 /// What sorts the files.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct How {
+    /// Something was typed for the days that isn't a number.
+    invalid_days: bool,
     pub rules: Vec<Rule>,
     /// There is one rule, for everything that isn't a shortcut.
     all: bool,
@@ -171,6 +173,9 @@ fn free(taken: &HashSet<String>, name: String, dir: bool) -> String {
 
 /// Where everything goes. Reads the folders that files go to, so nothing in them is replaced.
 pub fn work_out(dir: &Path, files: &[File], how: &How, picked: &HashSet<String>) -> Plan {
+    if how.invalid_days {
+        return Plan { bad: Some("Enter a whole number of days, for example 7".into()), ..Default::default() };
+    }
     let mut plan = Plan { bad: how.rules.first().filter(|_| how.all).and_then(|r| tidy::check(r).into_iter().next()), ..Default::default() };
     let mut at: HashMap<String, (usize, HashSet<String>)> = HashMap::new();
     let mut goes = vec![false; files.len()];
@@ -456,11 +461,14 @@ impl App {
 
     fn how_tidy(&self, t: &Tidying) -> How {
         if t.by_rules {
-            return How { rules: self.rules_of(&t.dir).to_vec(), all: false, only: t.only };
+            return How { rules: self.rules_of(&t.dir).to_vec(), only: t.only, ..Default::default() };
         }
         let mut when = vec![Test::Folder(false)];
-        when.extend(self.said(DAYS).trim().parse().ok().filter(|&d| d > 0).map(Test::OlderThan));
-        How { rules: vec![Rule { when, to: self.said(INTO).trim().replace('/', "\\"), ..Default::default() }], all: true, only: t.only }
+        let text = self.said(DAYS);
+        let days = text.trim().parse().ok();
+        let invalid_days = !text.trim().is_empty() && days.is_none();
+        when.extend(days.filter(|&d| d > 0).map(Test::OlderThan));
+        How { rules: vec![Rule { when, to: self.said(INTO).trim().replace('/', "\\"), ..Default::default() }], all: true, only: t.only, invalid_days }
     }
 
     fn can_tidy(&self) -> bool {
@@ -977,13 +985,17 @@ struct Draft {
 
 /// A condition as it is shown, with the text of its field.
 fn condition(t: &Test, field: usize) -> (Condition, String) {
+    let size = |n| {
+        let text = fmt::size(n);
+        if read_size(&text) == Some(n) { text } else { format!("{n} bytes") }
+    };
     let (about, text) = match t {
         Test::Kind(_) => (About::Kind, String::new()),
         Test::Ext(e) => (About::Ext, e.join(", ")),
         Test::NameHas(s) => (About::Name, s.clone()),
         Test::Matches(s) => (About::Fits, s.clone()),
-        Test::LargerThan(n) => (About::Larger, fmt::size(*n)),
-        Test::SmallerThan(n) => (About::Smaller, fmt::size(*n)),
+        Test::LargerThan(n) => (About::Larger, size(*n)),
+        Test::SmallerThan(n) => (About::Smaller, size(*n)),
         Test::OlderThan(d) => (About::Older, days(*d)),
         Test::NewerThan(d) => (About::Newer, days(*d)),
         Test::Folder(_) => (About::Folder, String::new()),
@@ -1319,6 +1331,23 @@ mod tests {
             };
             t.rows.iter().map(text).collect()
         }
+    }
+
+    #[test]
+    fn exact_size() {
+        let t = Test::LargerThan(1234567);
+        let (c, text) = condition(&t, 0);
+        assert_eq!(test(&c, &text), Ok(t));
+    }
+
+    #[test]
+    fn invalid_days() {
+        let mut s = Stage::new("invalid-days", &["recent.txt"]);
+        s.tidy_with(false);
+        s.write(DAYS, "3x");
+        s.planned();
+        assert!(!s.0.can_tidy());
+        assert!(s.0.tidying.as_ref().unwrap().plan.bad.is_some());
     }
 
     #[test]
