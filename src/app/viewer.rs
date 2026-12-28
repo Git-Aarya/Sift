@@ -809,11 +809,7 @@ impl App {
         let path = link.split(['#', '?']).next().unwrap_or_default();
         let Some(dir) = dir.filter(|_| !path.is_empty() && !path.contains(':') && !path.starts_with(['/', '\\'])) else { return };
         let to = dir.join(percent(path).replace('/', "\\"));
-        if to.exists() {
-            self.look.open = false;
-            let to = crate::sys::list::real_name(&to);
-            if to.is_dir() { self.go(Place::Folder(to)) } else { self.reveal(&to) }
-        }
+        self.go_where(to, "What this leads to isn\u{2019}t there.");
     }
 
     pub fn look_press(&mut self, x: f32, y: f32, clicks: u8, m: Mods) {

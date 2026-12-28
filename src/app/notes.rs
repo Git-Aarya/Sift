@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gfx::{hash_of, Align, Color, Rect};
+use gfx::{hash_of, Align, Color, FxMap, Rect};
 use syntax::markdown;
 
 use super::dialog::Dialog;
@@ -42,6 +42,8 @@ pub struct Notes {
     cards: [Option<Card>; 3],
     /// What was typed when the editor was closed without saving, by path.
     draft: Option<(String, String)>,
+    /// How the names of things with a note are really written, as notes are kept by names in small letters.
+    real: FxMap<String, PathBuf>,
 }
 
 /// The card in the preview pane.
@@ -51,6 +53,10 @@ impl Notes {
     /// Before a frame.
     pub fn begin(&mut self) {
         self.cards.iter_mut().flatten().for_each(|c| c.seen = false);
+    }
+    /// Things have other names now.
+    pub fn renamed(&mut self) {
+        self.real.clear();
     }
     /// After one: what isn't shown any more isn't kept.
     pub fn end(&mut self) {
@@ -113,8 +119,8 @@ impl App {
     pub fn edit_note(&mut self, path: PathBuf) {
         let key = path_key(&path);
         let old = self.cfg.notes.get(&key).cloned().unwrap_or_default();
-        let text = match self.notes.draft.take() {
-            Some((k, t)) if k == key => t,
+        let text = match self.notes.draft.take_if(|(k, _)| *k == key) {
+            Some((_, t)) => t,
             _ => old.clone(),
         };
         let title = format!("Note on {}", self.names().title(&Place::Folder(path.clone())));
@@ -181,7 +187,13 @@ impl App {
         if let (true, Some(old)) = (text.trim().is_empty(), old) {
             self.cfg.folded.retain(|f| f.strip_prefix(FOLDED) != Some(&key));
             let path = path.to_path_buf();
-            self.toast_with(glyph::NOTE, "Note removed", "Undo", move |app| app.set_note(&path, &old));
+            self.toast_with(glyph::NOTE, "Note removed", "Undo", move |app| {
+                if app.note_of(&path).is_none() {
+                    app.set_note(&path, &old);
+                } else {
+                    app.warn("There is a newer note here, so it was left alone");
+                }
+            });
         }
         self.remark();
     }
@@ -224,7 +236,8 @@ impl App {
     pub fn note_link(&self, n: u16) -> Option<(String, PathBuf)> {
         let (card, i) = super::doc::link_of(n);
         let c = self.notes.cards.get(card.checked_sub(1)? as usize)?.as_ref()?;
-        Some((c.doc.link(i)?.to_string(), if c.path.is_dir() { c.path.clone() } else { c.path.parent()?.into() }))
+        let dir = card - 1 != IN_PREVIEW || self.look.now.as_ref().filter(|v| v.of.disk() == Some(&c.path))?.of.dir;
+        Some((c.doc.link(i)?.to_string(), if dir { c.path.clone() } else { c.path.parent()?.into() }))
     }
 
     /// Shows the note on something at the top of `r`. Returns how much room it took.
@@ -312,6 +325,20 @@ impl App {
 
     // On the start page
 
+    /// Something with a note, by the name it has on the drive. That comes a moment later.
+    fn noted(&mut self, key: &str) -> PathBuf {
+        if let Some(p) = self.notes.real.get(key) {
+            return p.clone();
+        }
+        let (path, key) = (PathBuf::from(key), key.to_string());
+        self.notes.real.insert(key.clone(), path.clone());
+        let p = path.clone();
+        self.work.run(move || crate::sys::list::real_name(&p), move |app, real| {
+            app.notes.real.insert(key, real);
+        });
+        path
+    }
+
     /// What is left to do in all notes: where it is, on which line, and what.
     pub fn all_to_do(&self) -> Vec<(String, usize, String)> {
         self.cfg.notes.iter().flat_map(|(k, t)| note::open_todos(t).into_iter().map(move |(line, s)| (k.clone(), line, s))).collect()
@@ -339,7 +366,8 @@ impl App {
             let c = Color::mix(self.ui.t.text3, self.ui.t.link, self.ui.glow(id));
             self.ui.c.stroke_w(b.center(16.0, 16.0), 5.0, 1.4, gfx::Corners::ALL, c);
             self.ui.focus_ring(id, b.center(22.0, 22.0), 6.0);
-            let name = self.names().title(&Place::Folder(crate::sys::list::real_name(&path)));
+            let at = Place::Folder(self.noted(key));
+            let name = self.names().title(&at);
             let (body, small, c1, c3) = (self.ui.f.body, self.ui.f.small, self.ui.t.text, self.ui.t.text3);
             let mut t = Rect::new(r.x + 38.0, r.y, r.w - 50.0, r.h);
             let w = self.ui.c.measure(&name, small).min(t.w * 0.4);
@@ -350,21 +378,75 @@ impl App {
         }
     }
 
-    /// Goes to something with a note: into a folder, and to a file in its folder.
     pub fn go_to_noted(&mut self, path: &Path) {
-        if path.is_dir() {
-            self.go(Place::Folder(crate::sys::list::real_name(path)));
-        } else if path.exists() {
-            self.reveal(path);
-        } else {
-            self.warn("It isn't there any more. Its note is still kept.");
-        }
+        self.go_where(path.into(), "It isn\u{2019}t there any more. Its note is still kept.");
+    }
+
+    /// Goes into a folder, or to a file in its folder. `gone` is what to say when it isn't there.
+    pub fn go_where(&mut self, path: PathBuf, gone: &'static str) {
+        let run = super::load::Run::current(self.here());
+        self.work.run(
+            move || {
+                let dir = std::fs::metadata(&path).map_err(fileops::Error::from)?.is_dir();
+                Ok((crate::sys::list::real_name(&path), dir))
+            },
+            move |app, found| {
+                // Somebody went on in the meantime.
+                if !run.is_of(app.here()) {
+                    return;
+                }
+                match found {
+                    Ok((path, dir)) => {
+                        app.look.open = false;
+                        if dir { app.go(Place::Folder(path)) } else { app.reveal(&path) }
+                    }
+                    Err(fileops::Error::NotFound) => app.warn(gone),
+                    Err(e) => app.warn(e.to_string()),
+                }
+            },
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_note() {
+        let mut s = super::super::stage::Stage::new("draft-note", &["one", "two"]);
+        let one = s.1.join("one");
+        s.0.edit_note(one.clone());
+        s.0.form.set("note", "unfinished");
+        s.0.dismiss_dialog();
+        s.0.edit_note(s.1.join("two"));
+        s.0.form.set("note", "saved");
+        s.0.accept_dialog();
+        s.0.edit_note(one);
+        assert_eq!(s.0.form.text("note"), "unfinished");
+    }
+
+    #[test]
+    fn newer_note() {
+        let mut s = super::super::stage::Stage::new("newer-note", &["one"]);
+        let p = s.1.join("one");
+        s.0.set_note(&p, "old");
+        s.0.set_note(&p, "");
+        let undo = s.0.next_id;
+        s.0.set_note(&p, "new");
+        s.0.toast_action(undo);
+        assert_eq!(s.0.note_of(&p), Some("new"));
+    }
+
+    #[test]
+    fn late_navigation() {
+        let mut s = super::super::stage::Stage::new("note-go", &["dir/file"]);
+        s.0.go_to_noted(&s.1.join("dir"));
+        assert_eq!(s.0.here().place, Place::Folder(s.1.clone()));
+        s.0.go(Place::Home);
+        s.settle();
+        assert_eq!(s.0.here().place, Place::Home);
+    }
 
     #[test]
     fn new_lines_stay_new_lines() {
