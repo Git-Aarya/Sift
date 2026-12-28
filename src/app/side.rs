@@ -288,6 +288,8 @@ impl App {
             return true;
         }
         let to = match k.code {
+            // On a row that can't be moved they don't do something else either.
+            0x26 | 0x28 if k.alt && !k.ctrl && !k.shift => return true,
             _ if k.alt => return false,
             0x26 => (0..at).rev().find(|&i| named(&rows[i])),
             0x28 => (at + 1..n).find(|&i| named(&rows[i])),
@@ -605,6 +607,12 @@ mod tests {
         assert_eq!((titles(&s, "mail"), titles(&s, "cloud")), (vec!["c@x".to_string(), "a@x".into()], vec!["b@x".to_string()]));
         press(&mut s, "Alt+Up");
         assert_eq!(s.0.side.rows[s.0.side.at].title, "c@x", "it stays in its section");
+        // The keys that move rows don't open the folder above when a row can't be moved.
+        let place = s.0.here().place.clone();
+        go(&mut s, "Pinned");
+        press(&mut s, "Alt+Up");
+        assert!(s.0.focus == Focus::Side && s.0.here().place == place);
+        go(&mut s, "c@x");
         press(&mut s, "Alt+Down");
         assert_eq!(titles(&s, "mail"), ["a@x", "c@x"]);
         go(&mut s, "One");
