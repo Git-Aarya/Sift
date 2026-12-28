@@ -13,7 +13,7 @@ use windows::Win32::Security::Cryptography::*;
 use windows::Win32::System::Threading::*;
 
 use super::{read, Ask, Failure, Out, Outcome, Tell};
-use crate::sys::list;
+use crate::sys::{list, wide};
 
 /// One running job, and what the window has said about it.
 struct Live {
@@ -364,7 +364,11 @@ fn hash_all(l: &Live, files: Vec<PathBuf>) -> Outcome {
         let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let r = hash(&f, &l.stop, &|n| l.report(bytes(done.fetch_add(n, Ordering::Relaxed) + n, total), &name));
         match r {
-            Ok(sums) => o.sums.extend(sums.into_iter().map(|(a, v)| (f.clone(), a.to_string(), v))),
+            Ok(Some(sums)) => o.sums.extend(sums.into_iter().map(|(a, v)| (f.clone(), a.to_string(), v))),
+            Ok(None) => {
+                o.stopped = true;
+                break;
+            }
             Err(e) => o.failed.push(Failure { path: f, text: Error::from(e).to_string(), denied: false }),
         }
         if l.stop.load(Ordering::Relaxed) {
@@ -375,8 +379,17 @@ fn hash_all(l: &Live, files: Vec<PathBuf>) -> Outcome {
     o
 }
 
-fn hash(p: &Path, stop: &AtomicBool, step: &dyn Fn(u64)) -> io::Result<Vec<(&'static str, String)>> {
-    let mut f = File::open(p)?;
+struct HashHandle(BCRYPT_HASH_HANDLE);
+impl Drop for HashHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = BCryptDestroyHash(self.0);
+        }
+    }
+}
+
+fn hash(p: &Path, stop: &AtomicBool, step: &dyn Fn(u64)) -> io::Result<Option<Vec<(&'static str, String)>>> {
+    let mut f = File::open(wide::literal(p))?;
     let kinds = [("MD5", BCRYPT_MD5_ALG_HANDLE), ("SHA-1", BCRYPT_SHA1_ALG_HANDLE), ("SHA-256", BCRYPT_SHA256_ALG_HANDLE), ("SHA-512", BCRYPT_SHA512_ALG_HANDLE)];
     let bad = || io::Error::other("Windows couldn't work out the checksum.");
     unsafe {
@@ -384,30 +397,32 @@ fn hash(p: &Path, stop: &AtomicBool, step: &dyn Fn(u64)) -> io::Result<Vec<(&'st
         for (name, alg) in kinds {
             let mut h = BCRYPT_HASH_HANDLE::default();
             BCryptCreateHash(alg, &mut h, None, None, 0).ok().map_err(|_| bad())?;
-            hs.push((name, h));
+            hs.push((name, HashHandle(h)));
         }
         let mut crc = flate2::Crc::new();
         let mut buf = vec![0u8; 1 << 20];
-        while !stop.load(Ordering::Relaxed) {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
             let n = f.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             crc.update(&buf[..n]);
             for (_, h) in &hs {
-                BCryptHashData(*h, &buf[..n], 0).ok().map_err(|_| bad())?;
+                BCryptHashData(h.0, &buf[..n], 0).ok().map_err(|_| bad())?;
             }
             step(n as u64);
         }
         let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
         let mut out = vec![("CRC-32", format!("{:08x}", crc.sum()))];
-        for (name, h) in hs {
-            let mut v = vec![0u8; match name { "MD5" => 16, "SHA-1" => 20, "SHA-256" => 32, _ => 64 }];
-            BCryptFinishHash(h, &mut v, 0).ok().map_err(|_| bad())?;
-            let _ = BCryptDestroyHash(h);
-            out.push((name, hex(&v)));
+        for (name, h) in &hs {
+            let mut v = vec![0u8; match *name { "MD5" => 16, "SHA-1" => 20, "SHA-256" => 32, _ => 64 }];
+            BCryptFinishHash(h.0, &mut v, 0).ok().map_err(|_| bad())?;
+            out.push((*name, hex(&v)));
         }
-        Ok(out)
+        Ok(Some(out))
     }
 }
 
@@ -419,13 +434,24 @@ mod tests {
     fn checksums_match_known_values() {
         let p = std::env::temp_dir().join(format!("hash-test-{}", std::process::id()));
         std::fs::write(&p, b"abc").unwrap();
-        let r = hash(&p, &AtomicBool::new(false), &|_| {}).unwrap();
-        std::fs::remove_file(&p).unwrap();
+        let r = hash(&p, &AtomicBool::new(false), &|_| {}).unwrap().unwrap();
         let get = |n: &str| r.iter().find(|x| x.0 == n).unwrap().1.clone();
         assert_eq!(get("CRC-32"), "352441c2");
         assert_eq!(get("MD5"), "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(get("SHA-1"), "a9993e364706816aba3e25717850c26c9cd0d89d");
         assert_eq!(get("SHA-256"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+        // Stopping mid-file must not produce partial checksums.
+        let stop = AtomicBool::new(false);
+        assert!(hash(&p, &stop, &|_| stop.store(true, Ordering::Relaxed)).unwrap().is_none());
+        std::fs::remove_file(&p).unwrap();
+
+        // Files whose names end in a dot must still hash via literal().
+        let dot = std::env::temp_dir().join(format!("hash-dot-{}.", std::process::id()));
+        std::fs::write(wide::literal(&dot), b"abc").unwrap();
+        let r = hash(&dot, &AtomicBool::new(false), &|_| {}).unwrap().unwrap();
+        assert_eq!(r.iter().find(|x| x.0 == "CRC-32").unwrap().1, "352441c2");
+        std::fs::remove_file(wide::literal(&dot)).unwrap();
     }
 
     #[test]
