@@ -96,6 +96,8 @@ pub enum Ask {
     Open { paths: Vec<PathBuf>, verb: String, args: String, dir: Option<PathBuf> },
     OpenWith(PathBuf),
     Handlers(PathBuf),
+    /// Everything the start menu can start.
+    Programs,
     OpenBy { paths: Vec<PathBuf>, handler: String },
     Menu { paths: Vec<PathBuf>, x: i32, y: i32, more: bool },
     Properties(Vec<PathBuf>),

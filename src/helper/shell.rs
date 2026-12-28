@@ -322,6 +322,7 @@ fn act(ask: Ask) -> Tell {
                 let info = OPENASINFO { pcszFile: PCWSTR(f.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT | OAIF_EXEC };
                 done(SHOpenWithDialog(None, &info), p)
             }
+            Ask::Programs => Tell::Handlers(programs().unwrap_or_default()),
             Ask::Handlers(p) => Tell::Handlers(handlers(&p).into_iter().map(|h| Handler { id: h.0, name: h.1 }).collect()),
             Ask::OpenBy { paths, handler } => {
                 let first = paths.first().cloned().unwrap_or_default();
@@ -383,6 +384,36 @@ unsafe fn execute(p: &Path, verb: &str, args: &str, dir: Option<&Path>) -> Res<(
         ..Default::default()
     };
     ShellExecuteExW(&mut info)
+}
+
+/// Every program in the start menu, the ones from the Store too, with the address Windows starts
+/// it by.
+unsafe fn programs() -> Res<Vec<Handler>> {
+    let all: IShellItem = SHCreateItemFromParsingName(w!("shell:AppsFolder"), None)?;
+    let list: IEnumShellItems = all.BindToHandler(None, &BHID_EnumItems)?;
+    let text = |i: &IShellItem, what: SIGDN| -> Res<String> {
+        let s = i.GetDisplayName(what)?;
+        let t = s.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(s.0 as *const _));
+        Ok(t)
+    };
+    let mut out: Vec<Handler> = Vec::new();
+    loop {
+        let mut some: [Option<IShellItem>; 16] = Default::default();
+        let mut n = 0;
+        // Says no when fewer than that are left, and still hands them over.
+        let _ = list.Next(&mut some, Some(&mut n));
+        for i in some.iter().take(n as usize).flatten() {
+            if let (Ok(name), Ok(id)) = (text(i, SIGDN_NORMALDISPLAY), text(i, SIGDN_PARENTRELATIVEPARSING)) {
+                if !name.is_empty() && !id.is_empty() {
+                    out.push(Handler { id: format!("shell:AppsFolder\\{id}"), name });
+                }
+            }
+        }
+        if n == 0 || out.len() > 3000 {
+            return Ok(out);
+        }
+    }
 }
 
 /// Programs that say they can open this type, as (path, name).
