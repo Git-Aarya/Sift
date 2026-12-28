@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 
 use gfx::{Align, Rect};
 
+use super::dialog::Dialog;
 use super::form::End;
 use super::load::index_dir;
 use super::menu::Item;
 use super::place::Place;
 use super::App;
 use crate::cmd::{Cmd, Keymap};
-use crate::config::{Column, Config, Group, Mode, Typing, View};
+use crate::config::{Column, Config, Group, Mode, Script, Tidied, Typing, View};
 use crate::store;
 use crate::sys::drives::DriveKind;
 use crate::sys::fmt;
@@ -293,7 +294,7 @@ impl App {
 
     fn export_settings(&mut self, dir: &Path) {
         // Where someone has been and who they are stays here.
-        let c = Config { google_app: Default::default(), microsoft_app: Default::default(), github_app: Default::default(), scripts: Vec::new(), commands: Vec::new(), renames: Vec::new(), tidy: Vec::new(), put_away: Vec::new(), servers: Vec::new(), recent: Vec::new(), sent: Vec::new(), visits: Default::default(), launches: Default::default(), accounts: Vec::new(), tabs: Vec::new(), window: Default::default(), ..self.cfg.clone() };
+        let c = Config { google_app: Default::default(), microsoft_app: Default::default(), github_app: Default::default(), tidy: self.cfg.tidy.iter().cloned().map(asleep).collect(), commands: Vec::new(), renames: Vec::new(), put_away: Vec::new(), servers: Vec::new(), recent: Vec::new(), sent: Vec::new(), visits: Default::default(), launches: Default::default(), accounts: Vec::new(), tabs: Vec::new(), window: Default::default(), ..self.cfg.clone() };
         let dir = dir.to_owned();
         self.work.slow(move |tx| {
             let to = fileops::free_name(&dir.join("Sift settings.json"));
@@ -313,18 +314,77 @@ impl App {
         let id = self.id();
         self.pending_import = Some(id);
         self.work.slow(move |tx| {
-            let result = store::import(&from);
+            let result = store::import(&from).map(|mut c| {
+                // Another PC can have its programs in other places.
+                for v in [&mut c.terminal, &mut c.editor] {
+                    if !v.is_empty() && !is_there(v) {
+                        v.clear();
+                    }
+                }
+                c
+            });
             tx.send(move |app| {
                 if app.pending_import != Some(id) {
                     return;
                 }
                 app.pending_import = None;
                 match result {
-                    Ok(c) => app.apply_import(c),
+                    Ok(c) => app.offer_import(c),
                     Err(why) => app.warn(why),
                 }
             });
         });
+    }
+
+    /// Settings from a file. What can start programs or move files is only taken after a question.
+    fn offer_import(&mut self, mut c: Config) {
+        let own = &self.cfg;
+        let key = |t: &Tidied| super::run::path_key(&t.path);
+        let scripts: Vec<Script> = std::mem::take(&mut c.scripts).into_iter().filter(|s| !own.scripts.contains(s)).collect();
+        let tidy: Vec<Tidied> = std::mem::take(&mut c.tidy).into_iter().filter(|t| !own.tidy.iter().any(|o| key(o) == key(t))).map(asleep).collect();
+        let strange = |v: &mut String, old: &str, known: Vec<(&str, String)>| match std::mem::take(v) {
+            s if known.iter().any(|k| k.1 == s) => {
+                *v = s;
+                None
+            }
+            s => Some(s).filter(|s| s != old),
+        };
+        let terminal = strange(&mut c.terminal, &own.terminal, terminals());
+        let editor = strange(&mut c.editor, &own.editor, editors());
+        let mut facts: Vec<(&str, String)> = Vec::new();
+        if !scripts.is_empty() {
+            facts.push(("Scripts", scripts.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        if !tidy.is_empty() {
+            facts.push(("Tidy-up rules", tidy.iter().map(|t| super::jobs::name_of(&t.path)).collect::<Vec<_>>().join(", ")));
+        }
+        facts.extend(terminal.clone().map(|t| ("Terminal", t)));
+        facts.extend(editor.clone().map(|e| ("Editor", e)));
+        if facts.is_empty() {
+            return self.apply_import(c);
+        }
+        let all = {
+            let mut c = c.clone();
+            (c.scripts, c.tidy) = (scripts, tidy);
+            c.terminal = terminal.unwrap_or(c.terminal);
+            c.editor = editor.unwrap_or(c.editor);
+            c
+        };
+        self.open_dialog(
+            Dialog::new("Take these too?", glyph::IMPORT, move |app| {
+                app.f_note("This file also holds things that can start programs or move files. Take them only when it is your own, or from somebody you trust.");
+                app.f_gap(6.0);
+                app.f_card();
+                for (name, what) in &facts {
+                    app.f_fact(name, what, None);
+                }
+                app.f_end();
+                app.f_gap(6.0);
+                app.f_note("Rules don\u{2019}t work by themselves until you say so.");
+            })
+            .ok("Take everything", move |app| app.apply_import(all.clone()))
+            .other("Only the settings", move |app| app.apply_import(c.clone())),
+        );
     }
 
     fn apply_import(&mut self, c: Config) {
@@ -348,10 +408,12 @@ impl App {
             workspaces: or(&c.workspaces, &old.workspaces),
             shelf: or(&c.shelf, &old.shelf),
             servers: old.servers.clone(),
-            scripts: old.scripts.clone(),
+            terminal: or(&c.terminal, &old.terminal),
+            editor: or(&c.editor, &old.editor),
+            scripts: old.scripts.iter().chain(&c.scripts).cloned().collect(),
             commands: old.commands.clone(),
             renames: old.renames.clone(),
-            tidy: old.tidy.clone(),
+            tidy: old.tidy.iter().chain(&c.tidy).cloned().collect(),
             tidy_by: old.tidy_by.clone(),
             put_away: old.put_away.clone(),
             recent: old.recent.clone(),
@@ -650,6 +712,11 @@ impl App {
     }
 }
 
+/// Rules that wait until somebody turns them on again.
+fn asleep(t: Tidied) -> Tidied {
+    Tidied { auto: false, ..t }
+}
+
 /// What a person made or collected, which a reset doesn't touch.
 fn kept(old: &Config, new: Config) -> Config {
     let old = old.clone();
@@ -751,6 +818,41 @@ mod tests {
         s.settle();
         let copy = store::import(&s.1.join("Sift settings.json")).unwrap();
         assert_eq!((copy.google_app, copy.zoom), (Default::default(), 1.5));
+    }
+
+    #[test]
+    fn what_can_start_programs_is_taken_after_a_question() {
+        let mut s = Stage::new("settings-trust", &[]);
+        let script = |n: &str| Script { name: n.into(), text: "echo".into(), ..Default::default() };
+        s.0.cfg.scripts = vec![script("Mine"), script("Backup")];
+        s.0.cfg.tidy = vec![Tidied { path: "C:\\Inbox".into(), auto: true, ..Default::default() }];
+        s.0.cfg.terminal = "strange.exe -x".into();
+        s.0.cfg.editor = "cmd.exe /k edit".into();
+        s.0.export_settings(&s.1.clone());
+        let file = s.1.join("Sift settings.json");
+        s.until(|_| file.is_file());
+        s.settle();
+        // The same PC has all of it already.
+        s.0.import_settings(&file);
+        s.settle();
+        assert!(s.0.dialogs.is_empty());
+        assert_eq!((s.0.cfg.scripts.len(), s.0.cfg.tidy.len(), s.0.cfg.tidy[0].auto), (2, 1, true));
+        // Another one is asked, and nothing happens before the answer.
+        let mut new = Config { zoom: 1.25, scripts: vec![script("Backup")], ..Default::default() };
+        new.keys = s.0.cfg.keys.clone();
+        for all in [false, true] {
+            s.0.cfg = new.clone();
+            s.0.import_settings(&file);
+            s.until(|a| !a.dialogs.is_empty());
+            assert_eq!(s.0.cfg.zoom, 1.25);
+            if all { s.0.accept_dialog() } else { s.0.dialog_other() }
+            s.settle();
+            let c = &s.0.cfg;
+            assert_eq!(c.zoom, 1.0);
+            assert_eq!((c.scripts.len(), c.tidy.len()), if all { (2, 1) } else { (1, 0) });
+            assert_eq!((c.terminal.as_str(), c.editor.as_str()), if all { ("", "cmd.exe /k edit") } else { ("", "") }, "one that isn't here is no use");
+            assert!(c.tidy.iter().all(|t| !t.auto));
+        }
     }
 
     #[test]
