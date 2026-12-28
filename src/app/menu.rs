@@ -446,7 +446,7 @@ impl App {
     pub fn view_items(&self) -> Vec<Item> {
         let p = self.here();
         let v = &p.view;
-        let mut out: Vec<Item> = [(Mode::Details, Cmd::AsDetails), (Mode::Tiles, Cmd::AsTiles), (Mode::Grid, Cmd::AsGrid)].into_iter().map(|(m, c)| Item { glyph: Some(m.icon()), ..self.item(c) }.on(v.mode == m)).collect();
+        let mut out: Vec<Item> = [(Mode::Details, Cmd::AsDetails), (Mode::Tiles, Cmd::AsTiles), (Mode::Grid, Cmd::AsGrid), (Mode::Columns, Cmd::AsColumns)].into_iter().map(|(m, c)| Item { glyph: Some(m.icon()), ..self.item(c) }.on(v.mode == m)).collect();
         out.push(self.item(Cmd::Bigger).line());
         out.push(self.item(Cmd::Smaller));
         let toggle = |c: Cmd, on: bool| self.item(c).on(on);

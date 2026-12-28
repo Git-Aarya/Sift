@@ -447,7 +447,7 @@ impl App {
         let (c2, c3) = (ui.t.text2, ui.t.text3);
         // How the list is shown, on the right.
         let mode = p.view.mode;
-        for (m, cmd) in [(Mode::Grid, Cmd::AsGrid), (Mode::Tiles, Cmd::AsTiles), (Mode::Details, Cmd::AsDetails)] {
+        for (m, cmd) in [(Mode::Columns, Cmd::AsColumns), (Mode::Grid, Cmd::AsGrid), (Mode::Tiles, Cmd::AsTiles), (Mode::Details, Cmd::AsDetails)] {
             let b = r.cut_right(28.0).center(26.0, 22.0);
             let (on, id) = (m == mode, Wid::Do(cmd));
             ui.hit_with(id, b, Cursor::Arrow, Some(cmd.title()));
@@ -520,6 +520,7 @@ impl Mode {
             Mode::Details => glyph::LIST,
             Mode::Tiles => glyph::TILES,
             Mode::Grid => glyph::GRID,
+            Mode::Columns => glyph::BESIDE,
         }
     }
 }

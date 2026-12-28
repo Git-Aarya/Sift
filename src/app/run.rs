@@ -7,7 +7,7 @@ use gfx::Rect;
 use super::pane::State;
 use super::place::Place;
 use super::side::What;
-use super::{Act, App, Focus, Rename};
+use super::{Act, App, Focus, Rename, Tab};
 use crate::cmd::{Cmd, Key};
 use crate::config::{Column, Density, Mode, Pin, ThemeMode, View};
 use crate::ui::theme::{presets, TAGS};
@@ -190,6 +190,7 @@ impl App {
             Cmd::AsDetails => self.set_view(|v| v.mode = Mode::Details),
             Cmd::AsTiles => self.set_view(|v| v.mode = Mode::Tiles),
             Cmd::AsGrid => self.set_view(|v| v.mode = Mode::Grid),
+            Cmd::AsColumns => self.show_columns(),
             Cmd::Bigger | Cmd::Smaller => self.resize_icons(c == Cmd::Bigger),
             Cmd::NewMenu | Cmd::SortMenu | Cmd::ViewMenu | Cmd::ColumnMenu | Cmd::MoreMenu => {
                 let items = match c {
@@ -248,24 +249,7 @@ impl App {
 
     /// Where opening an item leads, when it is a folder of some kind.
     pub fn enter(&self, pos: usize) -> Option<Place> {
-        let p = self.here();
-        if pos >= p.len() || !p.entry(pos).is_dir() {
-            return None;
-        }
-        match &p.place {
-            Place::Archive { file, inner } => {
-                let name = p.list.name(p.row(pos));
-                Some(Place::Archive { file: file.clone(), inner: if inner.is_empty() { name.into() } else { format!("{inner}/{name}") } })
-            }
-            Place::Cloud { account, trail } => {
-                let item = p.list.remote.get(p.row(pos))?;
-                let mut trail = trail.clone();
-                trail.push(super::place::Step { id: item.id.clone(), name: item.name.clone() });
-                Some(Place::Cloud { account: account.clone(), trail })
-            }
-            Place::Bin => None,
-            _ => Some(Place::Folder(p.path(pos))),
-        }
+        self.here().inside(pos)
     }
 
     fn open_chosen(&mut self) {
@@ -337,8 +321,11 @@ impl App {
         if p.view == old {
             return;
         }
-        p.own_view = true;
-        cfg.views.insert(p.place.key(), p.view.clone());
+        let left = old.mode == Mode::Columns && p.view.mode != Mode::Columns;
+        if left {
+            (p.columns, cfg.in_columns) = (false, false);
+        }
+        p.keep_view(cfg, left);
         // The settings file shouldn't grow forever.
         while cfg.views.len() > 600 {
             cfg.views.pop_first();
@@ -346,7 +333,21 @@ impl App {
         if (old.sort, old.down, old.group) != (p.view.sort, p.view.down, p.view.group) {
             p.arrange(cfg);
         }
-        p.reveal();
+        p.see = Some(p.view.mode != old.mode);
+        self.save_at = Some(self.ui.now + 0.8);
+    }
+
+    /// Shows folders beside each other, here and in what is opened from now on.
+    fn show_columns(&mut self) {
+        let App { tabs, tab, cfg, .. } = self;
+        let p = tabs[*tab].pane_mut();
+        (p.columns, cfg.in_columns) = (true, true);
+        p.use_view(cfg);
+        p.arrange(cfg);
+        p.see = Some(true);
+        if p.view.mode != Mode::Columns {
+            self.toast(glyph::BESIDE, "Folders open in columns from now on");
+        }
         self.save_at = Some(self.ui.now + 0.8);
     }
 
@@ -368,7 +369,7 @@ impl App {
             (Mode::Tiles, true) => (v.mode, v.icon) = (Mode::Grid, 64.0),
             (Mode::Tiles, false) => v.mode = Mode::Details,
             (Mode::Details, true) => v.mode = Mode::Tiles,
-            (Mode::Details, false) => {}
+            (Mode::Details, false) | (Mode::Columns, _) => {}
         });
     }
 
@@ -381,14 +382,15 @@ impl App {
         self.changed();
     }
     pub fn view_to_default(&mut self) {
-        self.cfg.default_view = self.here().view.clone();
+        let (old, v) = (self.cfg.default_view.mode, self.here().view.clone());
+        self.cfg.default_view = View { mode: if v.mode == Mode::Columns { old } else { v.mode }, ..v };
         self.forget_view();
     }
 
     /// Sorts and filters every open list again after a setting changed.
     pub fn rearrange(&mut self) {
         let App { tabs, cfg, .. } = self;
-        tabs.iter_mut().flat_map(|t| &mut t.panes).for_each(|p| p.arrange(cfg));
+        tabs.iter_mut().flat_map(Tab::lists_mut).for_each(|p| p.arrange(cfg));
     }
 
     fn next_theme(&mut self) {
@@ -649,7 +651,7 @@ impl App {
     }
     fn remark(&mut self) {
         let App { tabs, cfg, .. } = self;
-        for p in tabs.iter_mut().flat_map(|t| &mut t.panes) {
+        for p in tabs.iter_mut().flat_map(Tab::lists_mut) {
             p.mark(cfg);
             if p.view.sort == Column::Tags {
                 p.arrange(cfg);

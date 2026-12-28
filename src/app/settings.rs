@@ -337,7 +337,7 @@ impl App {
     /// Shows lists that have no view of their own the way the settings say.
     pub fn views_changed(&mut self) {
         let App { tabs, cfg, .. } = self;
-        for p in tabs.iter_mut().flat_map(|t| &mut t.panes).filter(|p| !p.place.is_page()) {
+        for p in tabs.iter_mut().flat_map(super::Tab::lists_mut).filter(|p| !p.place.is_page()) {
             p.use_view(cfg);
             p.arrange(cfg);
         }
@@ -432,8 +432,12 @@ impl App {
 
         self.f_head("How folders look");
         const MODES: [Mode; 3] = [Mode::Details, Mode::Tiles, Mode::Grid];
-        let at = MODES.iter().position(|m| *m == self.cfg.default_view.mode).unwrap_or(0);
-        self.f_choice("View", "For folders without a view of their own", &["Details", "Tiles", "Grid"], at, |app, i| app.set_default_view(|v| v.mode = MODES[i]));
+        let at = if self.cfg.in_columns { 3 } else { MODES.iter().position(|m| *m == self.cfg.default_view.mode).unwrap_or(0) };
+        self.f_choice("View", "For folders without a view of their own. In columns, each folder opens beside the one it is in.", &["Details", "Tiles", "Grid", "Columns"], at, |app, i| {
+            app.cfg.in_columns = i == 3;
+            app.tabs.iter_mut().flat_map(super::Tab::lists_mut).for_each(|p| p.columns = i == 3);
+            app.set_default_view(|v| v.mode = MODES.get(i).copied().unwrap_or(v.mode));
+        });
         const SORTS: [Column; 5] = [Column::Name, Column::Modified, Column::Created, Column::Type, Column::Size];
         let sort = self.cfg.default_view.sort;
         self.f_pick("Sort by", "", sort.title(), move |_| SORTS.map(|s| Item::plain(s.title(), move |app| app.set_default_view(|v| (v.sort, v.down) = (s, matches!(s, Column::Modified | Column::Created | Column::Size)))).on(s == sort)).to_vec());
