@@ -340,15 +340,6 @@ impl App {
         icons.file(ui, r, s, k, ext, 1.0);
     }
 
-    /// Opens a file the way a double click in a list would.
-    pub fn open_one(&mut self, p: &Path) {
-        if super::ops::can_browse(p) {
-            self.go(Place::Archive { file: p.into(), inner: String::new() });
-        } else {
-            self.open_paths(vec![p.into()]);
-        }
-    }
-
     fn recent_items(&self, p: &Path) -> Vec<Item> {
         let (a, b, c, d) = (p.to_path_buf(), p.to_path_buf(), p.to_path_buf(), p.to_path_buf());
         let mut out = vec![

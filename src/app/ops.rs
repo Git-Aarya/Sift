@@ -5,13 +5,15 @@ use std::path::{Path, PathBuf};
 use gfx::FxSet;
 
 use super::jobs::{name_of, things};
+use super::menu::Item;
+use super::openers::By;
 use super::place::Place;
 use super::remote::Inner;
 use super::run::path_key;
 use super::undo::Change;
 use super::{thumbs, App, Focus, Rename};
 use crate::cmd::Cmd;
-use crate::helper::{Ask, Classic, Outcome, Role, Tell};
+use crate::helper::{Ask, Classic, Handler, Outcome, Role, Tell};
 use crate::sys::data::{self, Data};
 use crate::sys::kind::Kind;
 use crate::sys::{list, reg};
@@ -605,29 +607,50 @@ impl App {
         let one = positions.len() == 1;
         let mut plain = Vec::new();
         let mut links = Vec::new();
+        let mut inside = Vec::new();
         for pos in positions {
-            let (path, e) = (p.path(pos), p.entry(pos));
-            match e.kind {
-                Kind::Archive if one && can_browse(&path) => return self.go(Place::Archive { file: path, inner: String::new() }),
-                Kind::Shortcut if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) => links.push(path),
-                _ => plain.push(path),
+            let path = p.path(pos);
+            if super::openers::ending(&path) == "lnk" {
+                links.push(path);
+            } else if self.opener(&path) == By::Sift {
+                inside.push(Place::Archive { file: path, inner: String::new() });
+            } else {
+                plain.push(path);
             }
+        }
+        // One archive opens here, and several of them in tabs.
+        if let Some(to) = inside.pop_if(|_| one) {
+            return self.go(to);
+        }
+        for to in inside {
+            self.add_tab(vec![to], false);
         }
         // A shortcut to a folder should open here, and not in another window.
         for l in links {
             let link = l.clone();
             self.work.run(
-                move || crate::sys::lnk::target(&l).filter(|t| t.is_dir()),
-                move |app, dir| match dir {
-                    Some(d) => app.go(Place::Folder(d)),
-                    None => app.open_paths(vec![link]),
+                move || crate::sys::lnk::target(&l).map(|t| (t.is_dir(), t.is_file(), t)),
+                move |app, to| match to {
+                    Some((true, _, d)) => app.go(Place::Folder(d)),
+                    // Windows would open the file it leads to its own way.
+                    Some((_, true, f)) if app.opener(&f) != By::Windows => app.open_one(&f),
+                    _ => app.open_paths(vec![link]),
                 },
             );
         }
         self.open_paths(plain);
     }
 
-    /// Opens files in the programs Windows has for them.
+    /// Opens a file the way a double click in a list would.
+    pub fn open_one(&mut self, p: &Path) {
+        if self.opener(p) == By::Sift {
+            self.go(Place::Archive { file: p.into(), inner: String::new() });
+        } else {
+            self.open_paths(vec![p.into()]);
+        }
+    }
+
+    /// Opens files in the programs that somebody chose for them, or in the ones Windows has.
     pub fn open_paths(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -643,7 +666,10 @@ impl App {
             self.cfg.opened(p);
         }
         self.save_at = Some(self.ui.now + 2.0);
-        self.shell(Ask::Open { paths, verb: String::new(), args: String::new(), dir: None }, |app, o| app.say_failures("Some files couldn't be opened", &o));
+        let paths = self.open_by_choice(paths);
+        if !paths.is_empty() {
+            self.shell(Ask::Open { paths, verb: String::new(), args: String::new(), dir: None }, |app, o| app.say_failures("Some files couldn't be opened", &o));
+        }
     }
 
     /// A program with something to pass to it, as typed in the address bar.
@@ -669,19 +695,34 @@ impl App {
     pub fn open_with(&mut self) {
         let paths = self.chosen_on_disk();
         let Some(first) = paths.first().cloned() else { return };
-        self.ask(Role::Shell, Ask::Handlers(first.clone()), move |app, tell, _| {
-            let list = match tell {
-                Tell::Handlers(l) => l,
-                _ => Vec::new(),
-            };
-            let mut items = vec![super::menu::Item::heading("Open with")];
+        let ext = super::openers::ending(&first);
+        self.ask(Role::Shell, Ask::Openers(vec![ext.clone()]), move |app, tell, _| {
+            app.heard_openers(tell);
+            let super::openers::Known { usual, mut list } = app.openers.known.get(&ext).cloned().unwrap_or_default();
+            let now = app.opener(&first);
+            // A program that was chosen for these belongs here, whether it offers itself or not.
+            if let By::Program(o) = &now {
+                if !list.iter().any(|h| o.is(&h.id, &h.name)) {
+                    list.insert(0, Handler { id: o.id.clone(), name: o.name.clone() });
+                }
+            }
+            let mut items = vec![Item::heading("Open with")];
             for h in list {
+                let on = match &now {
+                    By::Program(o) => o.is(&h.id, &h.name),
+                    By::Windows => h.name == usual,
+                    By::Sift => false,
+                };
                 let (id, files) = (h.id, paths.clone());
-                items.push(super::menu::Item::new(h.name, glyph::APPS, move |app| app.shell(Ask::OpenBy { paths: files.clone(), handler: id.clone() }, |app, o| app.say_failures("That program couldn't open it", &o))));
+                items.push(Item::new(h.name, glyph::APPS, move |app| app.shell(Ask::OpenBy { paths: files.clone(), handler: id.clone() }, |app, o| app.say_failures("That program couldn't open it", &o))).on(on));
             }
             let f = first.clone();
-            let other = super::menu::Item::new("Choose another app\u{2026}", glyph::OPEN_WITH, move |app| app.shell(Ask::OpenWith(f.clone()), |app, o| app.say_failures("That didn't work", &o)));
+            let other = Item::new("Choose another app\u{2026}", glyph::OPEN_WITH, move |app| app.shell(Ask::OpenWith(f.clone()), |app, o| app.say_failures("That didn't work", &o)));
             items.push(if items.len() > 1 { other.line() } else { other });
+            let always = app.always_items(&first);
+            if !always.is_empty() {
+                items.push(Item::sub(format!("Always open .{ext} files with"), glyph::SETTINGS, always));
+            }
             app.menu_by_cursor(items);
             false
         });
