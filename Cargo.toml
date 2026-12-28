@@ -163,7 +163,6 @@ debug = false
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
 strip = true
 
 # Split up and lightly optimised, for the same reason as in dev builds.
