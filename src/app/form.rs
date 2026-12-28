@@ -12,6 +12,8 @@ use super::menu::{Do, Item};
 use super::place::Place;
 use super::{App, Focus, Grab};
 use crate::cmd::Key;
+use crate::ui::area::Writes;
+use crate::ui::wid::Bar;
 use crate::ui::{glyph, Button, Cursor, Field, Wid};
 
 type Items = Rc<dyn Fn(&App) -> Vec<Item>>;
@@ -331,6 +333,18 @@ impl App {
         let style = ui.f.body;
         let f = form.fields.entry(name).or_default();
         ui.field(id, f, r.inset(11.0, 2.0), hint, on, style);
+    }
+    /// A field with room for several lines.
+    pub fn area_in(&mut self, r: Rect, name: &'static str, hint: &str, writes: Writes, lang: Option<&'static syntax::Lang>) {
+        let id = Wid::Field(name);
+        let on = self.in_form() && self.ui.focus == id;
+        let App { ui, form, .. } = self;
+        ui.field_box(r, on);
+        ui.stop(id, r);
+        let style = if writes == Writes::Code { ui.f.mono } else { ui.f.body };
+        let f = form.fields.entry(name).or_default();
+        f.with_lines(writes, lang);
+        ui.area(id, Bar::Field(name), f, r.inset(11.0, 7.0), hint, on, style);
     }
     /// What happens after each change to a field.
     pub fn on_edit(&mut self, name: &'static str, f: impl Fn(&mut App) + 'static) {
@@ -772,7 +786,10 @@ impl App {
         self.ui.focus = Wid::Field(name);
         let now = self.ui.now;
         let f = self.form.fields.entry(name).or_default();
-        f.select_all();
+        // Nobody wants to replace a whole note with the first letter.
+        if f.lines.is_none() {
+            f.select_all();
+        }
         f.touched = now;
     }
 

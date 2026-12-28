@@ -9,6 +9,7 @@ use super::form::Form;
 use super::menu::Do;
 use super::{Act, App, Focus};
 use crate::cmd::Key;
+use crate::ui::area::Writes;
 use crate::ui::wid::Bar;
 use crate::ui::{glyph, Button, Scroll, Ui, Wid};
 
@@ -92,6 +93,14 @@ impl Dialog {
         self.first = self.first.or(Some(name));
         self.light = false;
         self
+    }
+    /// A field for text with several lines.
+    pub fn area(self, name: &'static str, text: &str, writes: Writes) -> Self {
+        let mut d = self.field(name, text);
+        if let Some(f) = d.form.fields.get_mut(name) {
+            f.with_lines(writes, None);
+        }
+        d
     }
     /// A field that shows dots.
     pub fn secret(self, name: &'static str) -> Self {
@@ -197,9 +206,9 @@ impl App {
     }
 
     pub fn dismiss_dialog(&mut self) {
-        if let Some(f) = self.close_dialog().and_then(|d| d.dismissed) {
-            f(self);
-        }
+        let Some(d) = self.dialogs.last() else { return };
+        let run = d.dismissed.clone().unwrap_or_else(|| Rc::new(|_| {}));
+        self.leave_with(run);
     }
 
     pub fn accept_dialog(&mut self) {
