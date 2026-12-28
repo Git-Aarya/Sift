@@ -67,8 +67,8 @@ commands! {
     Reveal, "Show in its folder", g::FOLDER, "", "open location containing";
     InExplorer, "Open in Windows Explorer", g::APPS, "", "file explorer";
     Cut, "Cut", g::CUT, "Ctrl+X", "move";
-    Copy, "Copy", g::COPY, "Ctrl+C", "";
-    Paste, "Paste", g::PASTE, "Ctrl+V", "";
+    Copy, "Copy", g::COPY, "Ctrl+C Ctrl+Insert", "";
+    Paste, "Paste", g::PASTE, "Ctrl+V Shift+Insert", "";
     PasteLink, "Paste as shortcut", g::LINK, "", "link";
     CopyPath, "Copy path", g::LINK, "Ctrl+Shift+C", "location address clipboard";
     CopyName, "Copy name", g::TEXT, "", "filename clipboard";
@@ -113,8 +113,8 @@ commands! {
     Tidy, "Tidy up this folder\u{2026}", g::BROOM, "", "organise organize sort clean by type date";
     Duplicates, "Find duplicates here", g::STACK, "", "same identical copies";
     Space, "See what's taking up space", g::CHART, "Ctrl+U", "disk usage size treemap analyse storage";
-    CopyTo, "Copy to\u{2026}", g::COPY, "", "";
-    MoveTo, "Move to\u{2026}", g::MOVE, "", "";
+    CopyTo, "Copy to\u{2026}", g::COPY, "Ctrl+Shift+M", "send folder choose destination";
+    MoveTo, "Move to\u{2026}", g::MOVE, "Ctrl+M", "send folder choose destination cut paste relocate";
     SaveWorkspace, "Save tabs as a workspace\u{2026}", g::SAVE, "", "session";
     SaveSearch, "Save this search", g::SAVE, "", "smart folder";
     EmptyBin, "Empty the Recycle Bin", g::DELETE, "", "trash clear";
