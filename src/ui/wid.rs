@@ -55,7 +55,6 @@ pub enum Wid {
 
     Bar(Bar),
     PreviewEdge,
-    Preview(u8),
 
     /// Level, then item.
     Menu(u8, u16),
@@ -84,7 +83,14 @@ pub enum Wid {
     JobStop(u32),
     JobPause(u32),
     Shelf(u16),
+    /// A part of what shows a file: the preview pane, or the large one above the window.
     Look(u8),
+    /// An entry of a folder or archive that is being looked at.
+    LookRow(u16),
+    /// A link in formatted text.
+    Link(u16),
+    /// A task in formatted text, by its line.
+    Tick(u32),
     Zoom,
 }
 

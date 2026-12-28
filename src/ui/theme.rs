@@ -3,6 +3,7 @@
 
 use gfx::Color;
 use serde::{Deserialize, Serialize};
+use syntax::Token;
 
 mod hex {
     use gfx::Color;
@@ -150,6 +151,26 @@ impl Theme {
             warn: Color::hex(if p.dark { 0xffb340 } else { 0xb26a00 }),
             bad: Color::hex(if p.dark { 0xff6b6b } else { 0xd1242f }),
             p,
+        }
+    }
+
+    /// The colour of a part of code or of formatted text.
+    pub fn code(&self, t: Token) -> Color {
+        let c = |dark: u32, light: u32| Color::hex(if self.dark { dark } else { light });
+        match t {
+            Token::Plain | Token::Strong => self.text,
+            Token::Keyword => c(0xc99bff, 0x8b2fc9),
+            Token::Type => c(0x6ad4c8, 0x0b7a75),
+            Token::Function => c(0x7ab8ff, 0x1f5fcc),
+            Token::String => c(0x9fd98a, 0x2a7d2e),
+            Token::Number => c(0xf2b26b, 0xb35900),
+            Token::Comment => self.text3,
+            Token::Meta => c(0xe6c07b, 0x8a6100),
+            Token::Name => c(0x8ac7ff, 0x1668b8),
+            Token::Operator => self.text2,
+            Token::Heading | Token::Link => self.link,
+            Token::Added => self.good,
+            Token::Removed => self.bad,
         }
     }
 }

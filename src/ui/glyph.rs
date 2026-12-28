@@ -121,4 +121,9 @@ glyphs! {
     IMPORT = '\u{e8b5}',
     MEMORY = '\u{e950}',
     BATTERY = '\u{e83f}',
+    WRAP = '\u{e751}',
+    TO_END = '\u{e74b}',
+    FIT = '\u{e9a6}',
+    ZOOM_IN = '\u{e8a3}',
+    ZOOM_OUT = '\u{e71f}',
 }
