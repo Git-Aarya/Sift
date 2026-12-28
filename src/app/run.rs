@@ -41,6 +41,8 @@ impl App {
             Cmd::Back => self.go_back(false),
             Cmd::Forward => self.go_back(true),
             Cmd::Up => self.go_up(),
+            Cmd::FocusSide => self.focus_side(),
+            Cmd::Letters => self.toggle_letters(),
             Cmd::Refresh => {
                 self.look_around();
                 for id in self.tabs[self.tab].panes.iter().map(|p| p.id).collect::<Vec<_>>() {

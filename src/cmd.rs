@@ -55,6 +55,8 @@ commands! {
     NewWindow, "New window", g::NEW_WINDOW, "Ctrl+N", "";
     Split, "Split view", g::SPLIT, "Ctrl+Backslash F6", "dual pane two side by side";
     OtherPane, "Switch to the other side", g::SWAP, "Ctrl+Period", "dual pane focus";
+    FocusSide, "Go to the sidebar", g::PANEL_LEFT, "Ctrl+0", "keyboard focus navigation places";
+    Letters, "Click with the keyboard", g::KEYBOARD, "", "letters hints alt press";
 
     // Files
     Open, "Open", g::OPEN, "Enter", "";
