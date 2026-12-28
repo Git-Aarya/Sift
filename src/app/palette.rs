@@ -247,7 +247,9 @@ fn fit(title: &str, more: &str, typed: &[String]) -> Option<(i32, Vec<(usize, us
         };
         score += points;
         if let (true, Some(i)) = (same, start.or(low.find(w.as_str()).filter(|_| points == 3))) {
-            marks.push((i, i + w.len()));
+            if title.get(i..i + w.len()).is_some() {
+                marks.push((i, i + w.len()));
+            }
         }
     }
     marks.sort_unstable();
@@ -660,11 +662,12 @@ impl App {
         let ask = !self.cfg.accounts.is_empty();
         let index = self.index.open.clone();
         let programs = !self.programs.list.is_empty();
+        let run = self.id();
         let Some(p) = &mut self.palette else { return };
         p.stop.store(true, Ordering::Relaxed);
         p.cancel.cancel();
         (p.stop, p.cancel) = Default::default();
-        p.run += 1;
+        p.run = run;
         p.near = near;
         p.hurry = None;
         p.clouds.clear();
@@ -686,7 +689,6 @@ impl App {
         let noted = p.pick.is_none() && matches!(p.only, Only::All | Only::Files) && text.chars().count() >= 3;
         let notes = self.cfg.notes.iter().filter(|_| noted).filter_map(|(p, t)| Some((p.into(), line_with(t, &words)?))).take(3).collect();
         let look = Look { text, notes, only: p.only, typed, recent, visits, picking: p.pick.as_ref().map(|p| p.ends), make: p.pick.as_ref().is_some_and(|p| p.make), here, skip, programs, index, stop: p.stop.clone() };
-        let run = p.run;
         p.waiting = true;
         self.merge();
         self.work.run(
@@ -695,7 +697,9 @@ impl App {
                 let Some(p) = app.palette.as_mut().filter(|p| p.run == run) else { return };
                 (p.far, p.total, p.blind, p.waiting) = (got.rows, got.total, got.blind, false);
                 app.merge();
-                if let Some(m) = app.palette.as_mut().and_then(|p| p.hurry.take()) {
+                // Nothing opens in place of a row that was chosen and is gone now.
+                let still = |p: &Palette| p.chosen.as_ref().is_none_or(|c| p.rows.iter().any(|r| r.what.same(c)));
+                if let Some(m) = app.palette.as_mut().and_then(|p| p.hurry.take().filter(|_| still(p))) {
                     app.palette_enter(m);
                 }
             },
@@ -1007,10 +1011,20 @@ impl App {
                 }
                 What::Make(f) => {
                     self.close_palette();
-                    match std::fs::create_dir_all(&f) {
-                        Ok(()) => then(self, f),
-                        Err(e) => self.warn(fileops::Error::from(e).to_string()),
-                    }
+                    let id = self.id();
+                    self.after.insert(id, Rc::new(move |app, mut paths| {
+                        if let Some(path) = paths.pop() { then(app, path); }
+                    }));
+                    self.work.run(
+                        move || std::fs::create_dir_all(&f).map(|_| f),
+                        move |app, made| {
+                            let then = app.after.remove(&id);
+                            match made {
+                                Ok(f) => if let Some(then) = then { then(app, vec![f]); },
+                                Err(e) => app.warn(fileops::Error::from(e).to_string()),
+                            }
+                        },
+                    );
                 }
                 _ => {}
             }
@@ -1475,6 +1489,65 @@ fn row_top(rows: &[Row], i: usize) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlight_boundaries() {
+        let title = "İẞ";
+        let (_, marks) = fit(title, "", &["i".into()]).unwrap();
+        assert!(marks.iter().all(|&(a, b)| title.get(a..b).is_some()));
+    }
+
+    #[test]
+    fn reopened_picker_rejects_old_results() {
+        let mut s = super::super::stage::Stage::new("picker-test", &[]);
+        s.0.programs.since = Some(s.0.ui.now);
+        let a = &mut s.0;
+        a.update_index();
+        a.pick_folder("Choose", glyph::FOLDER, |_, _| {});
+        let run = a.palette.as_ref().unwrap().run;
+        a.close_palette();
+        a.pick_folder("Again", glyph::FOLDER, |_, _| {});
+        assert_ne!(a.palette.as_ref().unwrap().run, run);
+    }
+
+    #[test]
+    fn picker_never_takes_another_folder() {
+        let mut s = super::super::stage::Stage::new("picker-gone", &["old/a", "new/b"]);
+        let (old, new) = (s.1.join("old"), s.1.join("new"));
+        let got = Rc::new(std::cell::RefCell::new(Vec::new()));
+        for choose in [true, false] {
+            let a = &mut s.0;
+            a.programs.since = Some(a.ui.now);
+            let got = got.clone();
+            a.pick_folder("Choose", glyph::FOLDER, move |_, p| got.borrow_mut().push(p));
+            let p = a.palette.as_mut().unwrap();
+            p.far.push(file_row(old.clone(), true, 0, "Folders"));
+            p.field.set(&new.to_string_lossy());
+            a.palette_changed();
+            let p = a.palette.as_mut().unwrap();
+            // The arrow keys were quicker than the results.
+            p.chosen = choose.then(|| What::Folder(old.clone()));
+            a.palette_enter(Mods::default());
+            s.until(|a| a.palette.as_ref().is_none_or(|p| !p.waiting));
+            assert_eq!(s.0.palette.is_some(), choose);
+            s.0.close_palette();
+        }
+        assert_eq!(*got.borrow(), [new]);
+    }
+
+    #[test]
+    fn new_folder_finishes_off_thread() {
+        let mut s = super::super::stage::Stage::new("picker-make", &[]);
+        let a = &mut s.0;
+        a.programs.since = Some(a.ui.now);
+        let done = Rc::new(std::cell::Cell::new(false));
+        let flag = done.clone();
+        a.pick_folder("Choose", glyph::FOLDER, move |_, p| flag.set(p.is_dir()));
+        a.palette.as_mut().unwrap().rows = vec![Row::new(What::Make(s.1.join("new")), "new", glyph::FOLDER, "")];
+        a.palette_open(0, Mods::default());
+        assert!(!done.get());
+        s.until(|_| done.get());
+    }
 
     fn score(title: &str, more: &str, typed: &str) -> Option<i32> {
         fit(title, more, &typed.split_whitespace().map(String::from).collect::<Vec<_>>()).map(|f| f.0)
