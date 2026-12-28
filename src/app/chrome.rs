@@ -2,6 +2,7 @@
 
 use gfx::{hash_of, Align, Color, Rect};
 
+use super::menu::Item;
 use super::pane::State;
 use super::place::{Names, Place};
 use super::{App, Focus, Grab};
@@ -12,6 +13,64 @@ use crate::ui::{glyph, Button, Cursor, Wid};
 
 /// The crumb that stands for the ones that didn't fit.
 pub const MORE_CRUMBS: u8 = 250;
+
+/// Something on the toolbar.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tool {
+    Do(Cmd),
+    Address,
+    Filter,
+}
+
+/// How wide a button is, the one with a word on it, and the least the two fields need.
+const SLOT: f32 = 34.0;
+const NEW: f32 = 78.0;
+const ADDRESS: f32 = 190.0;
+const FILTER: f32 = 110.0;
+
+impl Tool {
+    /// Reads the name it has in the settings file.
+    pub fn parse(s: &str) -> Option<Tool> {
+        match s {
+            "address" => Some(Tool::Address),
+            "filter" => Some(Tool::Filter),
+            _ => Cmd::by_id(s).map(Tool::Do),
+        }
+    }
+    /// The higher, the sooner it goes when the window is narrow.
+    fn rank(self, i: usize) -> usize {
+        match self {
+            Tool::Address => 0,
+            Tool::Do(Cmd::Back) => 1,
+            Tool::Do(Cmd::Up) => 2,
+            Tool::Do(Cmd::Forward) => 3,
+            Tool::Do(Cmd::NewMenu) => 4,
+            Tool::Do(Cmd::ViewMenu) => 5,
+            Tool::Do(Cmd::SortMenu) => 6,
+            Tool::Filter => 7,
+            Tool::Do(_) => 10 + i,
+        }
+    }
+    fn is_plain(self) -> bool {
+        !matches!(self, Tool::Address | Tool::Filter | Tool::Do(Cmd::NewMenu))
+    }
+}
+
+/// Buttons touch each other. Everything else gets some air.
+fn gap(a: Tool, b: Tool) -> f32 {
+    if a.is_plain() && b.is_plain() { 0.0 } else { 7.0 }
+}
+
+/// How much width these need at the very least.
+fn row_width(tools: &[Tool], roomy: bool, more: bool) -> f32 {
+    let one = |t: &Tool| match t {
+        Tool::Address => ADDRESS,
+        Tool::Filter => FILTER,
+        Tool::Do(Cmd::NewMenu) if roomy => NEW,
+        Tool::Do(_) => SLOT,
+    };
+    tools.iter().map(one).sum::<f32>() + tools.windows(2).map(|w| gap(w[0], w[1])).sum::<f32>() + if more { SLOT } else { 0.0 }
+}
 
 impl App {
     /// "Back  Alt+Left", for tooltips.
@@ -120,45 +179,133 @@ impl App {
         self.cmd_button(Cmd::NewTab, b, 11.0, true, false);
     }
 
+    /// The row above the files, put together from the list in the settings.
     pub fn draw_nav(&mut self, r: Rect) {
         let mut r = r.inset(8.0, 4.0);
         r.h = 34.0;
+        let page = self.here().place.is_page();
+        let mut tools: Vec<Tool> = self.cfg.toolbar.iter().filter_map(|t| Tool::parse(t)).filter(|t| !(page && *t == Tool::Filter)).collect();
+        // Without an address nobody knows where they are.
+        if !tools.contains(&Tool::Address) {
+            tools.push(Tool::Address);
+        }
+        let roomy = r.w > 760.0;
+        self.overflow.clear();
+        // What matters least goes first when there isn't room for everything.
+        while row_width(&tools, roomy, !self.overflow.is_empty()) > r.w {
+            let Some(i) = (0..tools.len()).filter(|&i| tools[i] != Tool::Address).max_by_key(|&i| tools[i].rank(i)) else { break };
+            if let Tool::Do(c) = tools.remove(i) {
+                self.overflow.insert(0, c);
+            }
+        }
+        let fixed = row_width(&tools, roomy, !self.overflow.is_empty()) - ADDRESS - if tools.contains(&Tool::Filter) { FILTER } else { 0.0 };
+        let free = r.w - fixed;
+        let filter = (free * 0.32).clamp(FILTER, 250.0);
+        let address = if tools.contains(&Tool::Filter) { free - filter } else { free }.max(40.0);
+        for i in 0..tools.len() {
+            if i > 0 {
+                r.cut_left(gap(tools[i - 1], tools[i]));
+            }
+            match tools[i] {
+                Tool::Address => {
+                    let b = r.cut_left(address);
+                    self.draw_address(b);
+                }
+                Tool::Filter => {
+                    let b = r.cut_left(filter);
+                    self.draw_filter(b);
+                }
+                Tool::Do(Cmd::NewMenu) => {
+                    let can = matches!(self.here().place, Place::Folder(_)) || self.here().caps.make_dir;
+                    let b = r.cut_left(if roomy { NEW } else { SLOT });
+                    self.ui.button(Wid::Do(Cmd::NewMenu), b, if roomy { "New" } else { "" }, Some(glyph::ADD), Button::Main, can);
+                }
+                Tool::Do(c) => {
+                    let b = r.cut_left(SLOT).center(32.0, 32.0);
+                    let (enabled, on) = self.tool_state(c);
+                    let (size, tip) = (if matches!(c, Cmd::Back | Cmd::Forward | Cmd::Up) { 13.5 } else { 15.0 }, self.tip(c));
+                    let icon = if c == Cmd::ViewMenu { self.here().view.mode.icon() } else { c.icon() };
+                    self.ui.icon_button(Wid::Do(c), b, icon, size, &tip, enabled, on);
+                }
+            }
+        }
+        if !self.overflow.is_empty() {
+            let b = r.cut_left(SLOT).center(32.0, 32.0);
+            self.ui.icon_button(Wid::Overflow, b, glyph::MORE, 14.0, "More buttons", true, false);
+        }
+    }
+
+    /// Whether a button can be used right now, and whether what it stands for is on.
+    fn tool_state(&self, c: Cmd) -> (bool, bool) {
         let p = self.here();
         let page = p.place.is_page();
-        let (back, next, up) = (!p.back.is_empty(), !p.next.is_empty(), p.place.parent().is_some());
-        let can_new = matches!(p.place, Place::Folder(_)) || p.caps.make_dir;
-        for (c, on) in [(Cmd::Back, back), (Cmd::Forward, next), (Cmd::Up, up)] {
-            let b = r.cut_left(34.0).center(32.0, 32.0);
-            self.cmd_button(c, b, 13.5, on, false);
+        match c {
+            Cmd::Back => (!p.back.is_empty(), false),
+            Cmd::Forward => (!p.next.is_empty(), false),
+            Cmd::Up => (p.place.parent().is_some(), false),
+            Cmd::Undo => (!self.undo.is_empty(), false),
+            Cmd::Redo => (!self.redo.is_empty(), false),
+            Cmd::Split => (true, self.tabs[self.tab].panes.len() > 1),
+            Cmd::TogglePreview => (true, self.cfg.preview),
+            Cmd::ToggleHidden => (true, self.cfg.show_hidden),
+            Cmd::ToggleExt => (true, self.cfg.show_ext),
+            Cmd::ToggleSidebar => (true, self.cfg.sidebar),
+            Cmd::FullScreen => (true, self.full),
+            Cmd::AsDetails | Cmd::AsTiles | Cmd::AsGrid => (!page, !page && p.view.mode.icon() == c.icon()),
+            Cmd::SortMenu | Cmd::ViewMenu | Cmd::SelectAll | Cmd::Paste => (!page, false),
+            c if super::palette::needs_files(c) => (p.picked.count > 0, false),
+            _ => (true, false),
         }
-        r.cut_left(6.0);
+    }
 
-        let roomy = r.w > 620.0;
-        let new = r.cut_right(if roomy { 78.0 } else { 34.0 });
-        self.ui.button(Wid::Do(Cmd::NewMenu), new, if roomy { "New" } else { "" }, Some(glyph::ADD), Button::Main, can_new);
-        r.cut_right(6.0);
-        let split = self.tabs[self.tab].panes.len() > 1;
-        let mode = self.here().view.mode.icon();
-        if roomy {
-            let preview = self.cfg.preview;
-            let b = r.cut_right(34.0).center(32.0, 32.0);
-            self.cmd_button(Cmd::TogglePreview, b, 15.0, true, preview);
-            let b = r.cut_right(34.0).center(32.0, 32.0);
-            self.cmd_button(Cmd::Split, b, 15.0, true, split);
-        }
-        let b = r.cut_right(34.0).center(32.0, 32.0);
-        self.ui.icon_button(Wid::Do(Cmd::ViewMenu), b, mode, 15.0, "View", !page, false);
-        let b = r.cut_right(34.0).center(32.0, 32.0);
-        self.ui.icon_button(Wid::Do(Cmd::SortMenu), b, glyph::SORT, 15.0, "Sort and group", !page, false);
-        r.cut_right(6.0);
+    /// The buttons that didn't fit, as a menu.
+    pub fn overflow_items(&self) -> Vec<Item> {
+        self.overflow.iter().map(|&c| self.item(c)).collect()
+    }
 
-        if !page || r.w > 400.0 {
-            let w = (r.w * 0.32).clamp(110.0, 250.0);
-            let s = r.cut_right(w);
-            self.draw_filter(s);
-            r.cut_right(8.0);
+    /// What can be done with the toolbar itself.
+    pub fn toolbar_items(&self, c: Option<Cmd>) -> Vec<Item> {
+        let mut out = Vec::new();
+        if let Some(c) = c {
+            out.push(Item::new(format!("Take \u{201c}{}\u{201d} off the toolbar", c.title().trim_end_matches('\u{2026}')), glyph::CLOSE, move |app| {
+                app.cfg.toolbar.retain(|t| t != c.id());
+                app.changed();
+            }));
         }
-        self.draw_address(r);
+        out.push(Item::sub("Add a button", glyph::ADD, self.tool_items()));
+        out.push(Item::new("Change the toolbar\u{2026}", glyph::SETTINGS, |app| app.open_settings(2)).line());
+        out
+    }
+
+    /// Everything that could still be put on the toolbar, in groups.
+    pub fn tool_items(&self) -> Vec<Item> {
+        let mut groups: Vec<Item> = Vec::new();
+        for (title, icon, list) in super::keys::groups() {
+            let items: Vec<Item> = list
+                .iter()
+                .copied()
+                .filter(|c| !self.cfg.toolbar.iter().any(|t| t == c.id()) && !matches!(c, Cmd::ContextMenu | Cmd::MoreMenu | Cmd::Quit | Cmd::Open))
+                .map(|c| {
+                    Item::new(c.title(), c.icon(), move |app| {
+                        // The colourful button stays at the end.
+                        let at = app.cfg.toolbar.iter().position(|t| t == Cmd::NewMenu.id()).unwrap_or(app.cfg.toolbar.len());
+                        app.cfg.toolbar.insert(at, c.id().into());
+                        app.changed();
+                    })
+                })
+                .collect();
+            if !items.is_empty() {
+                groups.push(Item::sub(title, icon, items));
+            }
+        }
+        if !self.cfg.toolbar.iter().any(|t| t == "filter") {
+            groups.insert(0, Item::new("Search in this folder", glyph::SEARCH, |app| {
+                let at = app.cfg.toolbar.iter().position(|t| t == "address").map_or(0, |i| i + 1);
+                app.cfg.toolbar.insert(at, "filter".into());
+                app.changed();
+            }));
+        }
+        groups
     }
 
     /// Narrows the list as you type. Enter looks in subfolders too.
