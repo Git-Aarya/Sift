@@ -9,7 +9,7 @@ use super::place::Place;
 use super::remote::Inner;
 use super::run::path_key;
 use super::undo::Change;
-use super::{App, Focus};
+use super::{App, Focus, Rename};
 use crate::cmd::Cmd;
 use crate::helper::{Ask, Classic, Outcome, Role, Tell};
 use crate::sys::data::{self, Data};
@@ -19,6 +19,11 @@ use crate::ui::glyph;
 
 /// Files with what they are called now and what they will be called.
 pub type Pairs = Vec<(PathBuf, PathBuf)>;
+
+/// The name that somebody typed. Windows drops dots and spaces from the end without saying so.
+fn meant(typed: &str) -> &str {
+    typed.trim_end_matches([' ', '.']).trim_start()
+}
 
 /// Text files larger than this aren't put on the clipboard whole.
 const MOST_TEXT: u64 = 8 << 20;
@@ -455,13 +460,31 @@ impl App {
 
     // Names
 
+    /// Why a file can't get the name that is typed. Nothing at all means that it keeps the old one.
+    pub fn name_trouble(&self, r: &Rename) -> Option<&'static str> {
+        let new = meant(&r.field.text);
+        if new.is_empty() {
+            return None;
+        }
+        if let Some(problem) = fileops::name_problem(new) {
+            return Some(problem);
+        }
+        let p = self.tabs.iter().flat_map(super::Tab::lists).find(|p| p.id == r.pane)?;
+        // Only there all of them are in one folder.
+        if !matches!(p.place, Place::Folder(_) | Place::Archive { .. }) {
+            return None;
+        }
+        let low = new.to_lowercase();
+        let same = |i: usize| if new.is_ascii() { p.list.name_bytes(i).eq_ignore_ascii_case(new.as_bytes()) } else { p.list.name(i).to_lowercase() == low };
+        (0..p.list.len()).any(|i| i != r.row && same(i)).then_some("There is something else with that name already.")
+    }
+
     pub fn finish_rename(&mut self, save: bool) {
         let Some(r) = self.rename.take() else { return };
         if self.focus == Focus::Rename {
             self.focus = Focus::Files;
         }
-        // Windows drops these from the end without saying so.
-        let new = r.field.text.trim_end_matches([' ', '.']).trim_start().to_string();
+        let new = meant(&r.field.text).to_string();
         let Some(p) = self.pane_by_id(r.pane) else { return };
         if !save || r.row >= p.list.len() || p.list.name(r.row) == new.as_str() || new.is_empty() {
             return;
@@ -838,6 +861,38 @@ mod tests {
         let warned = |a: &App| a.toasts.iter().any(|t| t.text().starts_with("Notepad"));
         assert!(!warned(&s.0));
         s.until(warned);
+    }
+
+    #[test]
+    fn a_name_that_does_not_work_can_be_mended() {
+        let mut s = crate::app::stage::Stage::new("mend-name", &["a.txt", "B.txt"]);
+        let enter = crate::cmd::Key::parse("Enter").unwrap();
+        s.0.here_mut().pick_only(0);
+        s.0.run(Cmd::Rename);
+        s.0.typed('b');
+        s.0.key(enter);
+        assert!(s.0.rename.is_some() && s.0.toasts[0].text().contains("already"));
+        s.0.typed('?');
+        s.0.key(enter);
+        assert_eq!(s.0.rename.as_ref().unwrap().field.text, "b?.txt");
+        s.0.key(crate::cmd::Key::parse("Backspace").unwrap());
+        s.0.typed('c');
+        s.0.key(enter);
+        assert!(s.0.rename.is_none());
+        s.settle();
+        assert_eq!(s.on_disk(), ["B.txt = B.txt", "bc.txt = a.txt"]);
+        // Only large letters instead of small ones is fine, and nothing at all changes nothing.
+        s.0.run(Cmd::Rename);
+        "BC".chars().for_each(|c| s.0.typed(c));
+        s.0.key(enter);
+        s.settle();
+        assert_eq!(s.on_disk(), ["B.txt = B.txt", "BC.txt = a.txt"]);
+        s.0.run(Cmd::Rename);
+        s.0.rename.as_mut().unwrap().field.set(" .");
+        s.0.field_changed(crate::ui::wid::Wid::RenameField);
+        s.0.key(enter);
+        s.settle();
+        assert_eq!(s.on_disk().len(), 2);
     }
 
     #[test]

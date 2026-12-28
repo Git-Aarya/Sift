@@ -987,6 +987,13 @@ impl App {
                 }
                 return true;
             }
+            // What was typed stays there until it is a name that works.
+            (Wid::RenameField, 0x0d | 0x09) if self.rename.as_ref().is_some_and(|r| r.problem.is_some()) => {
+                if let Some(problem) = self.rename.as_ref().and_then(|r| r.problem) {
+                    self.warn(problem);
+                }
+                return true;
+            }
             (Wid::RenameField, 0x0d) => {
                 self.finish_rename(true);
                 return true;
@@ -1077,8 +1084,9 @@ impl App {
             Wid::PathField => self.path_changed(),
             Wid::PaletteField => self.palette_changed(),
             Wid::RenameField => {
+                let problem = self.rename.as_ref().and_then(|r| self.name_trouble(r));
                 if let Some(r) = &mut self.rename {
-                    r.problem = fileops::name_problem(&r.field.text);
+                    r.problem = problem;
                 }
             }
             Wid::Field(name) => self.field_edited(name),
