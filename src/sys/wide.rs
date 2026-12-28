@@ -5,7 +5,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::core::PCWSTR;
 
@@ -39,6 +39,11 @@ impl Wide {
     pub fn as_slice(&self) -> &[u16] {
         &self.0[..self.0.len() - 1]
     }
+}
+
+/// The same `\\?\` form as [`Wide::path`], as a `PathBuf` for `std::fs`.
+pub fn literal(p: &Path) -> PathBuf {
+    PathBuf::from(OsString::from_wide(Wide::path(p).as_slice()))
 }
 
 /// Appends a UTF-16 name to `out` in `OsStr`'s encoding.
