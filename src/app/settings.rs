@@ -640,7 +640,10 @@ impl App {
         });
         self.f_button("Source code", "Anyone may read it, change it and help", "Open GitHub", Button::Plain, |app| app.open_page("https://github.com/Git-Aarya/Sift"));
         self.f_button("Licence", "Free for everything that isn\u{2019}t commercial", "Read it", Button::Plain, |app| app.open_page("https://polyformproject.org/licenses/noncommercial/1.0.0"));
-        if crate::sys::errors::file().exists() {
+        if let Some(look) = crate::sys::errors::look() {
+            self.work.run(look, |_, ()| {});
+        }
+        if crate::sys::errors::any() {
             self.f_button("Problems", "What went wrong in Sift is written down here, and goes nowhere else", "Show the file", Button::Plain, |app| app.reveal(&crate::sys::errors::file()));
         }
         self.f_button("Work of others", "Sift is built with free software by many people", "Licences", Button::Plain, |app| app.tell("Licences", LICENCES));
@@ -719,7 +722,6 @@ fn is_there(command: &str) -> bool {
     std::env::split_paths(&paths).chain(store).any(|d| std::fs::symlink_metadata(d.join(p)).is_ok())
 }
 
-/// Everything that is part of the program and was made by someone else.
 /// What other people made, and on which terms.
 const LICENCES: &str = include_str!("../../THIRD-PARTY.txt");
 

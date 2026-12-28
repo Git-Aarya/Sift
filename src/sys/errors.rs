@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use super::fmt;
 use crate::config::Config;
@@ -11,8 +12,26 @@ use crate::config::Config;
 /// The file starts to forget the oldest ones when it is larger than this.
 const MOST: u64 = 64 << 10;
 
+/// What is known about the file: nothing (0), that somebody is looking (1), that there is none (2)
+/// or that there is one (3).
+static KNOWN: AtomicU8 = AtomicU8::new(0);
+
 pub fn file() -> PathBuf {
     Config::local_dir().join("errors.txt")
+}
+
+/// Whether anything went wrong so far, as far as this process knows.
+pub fn any() -> bool {
+    KNOWN.load(Relaxed) == 3
+}
+
+/// The work that finds it out, for whoever asks first. Everybody after that gets nothing.
+pub fn look() -> Option<fn()> {
+    let first = KNOWN.compare_exchange(0, 1, Relaxed, Relaxed).is_ok();
+    first.then_some(|| {
+        let there = file().exists();
+        let _ = KNOWN.compare_exchange(1, if there { 3 } else { 2 }, Relaxed, Relaxed);
+    })
 }
 
 /// From now on, everything that goes wrong in this process gets a line in the file. `who` is the
@@ -21,7 +40,9 @@ pub fn keep(who: &'static str) {
     let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
-        let _ = note(&file(), who, &at, info.payload_as_str().unwrap_or("no reason given"));
+        if note(&file(), who, &at, info.payload_as_str().unwrap_or("no reason given")).is_ok() {
+            KNOWN.store(3, Relaxed);
+        }
         usual(info);
     }));
 }
