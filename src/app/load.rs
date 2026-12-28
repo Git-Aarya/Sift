@@ -269,10 +269,21 @@ impl App {
                 run.send(&tx, Ok(Loaded { list: so_far.clone(), partial: true, ..Default::default() }));
                 true
             });
-            (r, watch.then(|| Watch::new(&dir)).flatten(), before, dir)
+            let file = r.is_err() && dir.is_file();
+            (r, file, watch.then(|| Watch::new(&dir)).flatten(), before, dir)
         };
-        let then = move |app: &mut App, (r, w, before, dir): (Result<Listing, Trouble>, Option<Watch>, i64, PathBuf)| {
+        let then = move |app: &mut App, (r, file, w, before, dir): (Result<Listing, Trouble>, bool, Option<Watch>, i64, PathBuf)| {
             let now = app.ui.now;
+            if let (true, Some(up), Some(name)) = (file, dir.parent(), dir.file_name()) {
+                // Not a folder after all, so show the file in the one it is in.
+                if app.pane_by_id(run.id).is_some_and(|p| run.is_of(p)) {
+                    app.arrive(run.id, Place::Folder(up.into()), None);
+                    if let Some(p) = app.pane_by_id(run.id) {
+                        p.want = vec![name.into()];
+                    }
+                }
+                return;
+            }
             if let (Some(p), Some(mut w)) = (app.pane_by_id(run.id).filter(|p| p.run == run.run), w) {
                 w.start();
                 p.watch = Some(w);
@@ -781,6 +792,16 @@ mod tests {
         let mut list = Listing::of(s.1.clone());
         names.iter().for_each(|n| list.push(n, Meta::default()));
         Ok(Loaded { list, partial, ..Default::default() })
+    }
+
+    #[test]
+    fn path_of_a_file_shows_it_in_its_folder() {
+        let mut s = Stage::new("file-as-folder", &["a", "b"]);
+        s.0.go(Place::Folder(s.1.join("b")));
+        s.settle();
+        let p = s.0.here();
+        assert_eq!((p.place.folder(), p.chosen_paths()), (Some(s.1.as_path()), vec![s.1.join("b")]));
+        assert!(matches!(p.state, State::Ready));
     }
 
     #[test]
