@@ -50,6 +50,8 @@ pub struct Form {
     menus: Vec<(u16, Items)>,
     /// Controls that belong together. Arrow keys move within a group and Tab leaves it.
     groups: Vec<Range<u16>>,
+    /// Boxes to tick. Enter doesn't work them, as it says yes to the dialog they are in.
+    checks: Vec<Wid>,
     /// Text being typed, by the name of its field.
     pub fields: FxMap<&'static str, Field>,
     /// What to do after a field changed, and when Enter is pressed in it.
@@ -100,6 +102,7 @@ impl Form {
         self.head.clear();
         self.head_waits = false;
         self.groups.clear();
+        self.checks.clear();
         self.edits.clear();
         self.enters.clear();
         self.card = None;
@@ -658,6 +661,7 @@ impl App {
     pub fn f_check(&mut self, label: &str, on: bool, f: impl Fn(&mut App) + 'static) {
         let r = self.f_row(32.0);
         let id = self.on(f);
+        self.form.checks.push(id);
         self.ui.hit(id, r);
         let c = self.ui.t.accent;
         let mark = Rect::new(r.x, r.y, 18.0, r.h);
@@ -811,6 +815,7 @@ impl App {
                 Some(f) => f(self),
                 None => return false,
             },
+            (Wid::Act(_), 0x0d) if mine && self.form.checks.contains(&id) => return false,
             (Wid::Act(_), 0x0d | 0x20) if mine => self.form_click(id),
             (Wid::Act(i), 0x25..=0x28) if (sideways || !page) && self.form.groups.iter().any(|g| g.contains(&i)) => {
                 let Some(g) = self.form.groups.iter().find(|g| g.contains(&i)).cloned() else { return false };
