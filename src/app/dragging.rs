@@ -46,59 +46,93 @@ pub struct Over {
     pub wid: Wid,
     /// Since when the mouse has been over the same thing. Resting on a folder opens it.
     since: f64,
-    /// The second mouse button asks what to do instead of just doing it.
-    right: bool,
-    /// Whether the target is on the drive the files are on.
-    same: bool,
+    /// Which keys are held. The second mouse button asks what to do instead of just doing it.
+    held: Held,
+    fit: Fit,
+    drive: Drive,
 }
 
-/// Whether going there takes no copying. The drive is only asked when the letter is the same, as
-/// a folder can lead to another drive.
-fn is_near(paths: &[PathBuf], to: &Path) -> bool {
-    let drive = |p: &Path| match p.components().next() {
+/// Whether the drive has said something about `Fit::near`, which is only a guess before.
+#[derive(Clone, Copy, PartialEq)]
+enum Drive {
+    New,
+    Asked,
+    Known,
+}
+
+/// How files and the place under the mouse go together. This is worked out once for each place, as
+/// there can be thousands of files and the mouse moves all the time.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Fit {
+    /// There are files, not text or things that only become files.
+    files: bool,
+    /// The place is one of them, or inside of one.
+    itself: bool,
+    /// They are in it already.
+    home: bool,
+    /// Going there takes no copying.
+    near: bool,
+}
+
+impl Fit {
+    fn new(paths: &[PathBuf], to: &Target) -> Self {
+        let mut f = Self { files: !paths.is_empty(), ..Default::default() };
+        match to {
+            Target::Zip { file, .. } => f.itself = paths.contains(file),
+            Target::Folder(to) => {
+                let key = path_key(to);
+                f.itself = paths.iter().any(|p| key.strip_prefix(&path_key(p)).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')));
+                let mut last = (None, false);
+                f.home = f.files && paths.iter().all(|p| {
+                    if last.0 != p.parent() {
+                        last = (p.parent(), p.parent().is_some_and(|d| path_key(d) == key));
+                    }
+                    last.1
+                });
+                let drive = drive(to);
+                f.near = f.files && paths.iter().all(|p| self::drive(p) == drive);
+            }
+            _ => {}
+        }
+        f
+    }
+}
+
+fn drive(p: &Path) -> Option<std::ffi::OsString> {
+    match p.components().next() {
         Some(Component::Prefix(x)) => Some(x.as_os_str().to_ascii_lowercase()),
         _ => None,
-    };
+    }
+}
+/// A folder can lead to another drive than its letter says. Asking takes a moment when the drive
+/// is busy.
+fn is_near(paths: &[PathBuf], to: &Path) -> bool {
     let local = matches!(to.components().next(), Some(Component::Prefix(x)) if matches!(x.kind(), Prefix::Disk(_)));
     let mut last = None;
-    paths.iter().all(|p| {
+    !local || paths.iter().all(|p| {
         let new = last != p.parent();
         last = p.parent();
-        drive(p) == drive(to) && (!new || !local || fileops::same_drive(p, to))
+        !new || fileops::same_drive(p, to)
     })
 }
 
 /// What to do with files at the end of a drag.
-fn effect(paths: &[PathBuf], inner: bool, to: &Target, near: bool, held: Held) -> Effect {
+fn effect(fit: Fit, inner: bool, to: &Target, held: Held) -> Effect {
+    let files = fit.files && !inner;
     match to {
         Target::Nowhere => Effect::None,
-        Target::Bin if inner || paths.is_empty() => Effect::None,
+        Target::Folder(_) if !files => Effect::Copy,
+        _ if !files => Effect::None,
         Target::Bin => Effect::Move,
-        Target::Pins(_) | Target::Program(_) | Target::Shelf if inner || paths.is_empty() => Effect::None,
         Target::Pins(_) | Target::Program(_) | Target::Shelf => Effect::Link,
-        Target::Zip { file, .. } if inner || paths.is_empty() || paths.contains(file) => Effect::None,
-        Target::Cloud { .. } if inner || paths.is_empty() => Effect::None,
+        // Nothing fits inside itself.
+        Target::Zip { .. } | Target::Folder(_) if fit.itself => Effect::None,
         Target::Zip { .. } | Target::Cloud { .. } => Effect::Copy,
-        Target::Folder(_) if inner || paths.is_empty() => Effect::Copy,
-        Target::Folder(to) => {
-            let key = path_key(to);
-            // Nothing fits inside itself.
-            if paths.iter().any(|p| key == path_key(p) || key.starts_with(&(path_key(p) + "\\"))) {
-                return Effect::None;
-            }
-            let home = paths.iter().all(|p| p.parent().is_some_and(|d| path_key(d) == key));
-            if held.alt || held.ctrl && held.shift {
-                Effect::Link
-            } else if held.ctrl {
-                Effect::Copy
-            } else if home {
-                Effect::None
-            } else if held.shift || near {
-                Effect::Move
-            } else {
-                Effect::Copy
-            }
-        }
+        Target::Folder(_) if held.alt || held.ctrl && held.shift => Effect::Link,
+        Target::Folder(_) if held.ctrl => Effect::Copy,
+        Target::Folder(_) if fit.home => Effect::None,
+        Target::Folder(_) if held.shift || fit.near => Effect::Move,
+        Target::Folder(_) => Effect::Copy,
     }
 }
 
@@ -181,12 +215,43 @@ impl App {
         self.menu = None;
         // A dialog wants an answer first.
         let (wid, target) = if self.dialogs.is_empty() { self.target_at(x, y, paths) } else { Default::default() };
-        let known = self.over.as_ref().filter(|o| o.target == target).map(|o| o.same);
-        let same = known.unwrap_or_else(|| matches!(&target, Target::Folder(to) if is_near(paths, to)));
-        let e = effect(paths, self.carried.is_some(), &target, same, held);
-        let since = self.over.as_ref().filter(|o| o.wid == wid).map_or(self.ui.now, |o| o.since);
-        self.over = Some(Over { paths: paths.to_vec(), target, effect: e, wid, since, right: held.right, same });
-        e
+        // The same files as a moment ago, unless it is a new drag.
+        let old = self.over.take().filter(|o| o.paths.len() == paths.len() && o.paths.first() == paths.first());
+        let since = old.as_ref().filter(|o| o.wid == wid).map_or(self.ui.now, |o| o.since);
+        let inner = self.carried.is_some();
+        if let Some(o) = old {
+            let (fit, drive) = if o.target == target { (o.fit, o.drive) } else { (Fit::new(paths, &target), Drive::New) };
+            self.over = Some(Over { effect: effect(fit, inner, &target, held), target, wid, since, held, fit, drive, ..o });
+        } else {
+            let fit = Fit::new(paths, &target);
+            self.over = Some(Over { paths: paths.to_vec(), effect: effect(fit, inner, &target, held), target, wid, since, held, fit, drive: Drive::New });
+        }
+        self.ask_drive(false);
+        self.over.as_ref().map_or(Effect::None, |o| o.effect)
+    }
+
+    /// Finds out whether the drive under the mouse is the one the files are on, if that isn't clear.
+    fn ask_drive(&mut self, now: bool) {
+        let Some(o) = self.over.as_mut().filter(|o| o.drive == Drive::New || now && o.drive == Drive::Asked) else { return };
+        let Target::Folder(to) = o.target.clone() else { return };
+        if !o.fit.near || o.fit.home || o.fit.itself {
+            o.drive = Drive::Known;
+            return;
+        }
+        o.drive = Drive::Asked;
+        let paths = o.paths.clone();
+        let then = move |app: &mut App, near: bool, to: PathBuf| {
+            let inner = app.carried.is_some();
+            if let Some(o) = app.over.as_mut().filter(|o| o.target == Target::Folder(to)) {
+                o.fit.near = near;
+                o.drive = Drive::Known;
+                o.effect = effect(o.fit, inner, &o.target, o.held);
+            }
+        };
+        if now {
+            return then(self, is_near(&paths, &to), to);
+        }
+        self.work.run(move || (is_near(&paths, &to), to), move |app, (near, to)| then(app, near, to));
     }
 
     pub fn drag_left(&mut self) {
@@ -201,9 +266,11 @@ impl App {
             _ => Vec::new(),
         };
         // The buttons are up by now, so whether it was the second one is known from before.
-        let right = held.right || self.over.as_ref().is_some_and(|o| o.right);
-        let e = self.drag_over(&paths, x, y, held);
+        let right = held.right || self.over.as_ref().is_some_and(|o| o.held.right);
+        self.drag_over(&paths, x, y, held);
+        self.ask_drive(true);
         let Some(o) = self.over.take() else { return Effect::None };
+        let e = o.effect;
         if o.target == Target::Nowhere {
             return Effect::None;
         }
@@ -332,7 +399,7 @@ impl App {
         let folder = |p: &Path| names.title(&Place::Folder(p.into()));
         let (ch, say) = match (&o.target, o.effect) {
             (_, Effect::None) => (glyph::CLOSE, String::new()),
-            (Target::Folder(_), _) if o.right && !o.paths.is_empty() => (glyph::MORE, "Let go to choose what happens".to_string()),
+            (Target::Folder(_), _) if o.held.right && !o.paths.is_empty() => (glyph::MORE, "Let go to choose what happens".to_string()),
             (Target::Folder(p), _) if o.paths.is_empty() && self.carried.is_none() => (glyph::SAVE, format!("Save in {}", folder(p))),
             (Target::Folder(p), Effect::Move) => (glyph::MOVE, format!("Move {what} to {}", folder(p))),
             (Target::Folder(p), Effect::Link) => (glyph::LINK, format!("Create a shortcut in {}", folder(p))),
@@ -390,7 +457,8 @@ mod tests {
         let p = |s: &str| vec![PathBuf::from(s)];
         let to = |s: &str| Target::Folder(s.into());
         let plain = Held::default();
-        let e = |from: &str, dest: &str, h: Held| effect(&p(from), false, &to(dest), from[..1] == dest[..1], h);
+        let at = |from: &[PathBuf], to: &Target, held: Held| effect(Fit::new(from, to), false, to, held);
+        let e = |from: &str, dest: &str, h: Held| at(&p(from), &to(dest), h);
         assert_eq!(e("C:\\a\\x.txt", "C:\\b", plain), Effect::Move);
         assert_eq!(e("C:\\a\\x.txt", "D:\\b", plain), Effect::Copy);
         assert_eq!(e("C:\\a\\x.txt", "D:\\b", Held { shift: true, ..plain }), Effect::Move);
@@ -401,12 +469,14 @@ mod tests {
         assert_eq!(e("C:\\a", "C:\\a\\b", plain), Effect::None, "not into itself");
         assert_eq!(e("C:\\a", "C:\\ab", plain), Effect::Move);
         assert_eq!(e("C:\\a\\x.txt", "C:\\b", plain), Effect::Move);
-        assert_eq!(effect(&p("C:\\a\\x.txt"), false, &to("C:\\stick"), false, plain), Effect::Copy, "a folder that leads to another drive");
-        assert_eq!(effect(&[], false, &to("C:\\a"), false, plain), Effect::Copy, "text and pictures become files");
-        assert_eq!(effect(&p("C:\\z.zip"), false, &Target::Zip { file: "C:\\z.zip".into(), inner: String::new() }, false, plain), Effect::None);
-        assert_eq!(effect(&p("C:\\x"), false, &Target::Bin, false, plain), Effect::Move);
+        assert_eq!(e("C:\\", "C:\\a", plain), Effect::None, "a drive doesn't fit into its folders");
+        let far = Fit { near: false, ..Fit::new(&p("C:\\a\\x.txt"), &to("C:\\stick")) };
+        assert_eq!(effect(far, false, &to("C:\\stick"), plain), Effect::Copy, "a folder that leads to another drive");
+        assert_eq!(at(&[], &to("C:\\a"), plain), Effect::Copy, "text and pictures become files");
+        assert_eq!(at(&p("C:\\z.zip"), &Target::Zip { file: "C:\\z.zip".into(), inner: String::new() }, plain), Effect::None);
+        assert_eq!(at(&p("C:\\x"), &Target::Bin, plain), Effect::Move);
+        assert_eq!(at(&[], &Target::Bin, plain), Effect::None);
         let here = std::env::temp_dir();
         assert!(is_near(&[here.join("a.txt"), here.join("b.txt")], &here));
-        assert!(!is_near(&p("C:\\a.txt"), Path::new("D:\\")));
     }
 }
