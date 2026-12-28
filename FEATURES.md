@@ -32,7 +32,7 @@ These numbers were measured on this PC. They will go up a little as more feature
 - [ ] Home page with pinned folders, drives and recent files
 - [ ] Workspaces: save a set of tabs under a name and open them all again
 - [ ] Network folders and shared computers
-- [ ] Recycle Bin inside the app, with restore
+- [x] Recycle Bin inside the app, with restore
 
 ## Keyboard
 
@@ -82,10 +82,10 @@ Everything will work without a mouse. These are the defaults, and every one can 
 
 ## Working with files
 
-- [ ] Copy, move, rename, delete, drag and drop, and new files and folders
-- [ ] Undo and redo for all of these
+- [x] Copy, move, rename, delete, drag and drop, and new files and folders
+- [x] Undo and redo for all of these
 - [ ] Copying shows speed and time left, and can be paused ★
-- [ ] When a file already exists: compare both, then replace, skip or keep both
+- [x] When a file already exists: compare both, then replace, skip or keep both
 - [ ] Asks for administrator rights only when a file needs them ★
 - [ ] Rename many at once: patterns (regex), numbering, dates and photo details, with a live preview
 - [ ] Paste a screenshot, picture or text and it becomes a file
@@ -104,7 +104,7 @@ Everything will work without a mouse. These are the defaults, and every one can 
 - [ ] Create ZIP, 7z, TAR, TAR.GZ, TAR.XZ and TAR.ZST
 - [ ] Extract those, plus RAR, ISO and CAB
 - [ ] Open an archive like a folder: look inside, preview files, take out only what you need, add files to a ZIP
-- [ ] ZIP files with a password
+- [x] ZIP files with a password
 
 ## Converting
 
@@ -148,7 +148,7 @@ Right-click a file and choose "Convert to". Only types that will really work on 
 - [ ] Notes and to-do lists attached to a folder
 - [ ] Tidy up a folder by type or date, with a preview first
 - [ ] Automatic rules for folders like Downloads, off until you turn them on, with undo
-- [ ] Find duplicate files by comparing their contents
+- [x] Find duplicate files by comparing their contents
 - [ ] A map of what's taking up space
 
 ## Cloud, mail and code
@@ -157,7 +157,7 @@ Right-click a file and choose "Convert to". Only types that will really work on 
 - [ ] Gmail and Outlook: attachments listed as files and searchable. Only a list, nothing is saved unless you download it
 - [ ] Other mail providers ★
 - [ ] GitHub: all your repositories and their code, live and not saved to disk
-- [ ] Open any public GitHub repository by pasting its link ★
+- [x] Open any public GitHub repository by pasting its link ★
 - [ ] Dropbox, Box, S3 and many others through rclone, a free program ★
 
 ## Look and layout
@@ -181,7 +181,7 @@ Right-click a file and choose "Convert to". Only types that will really work on 
 - [ ] Sign-in happens in your browser with OAuth, so Sift never sees your Google or Microsoft password
 - [ ] Sign-ins are stored encrypted for your Windows account, read-only unless you allow changes, and revoked where the service allows it when you disconnect
 - [ ] Other mail providers use an app password, since many of them don't offer OAuth
-- [ ] Deleting goes to the Recycle Bin unless you ask for a permanent delete
+- [x] Deleting goes to the Recycle Bin unless you ask for a permanent delete
 - [x] No tracking and no ads
 
 ## Changed or left out
