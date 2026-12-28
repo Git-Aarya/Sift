@@ -235,6 +235,8 @@ pub struct App {
     queued: Vec<Dialog>,
     /// The focused control should be scrolled into view.
     reveal_stop: bool,
+    /// A theme was just made, so its colours should come into view.
+    new_theme: bool,
     /// A shortcut that is being changed. Takes every key while its dialog is open.
     recording: Option<keys::Recorder>,
     /// Someone is signing in to an account in their browser.
@@ -352,6 +354,7 @@ impl App {
             repos: Default::default(),
             queued: Vec::new(),
             reveal_stop: false,
+            new_theme: false,
             recording: None,
             signing: None,
             jobs: Vec::new(),

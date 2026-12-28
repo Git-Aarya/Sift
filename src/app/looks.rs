@@ -239,6 +239,7 @@ impl App {
         self.cfg.custom_themes.push(p);
         // Its own accent is what someone wants to see now.
         self.cfg.accent.clear();
+        self.new_theme = true;
         self.restyle();
         self.changed();
     }
@@ -267,6 +268,11 @@ impl App {
     fn theme_editor(&mut self) {
         let Some(i) = self.own_theme() else { return };
         let mut p = self.cfg.custom_themes[i].clone();
+        if std::mem::take(&mut self.new_theme) {
+            // Its colours are what comes next.
+            self.ui.focus_rect = Some(Rect { h: 360.0, ..self.form.at });
+            self.reveal_stop = true;
+        }
         self.f_head(&format!("Edit \u{201c}{}\u{201d}", p.name));
         // Better to say so while it can still be changed.
         let hard = [("The text", p.text, p.surface, 7.0), ("Secondary text", p.text2, p.surface, 4.5), ("Accent text", p.link, p.surface, 4.0)].into_iter().find(|t| t.1.contrast(t.2) < t.3);
