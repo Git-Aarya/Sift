@@ -358,7 +358,9 @@ impl App {
             Ok(all) => {
                 app.archives.retain(|a| a.file != all.file);
                 app.archives.push(all.clone());
-                app.work.run(move || super::remote::rows(&all.entries, &all.file, &inner), move |app, list| app.loaded(run, Ok(Loaded { list, ..Default::default() })));
+                let can = all.zip && all.file.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+                let caps = connect::Caps { make_dir: can, rename: can, delete: can, ..Default::default() };
+                app.work.run(move || super::remote::rows(&all.entries, &all.file, &inner), move |app, list| app.loaded(run, Ok(Loaded { list, caps, ..Default::default() })));
             }
         });
     }
@@ -371,7 +373,7 @@ impl App {
         self.work.run(
             move || {
                 let m = list::stat(&file).map_err(Fault::from)?;
-                let empty = Catalog { file, size: m.size, modified: m.modified, entries: [].into() };
+                let empty = Catalog { file, size: m.size, modified: m.modified, entries: [].into(), zip: false };
                 if let Some(k) = known.filter(|k| (k.size, k.modified) == (m.size, m.modified)) {
                     return Ok((k, true));
                 }
@@ -380,7 +382,7 @@ impl App {
                 }
                 let stop = AtomicBool::new(false);
                 let all = archive::list(&empty.file, &archive::Control { cancel: &stop, progress: &|_, _, _| {} }).map_err(|e| fault(e.to_string()))?;
-                Ok((Catalog { entries: all.into(), ..empty }, true))
+                Ok((Catalog { entries: all.into(), zip: true, ..empty }, true))
             },
             move |app, got: Result<(Catalog, bool), Fault>| {
                 let empty = match got {

@@ -177,6 +177,10 @@ impl Place {
     }
 
     /// Drawn by code of its own, not as a list of files.
+    /// Whether this is a folder in the archive that this file is.
+    pub fn is_in_archive(&self, zip: &Path) -> bool {
+        matches!(self, Place::Archive { file, .. } if file == zip)
+    }
     pub fn is_page(&self) -> bool {
         matches!(self, Place::Home | Place::Settings(_) | Place::Space(_) | Place::Compare { .. })
     }

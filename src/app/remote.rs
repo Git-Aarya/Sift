@@ -38,6 +38,8 @@ pub struct Catalog {
     pub size: u64,
     pub modified: i64,
     pub entries: Arc<[archive::Entry]>,
+    /// Whether it is a ZIP file, which can be changed.
+    pub zip: bool,
 }
 
 /// Things to get out of an archive or an account.
@@ -308,17 +310,67 @@ impl App {
         if !file.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
             return self.warn("Files can only be added to ZIP archives.");
         }
-        let title = format!("Adding {} to {}", things(&paths), name_of(&file));
-        self.start(title, glyph::ZIP, Ask::AddToZip { archive: file.clone(), folder, from: paths }, move |app, o| {
+        let what = format!("adding {} to {}", things(&paths), name_of(&file));
+        self.start(super::ops::capital(&what), glyph::ZIP, Ask::AddToZip { archive: file.clone(), folder, from: paths }, move |app, o| {
             app.say_failures("That couldn't be added", &o);
             app.say_links(&o);
-            app.archives.retain(|a| a.file != file);
-            let ids: Vec<u32> = app.tabs.iter().flat_map(|t| &t.panes).filter(|p| matches!(&p.place, Place::Archive { file: f, .. } if *f == file)).map(|p| p.id).collect();
-            if ids.is_empty() && o.failed.is_empty() && !o.stopped {
+            let new: Vec<String> = o.done.into_iter().map(|d| d.1.to_string_lossy().into_owned()).collect();
+            if !app.zip_changed(&file, &new) && !new.is_empty() {
                 app.toast(glyph::ZIP, format!("Added to {}", name_of(&file)));
             }
-            ids.into_iter().for_each(|id| app.reload(id));
+            app.did(what, Change::Added(file, new));
         });
+    }
+
+    /// Reads an archive again wherever it is open, and selects what is new there. Answers whether it
+    /// is open at all.
+    fn zip_changed(&mut self, file: &Path, new: &[String]) -> bool {
+        self.archives.retain(|a| a.file != file);
+        let mut ids = Vec::new();
+        for p in self.tabs.iter_mut().flat_map(super::Tab::lists_mut) {
+            let Place::Archive { inner, .. } = &p.place else { continue };
+            if !p.place.is_in_archive(file) {
+                continue;
+            }
+            let name = |path: &String| {
+                let rest = if inner.is_empty() { path } else { path.strip_prefix(inner.as_str())?.strip_prefix('/')? };
+                rest.split('/').next().map(Into::into)
+            };
+            let want: Vec<_> = new.iter().filter_map(name).collect();
+            if !want.is_empty() {
+                p.want = want;
+            }
+            ids.push(p.id);
+        }
+        ids.iter().for_each(|id| self.reload(*id));
+        !ids.is_empty()
+    }
+
+    /// Changes something in a ZIP file. `new` is what to select afterwards, and `then` only comes
+    /// when it worked.
+    pub fn change_zip(&mut self, title: String, file: PathBuf, change: archive::Change, new: Vec<String>, then: impl FnOnce(&mut App) + 'static) {
+        self.start(title, glyph::ZIP, Ask::ChangeZip { archive: file.clone(), change: change.clone() }, move |app, o| {
+            let fine = o.failed.is_empty() && !o.stopped;
+            app.say_failures("This archive couldn\u{2019}t be changed", &o);
+            if let (true, archive::Change::Rename(names)) = (fine, &change) {
+                app.follow_inside(&file, names);
+            }
+            app.zip_changed(&file, if fine { &new } else { &[] });
+            if fine {
+                then(app);
+            }
+        });
+    }
+
+    /// Lists that show a folder of an archive go on doing that when it gets another name.
+    fn follow_inside(&mut self, file: &Path, names: &[(String, String)]) {
+        for p in self.tabs.iter_mut().flat_map(super::Tab::lists_mut).filter(|p| p.place.is_in_archive(file)) {
+            let Place::Archive { inner, .. } = &mut p.place else { continue };
+            let new = names.iter().find_map(|(a, b)| inner.strip_prefix(a.as_str()).filter(|r| r.is_empty() || r.starts_with('/')).map(|r| format!("{b}{r}")));
+            if let Some(new) = new {
+                *inner = new;
+            }
+        }
     }
 
     /// Copies files from this PC to the open folder of an account.
@@ -361,10 +413,21 @@ impl App {
 
     pub fn delete_remote(&mut self) {
         let p = self.here();
-        let Some(Inner::Cloud { account, items }) = Inner::of(p) else {
-            return self.warn("Files can't be taken out of an archive. Extract it, and compress it again without them.");
+        let can = p.caps.delete;
+        let (account, items) = match Inner::of(p) {
+            Some(Inner::Cloud { account, items }) => (account, items),
+            Some(Inner::Zip { .. }) if !can => return self.warn("Things can only be taken out of ZIP files. Extract this archive, and compress it again without them."),
+            Some(Inner::Zip { file, inner }) => {
+                let what = Inner::Zip { file: file.clone(), inner: inner.clone() }.what();
+                let (title, name) = (format!("Delete {what} from the archive?"), name_of(&file));
+                let text = format!("This changes \u{201c}{name}\u{201d}, and there is no way back. The Recycle Bin can\u{2019}t hold parts of an archive.");
+                return self.confirm(&title, &text, "Delete for good", move |app| {
+                    app.change_zip(format!("Deleting {what} from {name}"), file.clone(), archive::Change::Remove(inner.clone()), Vec::new(), |_| {});
+                });
+            }
+            None => return,
         };
-        if !p.caps.delete {
+        if !can {
             return self.warn("This account can only be read. You can allow changes in Settings.");
         }
         let what = Inner::Cloud { account: account.clone(), items: items.clone() }.what();
@@ -385,7 +448,18 @@ impl App {
     }
 
     pub fn make_remote_folder(&mut self) {
-        let Place::Cloud { account, trail } = self.here().place.clone() else { return };
+        let (account, trail) = match self.here().place.clone() {
+            Place::Cloud { account, trail } => (account, trail),
+            Place::Archive { file, inner } => {
+                return self.prompt("New folder", glyph::NEW_FOLDER, "Name", "New folder", "Create", move |app, name| {
+                    let path = if inner.is_empty() { name } else { format!("{inner}/{name}") };
+                    let (zip, new) = (file.clone(), vec![path.clone()]);
+                    let title = format!("Creating a folder in {}", name_of(&file));
+                    app.change_zip(title, file.clone(), archive::Change::NewFolder(path), new.clone(), move |app| app.did("creating a folder", Change::Added(zip, new)));
+                });
+            }
+            _ => return,
+        };
         let folder = trail.last().map(|s| s.id.clone()).unwrap_or_default();
         let pane = self.here().id;
         let place = self.here().place.clone();
@@ -409,6 +483,11 @@ impl App {
 
     pub fn rename_remote(&mut self, pane: u32, row: usize, new: String) {
         let Some(p) = self.pane_by_id(pane) else { return };
+        if let Place::Archive { file, inner } = p.place.clone() {
+            let name = p.list.name(row).into_owned();
+            p.list.rename(row, &new);
+            return self.rename_inside(file, &inner, vec![(name, new)]);
+        }
         let (Place::Cloud { account, .. }, Some(item)) = (p.place.clone(), p.list.remote.get(row).cloned()) else { return };
         // It shows at once, and the list is read again when it is done.
         p.list.rename(row, &new);
@@ -429,6 +508,15 @@ impl App {
                 app.account_changed(&id);
             },
         );
+    }
+
+    /// Gives things in a folder of a ZIP file other names, all at once.
+    pub fn rename_inside(&mut self, file: PathBuf, inner: &str, names: Vec<(String, String)>) {
+        let path = |name: &str| if inner.is_empty() { name.to_string() } else { format!("{inner}/{name}") };
+        let what = format!("renaming {}", things(&names.iter().map(|n| PathBuf::from(&n.0)).collect::<Vec<_>>()));
+        let pairs: Vec<(String, String)> = names.iter().map(|(a, b)| (path(a), path(b))).collect();
+        let new = pairs.iter().map(|p| p.1.clone()).collect();
+        self.change_zip(super::ops::capital(&what), file.clone(), archive::Change::Rename(pairs.clone()), new, move |app| app.did(what, Change::Inside(file, pairs)));
     }
 
     /// Asks a service to search everything it holds.
