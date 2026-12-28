@@ -598,6 +598,36 @@ impl App {
         }
     }
 
+    /// Something went wrong in Sift itself, which isn't anybody else's fault.
+    pub fn tell_mistake(&mut self) {
+        const TEXT: &str = "Something went wrong in Sift";
+        if !self.toasts.iter().any(|t| t.text() == TEXT) {
+            self.toast_with(crate::ui::glyph::WARNING, TEXT, "Details", |app| app.reveal(&crate::sys::errors::file()));
+        }
+    }
+
+    /// Gets back on its feet after a mistake of its own. What may have caused it is closed, and more
+    /// of it when it happens again right away.
+    pub fn get_up(&mut self, times: u32) {
+        self.drop_grab();
+        (self.menu, self.letters) = (None, None);
+        if times >= 2 {
+            self.close_palette();
+            self.dialogs.clear();
+            self.queued.clear();
+            (self.renaming, self.tidying, self.rename) = (None, None, None);
+            self.look = Default::default();
+            self.focus = Focus::Files;
+        }
+        if times >= 3 {
+            self.go(Place::Home);
+        }
+        self.tell_mistake();
+        if self.save_at.is_some() {
+            self.save();
+        }
+    }
+
     /// Catches up with what happened while no window was open.
     pub fn wake(&mut self, now: f64) {
         self.ui.now = now;
