@@ -186,16 +186,22 @@ impl App {
         if std::mem::take(&mut self.side.stale) {
             self.side.rows = make(&self.cfg, Names { cfg: &self.cfg, world: &self.world });
         }
-        let mut top = r.cut_top(44.0);
-        self.ui.hit(Wid::Drag, top);
-        top.cut_left(16.0);
-        let mark = top.cut_left(20.0).center(20.0, 20.0);
-        draw_mark(&mut self.ui, mark);
-        top.cut_left(9.0);
-        let (c, style) = (self.ui.t.text, gfx::Style::new(gfx::Family::Display, 14.5, 600));
-        let toggle = top.cut_right(38.0).center(28.0, 28.0);
-        self.ui.c.text("Sift", top, style, gfx::Align::Left, c);
-        self.cmd_button(Cmd::ToggleSidebar, toggle, 14.0, true, false);
+        let right = self.cfg.sidebar_right;
+        if right {
+            // The gap to the files is on the other side.
+            r.x -= 6.0;
+        } else {
+            let mut top = r.cut_top(44.0);
+            self.ui.hit(Wid::Drag, top);
+            top.cut_left(16.0);
+            let mark = top.cut_left(20.0).center(20.0, 20.0);
+            draw_mark(&mut self.ui, mark);
+            top.cut_left(9.0);
+            let (c, style) = (self.ui.t.text, gfx::Style::new(gfx::Family::Display, 14.5, 600));
+            let toggle = top.cut_right(38.0).center(28.0, 28.0);
+            self.ui.c.text("Sift", top, style, gfx::Align::Left, c);
+            self.cmd_button(Cmd::ToggleSidebar, toggle, 14.0, true, false);
+        }
 
         // The way in to everything: files, folders, accounts and commands.
         let find = r.cut_top(44.0).inset(10.0, 4.0);
@@ -309,7 +315,8 @@ impl App {
         ui.c.pop_clip();
         let area = side.area;
         side.scroll.bar(ui, Wid::Bar(Bar::Side), Rect::new(area.x, area.y, area.w + 2.0, area.h));
-        ui.hit_with(Wid::SideEdge, Rect::new(area.right() - 3.0, 44.0, 6.0, area.bottom()), Cursor::SizeH, None);
+        let edge = if right { area.x + 6.0 } else { area.right() - 3.0 };
+        ui.hit_with(Wid::SideEdge, Rect::new(edge, 44.0, 6.0, area.bottom()), Cursor::SizeH, None);
     }
 }
 
