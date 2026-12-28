@@ -26,6 +26,8 @@ pub const REPARSE: u32 = 0x400;
 pub const CLOUD_ONLY: u32 = 0x0040_0000 | 0x0004_0000 | 0x1000;
 /// "Always keep on this device".
 pub const PINNED: u32 = 0x0008_0000;
+/// "Free up space" was chosen for it.
+pub const UNPINNED: u32 = 0x0010_0000;
 
 /// One row. 48 bytes, so a folder with 100,000 files takes about 5 MB plus its names.
 #[derive(Clone, Copy, Debug)]

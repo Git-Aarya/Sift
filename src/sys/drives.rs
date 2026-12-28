@@ -1,6 +1,7 @@
 //! Drives, the usual user folders, synced cloud folders and Linux distributions.
 //! Asking about a network drive can block for a long time, so call these on a worker thread.
 
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::CloseHandle;
@@ -8,6 +9,7 @@ use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Ioctl::*;
 use windows::Win32::System::IO::DeviceIoControl;
 
+use super::list::{CLOUD_ONLY, PINNED, UNPINNED};
 use super::reg;
 use super::wide::{until_null, Wide};
 
@@ -168,6 +170,8 @@ impl Known {
 pub struct Synced {
     pub name: String,
     pub path: PathBuf,
+    /// Files in it can be only in the cloud, and Windows knows which.
+    pub partly: bool,
 }
 
 /// Finds OneDrive, Google Drive, Dropbox, iCloud and others, without knowing any of their APIs.
@@ -176,7 +180,9 @@ pub fn synced(drives: &[Drive]) -> Vec<Synced> {
     let mut add = |name: &str, path: PathBuf| {
         let same = |a: &Path, b: &Path| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
         if !name.is_empty() && path.is_dir() && !out.iter().any(|s| same(&s.path, &path)) {
-            out.push(Synced { name: name.into(), path });
+            let marks = PINNED | UNPINNED | CLOUD_ONLY;
+            let partly = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_attributes() & marks != 0);
+            out.push(Synced { name: name.into(), path, partly });
         }
     };
     // Sync programs add themselves to Explorer's sidebar here, with their name and folder.
