@@ -13,6 +13,7 @@ pub mod office;
 pub mod png;
 pub mod reg;
 pub mod sort;
+pub mod turn;
 pub mod watch;
 pub mod wide;
 

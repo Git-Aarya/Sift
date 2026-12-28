@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::Threading::*;
 
 use super::jobs::name_of;
 use super::ops::Pairs;
@@ -22,6 +21,7 @@ use crate::helper::Ask;
 use crate::sys::drives;
 use crate::sys::fmt::{self, Ticks, SECOND};
 use crate::sys::list::{Entry, CLOUD_ONLY};
+use crate::sys::turn::Turn;
 use crate::sys::watch::Watch;
 use crate::sys::wide::Wide;
 use crate::ui::{glyph, Button};
@@ -33,31 +33,9 @@ const EVERY: f64 = 1800.0;
 /// The same where nothing tells about changes.
 const OFTEN: f64 = 300.0;
 
-/// Held by the window that does the work.
-struct Turn(HANDLE);
-
-impl Turn {
-    fn take() -> Option<Self> {
-        let home = Config::dir().to_string_lossy().to_lowercase().bytes().fold(5381u64, |a, b| a.wrapping_mul(33) ^ b as u64);
-        unsafe {
-            let h = CreateMutexW(None, false, Wide::new(format!("Local\\Sift keeps folders tidy {home:x}")).ptr()).ok()?;
-            // Whoever had it before may have been stopped in the middle, which leaves it to us.
-            if matches!(WaitForSingleObject(h, 0), WAIT_OBJECT_0 | WAIT_ABANDONED) {
-                return Some(Self(h));
-            }
-            let _ = CloseHandle(h);
-        }
-        None
-    }
-}
-
-impl Drop for Turn {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = ReleaseMutex(self.0);
-            let _ = CloseHandle(self.0);
-        }
-    }
+/// Only one window does the work.
+fn turn() -> Option<Turn> {
+    Turn::take("keeps folders tidy", &Config::dir(), 0)
 }
 
 struct Folder {
@@ -99,10 +77,6 @@ impl Keeper {
                 self.next = Some(self.next.map_or(f.due, |n| n.min(f.due)));
             }
         }
-    }
-    /// Whether it is this window that puts files away.
-    pub fn on_duty(&self) -> bool {
-        self.turn.is_some()
     }
     fn folder(&mut self, dir: &Path) -> Option<&mut Folder> {
         self.folders.iter_mut().find(|f| path_key(&f.dir) == path_key(dir))
@@ -177,7 +151,7 @@ impl App {
             return;
         }
         let k = &mut self.keeper;
-        k.turn = k.turn.take().or_else(Turn::take);
+        k.turn = k.turn.take().or_else(turn);
         if k.turn.is_none() {
             k.folders.clear();
             k.next = Some(now + 60.0);
@@ -395,7 +369,7 @@ mod tests {
         assert!(s.0.undo.is_empty(), "Ctrl+Z is for what people did themselves");
 
         // Another window doesn't do the same work.
-        assert!(std::thread::spawn(|| Turn::take().is_none()).join().unwrap());
+        assert!(std::thread::spawn(|| turn().is_none()).join().unwrap());
 
         // Somebody is still writing to it.
         age(&s.1.join("b.jpg"), 100);
@@ -427,7 +401,7 @@ mod tests {
         s.0.keeper.again(s.0.ui.now);
         s.pass(3.0);
         assert!(s.0.keeper.turn.is_none() && s.0.keeper.next.is_none());
-        assert!(std::thread::spawn(|| Turn::take().is_some()).join().unwrap());
+        assert!(std::thread::spawn(|| turn().is_some()).join().unwrap());
     }
 
     #[test]
