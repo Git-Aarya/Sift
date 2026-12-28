@@ -61,6 +61,15 @@ pub fn from_local(year: u16, month: u16, day: u16, hour: u16, minute: u16, secon
     Some((f.dwHighDateTime as i64) << 32 | f.dwLowDateTime as i64)
 }
 
+/// Seconds since 1970 on the wall clock here, for counting in days as people do.
+pub fn wall(t: Ticks) -> i64 {
+    let mut f = FILETIME::default();
+    match local(t) {
+        Some(l) if unsafe { SystemTimeToFileTime(&l, &mut f) }.is_ok() => to_unix((f.dwHighDateTime as i64) << 32 | f.dwLowDateTime as i64),
+        _ => 0,
+    }
+}
+
 /// Midnight today, local time.
 pub fn today() -> Ticks {
     local(now()).and_then(|l| from_local(l.wYear, l.wMonth, l.wDay, 0, 0, 0)).unwrap_or(0)
