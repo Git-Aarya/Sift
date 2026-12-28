@@ -34,9 +34,14 @@ use crate::sys::drag::{self, Effect, Held, Taker};
 use crate::sys::reg;
 use crate::ui::{Cursor, Wid};
 
-const CLASS: PCWSTR = w!("SiftWindow");
 /// A job finished on another thread.
 const WM_WAKE: u32 = WM_APP + 1;
+/// The whole program should end, and not only one window.
+const WM_LEAVE: u32 = WM_APP + 2;
+/// Another window wrote the settings.
+const WM_SETTINGS: u32 = WM_APP + 3;
+/// The name of a window that waits unseen until someone wants it.
+const WAITING: PCWSTR = w!("Sift is waiting");
 /// Marks our own WM_COPYDATA messages.
 const OPEN_TAG: usize = 0x5349_4654;
 /// Without focus for this long, the app gives back memory it can rebuild.
@@ -68,6 +73,12 @@ struct Win {
     /// meaning: nothing at all, or no telling how much.
     taskbar: RefCell<Option<ITaskbarList3>>,
     progress: Cell<i32>,
+    /// What the taskbar calls this window.
+    title: RefCell<String>,
+    /// Nobody has seen this window yet. It is there to open faster.
+    waiting: Cell<bool>,
+    /// The program ends with this window, even when it should stay ready otherwise.
+    leaving: Cell<bool>,
     quit: Cell<bool>,
 }
 
@@ -81,27 +92,109 @@ fn win() -> Option<std::rc::Rc<Win>> {
     WIN.with(|w| w.try_borrow().ok().and_then(|w| w.clone()))
 }
 
-/// Hands a request to a window that is already open. Returns whether one took it.
-fn hand_over(places: &[String], tab: bool) -> bool {
+/// What to open, and how.
+#[derive(Default)]
+pub struct Start {
+    pub places: Vec<String>,
+    /// Keeps it from becoming a tab in a window that is already open.
+    pub new_window: bool,
+    /// Stay unseen until somebody wants a window.
+    pub wait: bool,
+    /// Ask whether Sift should be removed from this PC.
+    pub remove: bool,
+}
+
+/// What Windows knows these windows by. With settings of their own they also keep to themselves, so
+/// a test never talks to the window somebody is working in.
+fn class() -> PCWSTR {
+    static NAME: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    let name = NAME.get_or_init(|| {
+        let own = std::env::var("SIFT_HOME").map(|h| h.bytes().fold(5381u32, |a, b| a.wrapping_mul(33) ^ b as u32));
+        let text = own.map_or("SiftWindow".into(), |n| format!("SiftWindow {n:x}"));
+        text.encode_utf16().chain([0]).collect()
+    });
+    PCWSTR(name.as_ptr())
+}
+
+/// Every window of Sift, the one on top first.
+fn windows() -> Vec<HWND> {
+    let mut all: Vec<HWND> = Vec::new();
+    while let Ok(h) = unsafe { FindWindowExW(None, all.last().copied(), class(), PCWSTR::null()) } {
+        if all.len() >= 200 || all.contains(&h) {
+            break;
+        }
+        all.push(h);
+    }
+    all
+}
+
+/// The windows of other processes, without the one that waits.
+fn others() -> Vec<HWND> {
+    let me = std::process::id();
+    let waiting = unsafe { FindWindowW(class(), WAITING) }.unwrap_or_default();
+    windows().into_iter().filter(|&h| h != waiting && pid(h) != me).collect()
+}
+
+fn pid(h: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    pid
+}
+
+/// Says something to every window of other processes.
+fn tell(list: &[HWND], m: u32) {
+    for &h in list {
+        unsafe {
+            let _ = PostMessageW(Some(h), m, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Ends all other windows, and says whether that worked. Takes a moment.
+pub fn close_others() -> bool {
+    let me = std::process::id();
+    let left = || windows().into_iter().filter(|&h| pid(h) != me).collect::<Vec<_>>();
+    tell(&left(), WM_LEAVE);
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        if left().is_empty() {
+            // Their processes need a little longer than their windows.
+            std::thread::sleep(Duration::from_millis(300));
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    false
+}
+
+/// Hands a request to a window that is there already. Returns whether it took it.
+fn hand_over(h: HWND, s: &Start) -> bool {
     unsafe {
-        let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) else { return false };
-        let body = serde_json::json!({ "places": places, "tab": tab }).to_string();
+        let body = serde_json::json!({ "places": s.places, "remove": s.remove }).to_string();
         let data = COPYDATASTRUCT { dwData: OPEN_TAG, cbData: body.len() as u32, lpData: body.as_ptr() as *mut _ };
-        let mut pid = 0;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        let _ = AllowSetForegroundWindow(pid);
+        let _ = AllowSetForegroundWindow(pid(h));
         let mut took = 0usize;
         let sent = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), LPARAM(&data as *const _ as isize), SMTO_ABORTIFHUNG, 3000, Some(&mut took));
         sent.0 != 0 && took == 1
     }
 }
 
-/// Opens the window and runs until it closes. `new_window` keeps it from becoming a tab in a
-/// window that is already open.
-pub fn run(places: Vec<String>, new_window: bool) {
+/// Opens the window and runs until it closes.
+pub fn run(s: Start) {
     let cfg = Config::load(&Config::file());
-    if !new_window && hand_over(&places, cfg.open_in_tab) {
-        return;
+    if s.wait {
+        // One that waits is enough, and one that is open does the same.
+        if !windows().is_empty() {
+            return;
+        }
+    } else {
+        // The one that waits becomes the new window at once.
+        if unsafe { FindWindowW(class(), WAITING) }.is_ok_and(|h| hand_over(h, &s)) {
+            return;
+        }
+        if !s.new_window && cfg.open_in_tab && windows().first().is_some_and(|&h| hand_over(h, &s)) {
+            return;
+        }
     }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -118,42 +211,44 @@ pub fn run(places: Vec<String>, new_window: bool) {
             },
             false,
         );
-        open_first(&mut app, &places);
-
-        let Some(w) = create(app, placement(&place)) else { return };
-        let hwnd = w.hwnd.get();
-        target.store(hwnd.0 as isize, Ordering::Relaxed);
-        w.style();
-        // Paint while the window is composed but not yet visible, so it never flashes white.
-        cloak(hwnd, true);
-        let _ = ShowWindow(hwnd, if place.maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
-        w.paint();
-        cloak(hwnd, false);
-        let _ = SetForegroundWindow(hwnd);
-        // The window is there. What follows isn't needed in the first moment.
-        data::OWNER.store(hwnd.0 as isize, Ordering::Relaxed);
-        let _ = AddClipboardFormatListener(hwnd);
-        let _ = drag::accept(hwnd, Drops);
+        if !s.wait {
+            open_first(&mut app, &s);
+        }
+        let Some(w) = create(app, placement(&place), s.wait) else { return };
+        target.store(w.hwnd.get().0 as isize, Ordering::Relaxed);
+        if s.wait {
+            w.give_back();
+        } else {
+            w.appear();
+        }
         w.pump();
         remote::clean_up(true);
+        let stay = !w.leaving.get() && w.app.try_borrow().is_ok_and(|a| a.cfg.background);
         WIN.with(|c| c.borrow_mut().take());
+        drop(w);
+        // A new process and not this one, which may have grown.
+        if stay && windows().is_empty() {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).arg("--background").spawn();
+            }
+        }
     }
 }
 
 /// Makes the window around an app, without showing it yet.
-unsafe fn create(app: App, (x, y, cx, cy): (i32, i32, i32, i32)) -> Option<std::rc::Rc<Win>> {
+unsafe fn create(app: App, (x, y, cx, cy): (i32, i32, i32, i32), wait: bool) -> Option<std::rc::Rc<Win>> {
     let module = GetModuleHandleW(None).unwrap_or_default();
-    let class = WNDCLASSEXW {
+    let info = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(proc),
         hInstance: module.into(),
         hIcon: LoadIconW(Some(module.into()), PCWSTR(1 as *const u16)).unwrap_or_default(),
         hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-        lpszClassName: CLASS,
+        lpszClassName: class(),
         ..Default::default()
     };
-    RegisterClassExW(&class);
+    RegisterClassExW(&info);
     let w = std::rc::Rc::new(Win {
         hwnd: Cell::new(HWND::default()),
         app: RefCell::new(app),
@@ -170,10 +265,13 @@ unsafe fn create(app: App, (x, y, cx, cy): (i32, i32, i32, i32)) -> Option<std::
         before_full: Cell::new(None),
         taskbar: RefCell::new(None),
         progress: Cell::new(NO_PROGRESS),
+        title: RefCell::default(),
+        waiting: Cell::new(wait),
+        leaving: Cell::new(false),
         quit: Cell::new(false),
     });
     WIN.with(|c| *c.borrow_mut() = Some(w.clone()));
-    let hwnd = CreateWindowExW(WS_EX_APPWINDOW, CLASS, w!("Sift"), WS_OVERLAPPEDWINDOW, x, y, cx, cy, None, None, Some(module.into()), None).ok()?;
+    let hwnd = CreateWindowExW(WS_EX_APPWINDOW, class(), if wait { WAITING } else { w!("Sift") }, WS_OVERLAPPEDWINDOW, x, y, cx, cy, None, None, Some(module.into()), None).ok()?;
     w.hwnd.set(hwnd);
     // Creation came before the app could answer, so ask again for the frame without a title bar.
     let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
@@ -214,8 +312,8 @@ impl Taker for Drops {
 }
 
 /// The tabs a new window starts with.
-fn open_first(app: &mut App, places: &[String]) {
-    let asked: Vec<Place> = places.iter().filter_map(|p| Place::typed(p, None)).collect();
+fn open_first(app: &mut App, s: &Start) {
+    let asked: Vec<Place> = s.places.iter().filter_map(|p| Place::typed(p, None)).collect();
     if asked.is_empty() && app.cfg.restore_tabs {
         let (tabs, active) = (app.cfg.tabs.clone(), app.cfg.active_tab);
         for t in tabs.iter().take(30) {
@@ -232,6 +330,10 @@ fn open_first(app: &mut App, places: &[String]) {
     if app.tabs.is_empty() {
         let p = app.start_place();
         app.add_tab(vec![p], true);
+    }
+    if s.remove {
+        app.open_settings(7);
+        app.ask_to_remove();
     }
 }
 
@@ -310,6 +412,37 @@ impl Win {
         }
     }
 
+    /// Puts the window on screen for the first time.
+    unsafe fn appear(&self) {
+        let h = self.hwnd.get();
+        let max = self.app.borrow().cfg.window.maximized;
+        self.style();
+        // Paint while the window is composed but not yet visible, so it never flashes white.
+        cloak(h, true);
+        let _ = ShowWindow(h, if max { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
+        self.paint();
+        cloak(h, false);
+        let _ = SetForegroundWindow(h);
+        // The window is there. What follows isn't needed in the first moment.
+        data::OWNER.store(h.0 as isize, Ordering::Relaxed);
+        let _ = AddClipboardFormatListener(h);
+        let _ = drag::accept(h, Drops);
+    }
+
+    /// The end of waiting: somebody wants a window.
+    unsafe fn wake(&self, s: &Start) {
+        self.waiting.set(false);
+        let now = self.now();
+        let Some((x, y, w, h)) = self.with(|a| {
+            a.wake(now);
+            open_first(a, s);
+            placement(&a.cfg.window)
+        }) else { return };
+        let _ = SetWindowPos(self.hwnd.get(), None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        self.all.set(true);
+        self.appear();
+    }
+
     fn paint(&self) {
         let (Ok(mut app), Ok(mut screen)) = (self.app.try_borrow_mut(), self.screen.try_borrow_mut()) else { return };
         let h = self.hwnd.get();
@@ -326,9 +459,13 @@ impl Win {
             let dc = GetDC(Some(h));
             screen.present(&mut app.ui.c, dc, self.all.replace(false));
             ReleaseDC(Some(h), dc);
-            let part = app.overall();
+            let (part, title) = (app.overall(), app.title());
             drop(app);
             self.show_progress(part);
+            if *self.title.borrow() != title {
+                let _ = SetWindowTextW(h, &windows::core::HSTRING::from(&title));
+                *self.title.borrow_mut() = title;
+            }
             if restyled {
                 self.style();
             }
@@ -369,6 +506,10 @@ impl Win {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+                if self.waiting.get() {
+                    let _ = WaitMessage();
+                    continue;
+                }
                 self.act();
                 let moving = self.app.borrow().ui.moving;
                 if self.dirty.get() || moving {
@@ -406,9 +547,14 @@ impl Win {
             app.trim();
             screen.trim();
             self.all.set(true);
-            unsafe {
-                let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(windows::Win32::System::Threading::GetCurrentProcess(), usize::MAX, usize::MAX);
-            }
+            self.give_back();
+        }
+    }
+    /// Lets Windows use the memory for something else until it is needed again.
+    fn give_back(&self) {
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         }
     }
 
@@ -431,6 +577,12 @@ impl Win {
                     Act::Close => {
                         let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
+                    Act::Quit => {
+                        self.leaving.set(true);
+                        tell(&windows().into_iter().filter(|&w| w != h).collect::<Vec<_>>(), WM_LEAVE);
+                        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    Act::Saved => tell(&others(), WM_SETTINGS),
                     Act::FullScreen => self.full_screen(),
                     Act::NewWindow(places) => {
                         if let Ok(exe) = std::env::current_exe() {
@@ -540,7 +692,23 @@ impl Win {
     unsafe fn message(&self, h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
         let done = Some(LRESULT(0));
+        if self.waiting.get() && !matches!(m, WM_COPYDATA | WM_LEAVE | WM_DESTROY | WM_NCCALCSIZE) {
+            return None;
+        }
         match m {
+            WM_SETTINGS => {
+                self.with(|a| a.read_settings());
+                done
+            }
+            WM_LEAVE => {
+                self.leaving.set(true);
+                if self.waiting.get() {
+                    let _ = DestroyWindow(h);
+                } else {
+                    let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                done
+            }
             WM_WAKE => {
                 self.dirty.set(true);
                 done
@@ -732,6 +900,7 @@ impl Win {
                     Cursor::Arrow => IDC_ARROW,
                     Cursor::Text => IDC_IBEAM,
                     Cursor::SizeH => IDC_SIZEWE,
+                    Cursor::SizeV => IDC_SIZENS,
                     Cursor::Hand => IDC_HAND,
                 };
                 SetCursor(LoadCursorW(None, id).ok());
@@ -773,16 +942,25 @@ impl Win {
                 let body = std::slice::from_raw_parts(d.lpData as *const u8, d.cbData as usize);
                 let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else { return done };
                 let places: Vec<String> = v["places"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default();
-                if v["tab"] == false {
-                    self.with(|a| a.acts.push(Act::NewWindow(places)));
-                } else {
-                    let asked = places.iter().filter_map(|p| Place::typed(p, None)).collect::<Vec<_>>();
-                    self.with(|a| {
-                        let asked = if asked.is_empty() { vec![a.start_place()] } else { asked };
-                        open_all(a, asked);
-                    });
-                    self.come_back();
+                let s = Start { places, remove: v["remove"] == true, ..Default::default() };
+                if self.waiting.get() {
+                    self.wake(&s);
+                    return Some(LRESULT(1));
                 }
+                let took = self.with(|a| {
+                    if s.remove {
+                        a.open_settings(7);
+                        return a.ask_to_remove();
+                    }
+                    let asked = s.places.iter().filter_map(|p| Place::typed(p, None)).collect::<Vec<_>>();
+                    let asked = if asked.is_empty() { vec![a.start_place()] } else { asked };
+                    open_all(a, asked);
+                });
+                // Too busy to listen: then the other side opens a window of its own.
+                if took.is_none() {
+                    return done;
+                }
+                self.come_back();
                 Some(LRESULT(1))
             }
             WM_QUERYENDSESSION => {
@@ -792,15 +970,19 @@ impl Win {
             }
             WM_CLOSE => {
                 if self.with(|a| a.may_close()) == Some(false) {
+                    self.leaving.set(false);
                     self.come_back();
                     return done;
                 }
                 self.remember_place();
                 self.with(|a| a.save());
+                tell(&others(), WM_SETTINGS);
                 let _ = DestroyWindow(h);
                 done
             }
             WM_DESTROY => {
+                // This belongs to a part of Windows that is gone after the next line.
+                self.taskbar.borrow_mut().take();
                 drag::release(h);
                 self.quit.set(true);
                 PostQuitMessage(0);
@@ -881,7 +1063,7 @@ mod tests {
             let mut app = App::new(Config::default(), || {}, true);
             app.add_tab(vec![Place::Folder(dir.clone())], true);
             let place = WindowPlace { x: 40, y: 40, w: 1200, h: 800, maximized: false };
-            let w = unsafe { create(app, (place.x, place.y, place.w, place.h)) }.expect("a window");
+            let w = unsafe { create(app, (place.x, place.y, place.w, place.h), false) }.expect("a window");
             let me = Self { w, dir };
             me.until(|a| a.here().len() == 3);
             me
@@ -963,6 +1145,21 @@ mod tests {
             h.send(m, (m == WM_LBUTTONDOWN) as usize, at);
         }
         assert_eq!(place(), Place::Folder(h.dir.join("Inner")));
+    }
+
+    /// The button on the taskbar outlived the library it comes from, which crashed every program
+    /// that had copied something as it closed.
+    #[test]
+    fn closing_after_a_copy_is_safe() {
+        let h = Hidden::new("taskbar");
+        let hwnd = h.w.hwnd.get();
+        unsafe {
+            drag::accept(hwnd, Drops).unwrap();
+            h.w.show_progress(Some(0.4));
+            assert!(h.w.taskbar.borrow().is_some());
+            let _ = DestroyWindow(hwnd);
+        }
+        assert!(h.w.taskbar.borrow().is_none());
     }
 
     #[test]
