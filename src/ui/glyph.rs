@@ -107,7 +107,7 @@ glyphs! {
     CALENDAR = '\u{e787}',
     HASH = '\u{e8ef}',
     DISC = '\u{e958}',
-    LINUX = '\u{ec7a}',
+    LINUX = '\u{e756}',
     PUZZLE = '\u{ea86}',
     SHIELD = '\u{ea18}',
     TEXT = '\u{e8e9}',

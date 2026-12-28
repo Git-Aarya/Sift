@@ -161,9 +161,10 @@ impl Field {
         let Some(style) = self.style else { return self.text.len() };
         let want = x - self.area.x + self.scroll;
         let (mut best, mut far) = (0, want.abs());
-        for (i, ch) in self.text.char_indices() {
+        for (n, (i, ch)) in self.text.char_indices().enumerate() {
             let end = i + ch.len_utf8();
-            let d = (c.measure(&self.text[..end], style) - want).abs();
+            let w = if self.secret { c.measure(&"\u{2022}".repeat(n + 1), style) } else { c.measure(&self.text[..end], style) };
+            let d = (w - want).abs();
             if d > far {
                 break;
             }

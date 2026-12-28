@@ -77,6 +77,8 @@ pub struct Ui {
     pub down: Wid,
     /// The widget the keyboard acts on in dialogs and settings.
     pub focus: Wid,
+    /// Where that is, for scrolling to it.
+    pub focus_rect: Option<Rect>,
     /// Widgets that can take the focus, in order.
     pub stops: Vec<Wid>,
     /// Set once Tab is used, so mouse users never see focus rings.
@@ -87,6 +89,8 @@ pub struct Ui {
     pub dt: f32,
     /// Something is still moving, so another frame is needed.
     pub moving: bool,
+    /// A size came out differently than expected, so this frame has to be described again.
+    pub again: bool,
     pub animate: bool,
     /// Seconds since the app started.
     pub now: f64,
@@ -119,12 +123,14 @@ impl Ui {
             hot: Wid::None,
             down: Wid::None,
             focus: Wid::None,
+            focus_rect: None,
             stops: Vec::new(),
             show_focus: false,
             anims: FxMap::default(),
             frame: 0,
             dt: 0.0,
             moving: false,
+            again: false,
             animate: true,
             now: 0.0,
             hot_since: 0.0,
@@ -140,9 +146,11 @@ impl Ui {
         self.now = now;
         self.frame = self.frame.wrapping_add(1);
         self.moving = false;
+        self.again = false;
         self.wake = None;
         self.hits.clear();
         self.stops.clear();
+        self.focus_rect = None;
         self.c.begin(w, h, scale);
     }
 
@@ -159,7 +167,7 @@ impl Ui {
             self.tip_shown = false;
             return true;
         }
-        false
+        self.again
     }
 
     pub fn at_mouse(&self) -> Wid {
@@ -181,6 +189,11 @@ impl Ui {
         self.hit_with(id, r, Cursor::Arrow, None);
     }
     pub fn hit_with(&mut self, id: Wid, r: Rect, cursor: Cursor, tip: Option<&str>) {
+        // What has been scrolled out of view can't be clicked either.
+        let r = r.and(&self.c.seen());
+        if r.is_empty() {
+            return;
+        }
         self.hits.push(Hit { r, id, cursor, tip: tip.filter(|t| !t.is_empty()).map(Into::into) });
     }
 
@@ -219,8 +232,15 @@ impl Ui {
         self.c.round(r, radius, c.a(g));
     }
 
-    pub fn focus_ring(&mut self, id: Wid, r: Rect, radius: f32) {
+    /// Lets Tab stop at a widget.
+    pub fn stop(&mut self, id: Wid, r: Rect) {
         self.stops.push(id);
+        if self.focus == id {
+            self.focus_rect = Some(r);
+        }
+    }
+    pub fn focus_ring(&mut self, id: Wid, r: Rect, radius: f32) {
+        self.stop(id, r);
         if self.focus == id && self.show_focus {
             let c = self.t.link;
             self.c.stroke_w(r.inset(-2.0, -2.0), radius + 2.0, 2.0, Corners::ALL, c);
@@ -346,23 +366,27 @@ impl Ui {
         self.c.push_clip(r);
         let k = self.c.scale;
         let text_c = self.t.text;
+        let secret = f.secret;
+        let shown = |s: &str| if secret { "\u{2022}".repeat(s.chars().count()) } else { s.to_string() };
+        let (whole, before) = (shown(&f.text), shown(&f.text[..f.caret]));
+        let marked = f.selection().map(|(a, b)| (shown(&f.text[..a]), shown(&f.text[..b])));
         if f.text.is_empty() {
             let c = self.t.text3;
             self.c.text(hint, r, style, Align::Left, c);
         }
-        let caret = self.c.measure(&f.text[..f.caret], style);
+        let caret = self.c.measure(&before, style);
         // Scroll sideways so the caret stays in view.
-        let total = self.c.measure(&f.text, style);
+        let total = self.c.measure(&whole, style);
         f.scroll = f.scroll.min((total + 2.0 - r.w).max(0.0)).min(caret).max(caret + 2.0 - r.w).max(0.0);
         let x0 = r.x - f.scroll;
         let h = (style.size * 1.45).min(r.h);
         let line = Rect::new(x0, r.cy() - h * 0.5, total + 4.0, h);
-        if let Some((a, b)) = f.selection() {
-            let (xa, xb) = (self.c.measure(&f.text[..a], style), self.c.measure(&f.text[..b], style));
+        if let Some((a, b)) = marked {
+            let (xa, xb) = (self.c.measure(&a, style), self.c.measure(&b, style));
             let c = if focused { self.t.accent.a(0.55) } else { self.t.select_dim };
             self.c.round(Rect::new(x0 + xa, line.y, xb - xa, line.h), 2.0, c);
         }
-        self.c.text(&f.text, line, style, Align::Left, text_c);
+        self.c.text(&whole, line, style, Align::Left, text_c);
         if focused && self.window_active {
             // Steady right after a keystroke, then blinking.
             let since = self.now - f.touched;

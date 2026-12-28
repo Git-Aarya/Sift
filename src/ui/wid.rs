@@ -50,7 +50,6 @@ pub enum Wid {
     PaneEdge,
     /// A button on a page that stands in for a file list.
     PageButton(u8, u8),
-    Choice(u8),
 
     Bar(Bar),
     PreviewEdge,
@@ -64,20 +63,18 @@ pub enum Wid {
     PaletteRow(u16),
     PaletteChip(u8),
 
-    Dialog(u16),
-    DialogField(u8),
-    /// Something on the settings page or the home page, numbered as it was drawn.
-    Set(u16),
-    SetField(u8),
-    Home(u16),
-    Card(u16),
+    /// A control on a page or in a dialog, numbered as it was drawn.
+    Act(u16),
+    Slide(u16),
+    Field(&'static str),
+    DialogOk,
+    DialogCancel,
+    DialogOther,
 
-    Toast(u16),
-    ToastAction(u16),
-    ToastClose(u16),
-    Job(u16),
-    JobStop(u16),
-    JobPause(u16),
+    ToastAction(u32),
+    ToastClose(u32),
+    JobStop(u32),
+    JobPause(u32),
     Shelf(u16),
     Look(u8),
     Zoom,
