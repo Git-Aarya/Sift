@@ -32,7 +32,7 @@ fn quiet<R>(f: impl FnOnce(&Control) -> R) -> R {
 }
 fn to(src: &Path, ext: &str) -> Vec<PathBuf> {
     let before = fs::read(src).unwrap();
-    let made = quiet(|c| convert(src, ext, src.parent().unwrap(), &Options::default(), tools(), c)).unwrap_or_else(|e| panic!("{} to {ext}: {e:?}", src.display()));
+    let made = quiet(|c| convert(src, ext, src.parent().unwrap(), &Options::default(), tools(), c)).unwrap_or_else(|e| panic!("{} to {ext}: {e:?}", src.display())).files;
     assert_eq!(fs::read(src).unwrap(), before, "the source is never touched");
     assert!(!made.is_empty() && made.iter().all(|p| p.extension().unwrap_or_default() == ext.rsplit('.').next().unwrap()), "{made:?}");
     made
@@ -72,6 +72,104 @@ fn near(a: [u8; 4], b: [u8; 4]) -> bool {
 }
 
 #[test]
+fn unicode_alias() {
+    let d = Dir::new("alias");
+    let src = d.file("夏.htm", "<p>Hello</p>");
+    assert_eq!(one(&src, "txt"), d.0.join("夏.txt"));
+}
+
+#[test]
+fn bounded_page_ranges() {
+    assert_eq!(page_list("-", 0), None);
+    assert_eq!(page_list("-", usize::MAX), None);
+    assert_eq!(page_list("100000-1", 100000).unwrap().len(), 100000);
+    assert_eq!(page_list("1,100000-1", 100000), None);
+}
+
+#[test]
+fn cancelled_split() {
+    let d = Dir::new("cancel-split");
+    let p = picture(&d, "pic.png", 10, 10);
+    let src = d.0.join("both.pdf");
+    quiet(|c| combine(&[p.clone(), p], Combine::Pdf, &src, &Options::default(), c)).unwrap();
+    let stop = AtomicBool::new(false);
+    let c = Control { cancel: &stop, progress: &|_| stop.store(true, std::sync::atomic::Ordering::Relaxed) };
+    assert!(matches!(split(&src, &d.0, &Parts::Every(1), &c), Err(Error::Cancelled)));
+    assert_eq!(fs::read_dir(&d.0).unwrap().count(), 2);
+}
+
+#[test]
+fn long_cell() {
+    let d = Dir::new("long-cell");
+    let cell = "a".repeat(32_767);
+    let path = d.0.join("book.xlsx");
+    quiet(|c| sheet::write(&vec![vec![cell.clone()]], &path, c)).unwrap();
+    let book = quiet(|c| sheet::read(&path, c)).unwrap();
+    assert_eq!(book[0].1[0][0].len(), cell.len());
+    let huge = vec![vec![format!("{cell}b")]];
+    assert!(quiet(|c| sheet::workbook(&huge, c)).is_err());
+}
+
+#[test]
+fn busy_rotation() {
+    let d = Dir::new("busy-rotation");
+    let src = picture(&d, "photo.jpg", 20, 10);
+    let before = fs::read(&src).unwrap();
+    let _writer = fs::File::options().write(true).open(&src).unwrap();
+    assert!(quiet(|c| rotate(&src, 1, c)).is_err());
+    assert_eq!(fs::read(&src).unwrap(), before);
+}
+
+#[test]
+fn repack_with_links() {
+    let d = Dir::new("repack-links");
+    let mut zip = tags::zip(&[("link", b"file"), ("file", b"text")]).unwrap();
+    let at = zip.windows(4).position(|b| b == b"PK\x01\x02").unwrap();
+    zip[at + 5] = 3;
+    zip[at + 38..at + 42].copy_from_slice(&(0o120777u32 << 16).to_le_bytes());
+    let src = d.file("links.zip", zip);
+    let got = quiet(|c| convert(&src, "7z", &d.0, &Options::default(), tools(), c)).unwrap();
+    assert_eq!(got, Made { files: vec![d.0.join("links.7z")], links: 1 });
+}
+
+#[test]
+fn damaged_document() {
+    let zip = tags::zip(&[("word/document.xml", b"<p><r><t>Hello</t></r></p>")]).unwrap();
+    let at = zip.windows(4).position(|b| b == b"PK\x01\x02").unwrap();
+    for field in [16, 24] {
+        let mut damaged = zip.clone();
+        damaged[at + field] ^= 1;
+        assert!(tags::Zip::open(&damaged).unwrap().read("word/document.xml").is_none());
+    }
+}
+
+#[test]
+fn high_list_start() {
+    let blocks = html::read("<ol start='4294967295'><li>One</li><li>Two</li></ol>");
+    assert!(markup::to_text(&blocks).contains("4294967296. Two"));
+    assert!(markup::to_markdown(&blocks).contains("4294967296. Two"));
+}
+
+#[test]
+fn incomplete_sheet() {
+    let d = Dir::new("missing-cells");
+    let book = br#"<workbook><sheets><sheet name="First" r:id="a"/><sheet name="Second" r:id="b"/></sheets></workbook>"#;
+    let links = br#"<Relationship Id="a" Target="one.xml"/><Relationship Id="b" Target="two.xml"/>"#;
+    for second in ["", "<row><c t='s'><v>0</v></c></row>"] {
+        let mut parts: Vec<(&str, &[u8])> = vec![
+            ("xl/workbook.xml", book),
+            ("xl/_rels/workbook.xml.rels", links),
+            ("xl/one.xml", b"<row><c><v>1</v></c></row>"),
+        ];
+        if !second.is_empty() {
+            parts.push(("xl/two.xml", second.as_bytes()));
+        }
+        let src = d.file("book.xlsx", tags::zip(&parts).unwrap());
+        assert!(quiet(|c| sheet::read(&src, c)).is_err());
+    }
+}
+
+#[test]
 fn pictures() {
     let d = Dir::new("pictures");
     let png = picture(&d, "a.png", 300, 200);
@@ -93,7 +191,7 @@ fn pictures() {
     assert_eq!((l.w, l.h), (256, 256), "shows the largest");
     assert_eq!(l.px[3], 0, "transparent above a wide picture");
     assert_eq!(one(&png, "jpg").file_name().unwrap(), "a (2).jpg", "never replaces anything");
-    let small = quiet(|c| convert(&png, "jpg", &d.0, &Options { max_side: Some(60), ..Default::default() }, tools(), c)).unwrap();
+    let small = quiet(|c| convert(&png, "jpg", &d.0, &Options { max_side: Some(60), ..Default::default() }, tools(), c)).unwrap().files;
     let l = look(&small[0], 999, 999, 0).unwrap();
     assert_eq!((l.w, l.h), (60, 40));
     assert!(matches!(quiet(|c| convert(&d.file("b.png", b"not a picture"), "jpg", &d.0, &Options::default(), tools(), c)), Err(Error::Unreadable(_) | Error::Missing(_))));
@@ -121,7 +219,7 @@ fn the_same_type_again() {
     let old = fs::read(&photo).unwrap();
     let says = |b: &[u8], w: &str| b.windows(w.len()).any(|x| x == w.as_bytes());
     let make = |p: &Path, o: Options| {
-        let made = quiet(|c| convert(p, p.extension().unwrap().to_str().unwrap(), &d.0, &o, tools(), c)).unwrap();
+        let made = quiet(|c| convert(p, p.extension().unwrap().to_str().unwrap(), &d.0, &o, tools(), c)).unwrap().files;
         let b = fs::read(&made[0]).unwrap();
         let l = look(&made[0], 5000, 5000, 0).unwrap();
         assert!(near(halves(&l).0, [0, 0, 255, 255]), "{:?}", halves(&l));
@@ -169,7 +267,7 @@ fn the_same_type_again() {
 }
 fn make_bare(p: &Path, d: &Dir) -> PathBuf {
     let o = Options { quality: Quality::Best, max_side: None, strip_metadata: true };
-    quiet(|c| convert(p, "jpg", &d.0, &o, tools(), c)).unwrap().remove(0)
+    quiet(|c| convert(p, "jpg", &d.0, &o, tools(), c)).unwrap().files.remove(0)
 }
 
 #[test]
@@ -378,7 +476,7 @@ fn sound_and_video() {
     }
     let small = one(&mp4, "mp4");
     assert_eq!(small.file_name().unwrap(), "film - smaller.mp4");
-    let half = quiet(|c| convert(&mp4, "mp4", &d.0, &Options { max_side: Some(160), ..Default::default() }, tools(), c)).unwrap();
+    let half = quiet(|c| convert(&mp4, "mp4", &d.0, &Options { max_side: Some(160), ..Default::default() }, tools(), c)).unwrap().files;
     assert_eq!((half[0].file_name().unwrap().to_str().unwrap(), media::longest(&half[0])), ("film - 160px.mp4", Some(160)));
     assert!((0.7..1.4).contains(&media::length(&small).unwrap()));
     let wmv = one(&mp4, "wmv");
@@ -492,7 +590,7 @@ fn every_file_to_every_type() {
             match made {
                 Err(e) => println!("FAILED {name} -> {} in {ms} ms: {e:?}", t.ext),
                 Ok(made) => {
-                    let p = &made[0];
+                    let p = &made.files[0];
                     let size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
                     let shown = quiet(|c| peek::peek(p, &p.file_name().unwrap().to_string_lossy(), peek::How::Auto, None, false, c));
                     let shown = match shown {
@@ -506,7 +604,7 @@ fn every_file_to_every_type() {
                     };
                     let seen = images::look(p, 400, 400, 0).map(|l| format!("{}x{}, {} pages", l.w, l.h, l.pages)).unwrap_or_default();
                     let shown: String = shown.chars().filter(|c| !c.is_control()).take(110).collect();
-                    println!("ok     {name} -> {}: {} files, {size} bytes, {ms} ms | {seen} | {shown}", t.ext, made.len());
+                    println!("ok     {name} -> {}: {} files, {size} bytes, {ms} ms | {seen} | {shown}", t.ext, made.files.len());
                 }
             }
             assert_eq!(fs::read(&f).unwrap(), before, "{name} was changed");
