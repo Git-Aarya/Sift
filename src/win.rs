@@ -857,12 +857,15 @@ impl Win {
                 }
                 done
             }
-            WM_MOUSEWHEEL => {
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let mut p = POINT { x, y };
                 let _ = ScreenToClient(h, &mut p);
                 let (ux, uy) = self.units(p.x, p.y);
-                let turn = -((wp.0 >> 16 & 0xffff) as i16 as f32) / 120.0;
-                self.with(|a| a.wheel(ux, uy, turn, mods()));
+                let turn = ((wp.0 >> 16 & 0xffff) as i16 as f32) / 120.0;
+                // Sideways, positive is to the right. It means the same as turning it with Shift.
+                let k = mods();
+                let (turn, k) = if m == WM_MOUSEHWHEEL { (turn, super::app::input::Mods { shift: true, ..k }) } else { (-turn, k) };
+                self.with(|a| a.wheel(ux, uy, turn, k));
                 done
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {

@@ -113,8 +113,12 @@ impl App {
             }
         }
         let to = match id {
-            Wid::Row(side, pos) => {
-                let Some(p) = panes.get(side as usize).filter(|p| (pos as usize) < p.len()) else { return (id, Target::Nowhere) };
+            Wid::Row(side, pos) | Wid::Strip(side, _, pos) => {
+                let (p, blank) = match id {
+                    Wid::Strip(_, n, _) => (self.strip(side, n), Wid::StripBlank(side, n)),
+                    _ => (panes.get(side as usize), Wid::Blank(side)),
+                };
+                let Some(p) = p.filter(|p| (pos as usize) < p.len()) else { return (id, Target::Nowhere) };
                 let pos = pos as usize;
                 let e = p.entry(pos);
                 let to = match &p.place {
@@ -134,10 +138,11 @@ impl App {
                 // A plain file is no place to put things, but the folder it is in is. Dropping
                 // things on themselves means nothing.
                 if to == Target::Nowhere || paths.contains(&p.path(pos)) {
-                    return (Wid::Blank(side), self.target_of(&p.place));
+                    return (blank, self.target_of(&p.place));
                 }
                 to
             }
+            Wid::StripBlank(side, n) => self.strip(side, n).map(|p| self.target_of(&p.place)).unwrap_or_default(),
             Wid::Blank(s) | Wid::Group(s, _) | Wid::Head(s, _) | Wid::HeadEdge(s, _) => panes.get(s as usize).map(|p| self.target_of(&p.place)).unwrap_or_default(),
             Wid::Side(i) => self.side.rows.get(i as usize).and_then(|r| r.place()).map(|p| self.target_of(p)).unwrap_or_default(),
             Wid::Crumb(s, i) => panes.get(s as usize).and_then(|p| p.place.trail().get(i as usize).cloned()).map(|p| self.target_of(&p)).unwrap_or_default(),
@@ -267,7 +272,7 @@ impl App {
         }
         let wait = match wid {
             Wid::Tab(i) if i as usize != self.tab => 0.6,
-            Wid::Row(..) | Wid::Crumb(..) => 1.0,
+            Wid::Row(..) | Wid::Strip(..) | Wid::Crumb(..) => 1.0,
             Wid::Side(_) | Wid::Act(_) => 1.2,
             _ => return,
         };
@@ -280,7 +285,7 @@ impl App {
         let (tab, target) = (self.tab, self.over.as_ref().map(|o| o.target.clone()).unwrap_or_default());
         match wid {
             Wid::Tab(i) => self.show_tab(i as usize),
-            Wid::Row(side, _) | Wid::Crumb(side, _) => {
+            Wid::Row(side, _) | Wid::Strip(side, ..) | Wid::Crumb(side, _) => {
                 if let Target::Folder(to) = target {
                     let id = self.tabs[tab].panes[side as usize].id;
                     self.go_in(id, Place::Folder(to));

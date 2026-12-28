@@ -53,7 +53,7 @@ impl App {
     }
 
     /// Finishes whatever was being typed when attention moves elsewhere.
-    fn leave_fields(&mut self) {
+    pub fn leave_fields(&mut self) {
         // A dialog keeps the keyboard until it is closed.
         if !self.dialogs.is_empty() || self.palette.is_some() {
             return;
@@ -121,6 +121,14 @@ impl App {
                 self.save_at = Some(self.ui.now + 0.8);
             }
             Grab::Look { at, pan } => self.look_drag(at, pan, x, y),
+            Grab::StripEdge { side, n } => {
+                if let Some(a) = self.side_pane(side).map(|p| &p.across) {
+                    // All of them are equally wide, so the one that is dragged moves by all before it.
+                    let w = (x - a.area.x + a.scroll.at) / (n as f32 + 1.0);
+                    self.cfg.column_width = w.clamp(150.0, 520.0).round();
+                    self.save_at = Some(self.ui.now + 0.8);
+                }
+            }
             Grab::PaneEdge => {
                 let t = &mut self.tabs[self.tab];
                 let (a, b) = (t.panes[0].area, t.panes[t.panes.len() - 1].area);
@@ -199,6 +207,11 @@ impl App {
         match bar {
             Bar::Side => Some((&mut self.side.scroll, self.side.area)),
             Bar::Pane(s) => self.side_pane(s).map(|p| (&mut p.scroll, p.area)),
+            Bar::Strip(s, n) => {
+                let t = &mut self.tabs[self.tab];
+                let id = t.panes.get(s as usize)?.id;
+                t.strips.iter_mut().find(|p| p.owner == id && p.column == n).map(|p| (&mut p.scroll, p.area))
+            }
             Bar::Menu(l) => self.menu_scroll(l),
             Bar::Dialog => self.dialog_scroll(),
             Bar::Palette => self.palette.as_mut().map(|p| (&mut p.scroll, p.area)),
@@ -251,6 +264,9 @@ impl App {
             if owner != Wid::None && id == owner {
                 return;
             }
+        }
+        if matches!(b, Mouse::Left | Mouse::Right) {
+            id = self.into_column(id);
         }
         self.ui.hot = id;
         // A page in the other half of a split view.
@@ -345,6 +361,7 @@ impl App {
             Wid::PreviewEdge => self.grab = Grab::PreviewEdge,
             Wid::Look(0) => self.look_press(x, y, clicks, m),
             Wid::PaneEdge => self.grab = Grab::PaneEdge,
+            Wid::StripEdge(side, n) => self.grab = Grab::StripEdge { side, n },
             Wid::HeadEdge(side, c) => {
                 let p = &self.tabs[self.tab].panes[side as usize];
                 if let Some(col) = super::files::columns(p, &self.cfg, p.area.w - 12.0).get(c as usize - 1) {
@@ -410,7 +427,9 @@ impl App {
     fn press_row(&mut self, side: u8, pos: usize, x: f32, y: f32, clicks: u8, m: Mods) {
         self.activate(side);
         self.picked_at = self.ui.now;
+        let at = self.ui.now;
         let p = self.here_mut();
+        p.across.hold(at);
         if pos >= p.len() {
             return;
         }
@@ -464,7 +483,7 @@ impl App {
                     return;
                 }
                 Grab::Carry => return self.drop_carried(),
-                Grab::Tab { moved: true, .. } | Grab::Marquee { .. } | Grab::Bar { .. } | Grab::SideEdge | Grab::PreviewEdge | Grab::PaneEdge | Grab::Column { .. } | Grab::Text(_) | Grab::Slide(_) | Grab::Order { .. } | Grab::Look { .. } | Grab::Zoom => return,
+                Grab::Tab { moved: true, .. } | Grab::Marquee { .. } | Grab::Bar { .. } | Grab::SideEdge | Grab::PreviewEdge | Grab::PaneEdge | Grab::StripEdge { .. } | Grab::Column { .. } | Grab::Text(_) | Grab::Slide(_) | Grab::Order { .. } | Grab::Look { .. } | Grab::Zoom => return,
                 _ => {}
             }
         }
@@ -488,6 +507,11 @@ impl App {
                 Wid::Row(side, pos) => {
                     self.activate(side);
                     if let Some(p) = self.enter(pos as usize) {
+                        self.add_tab(vec![p], false);
+                    }
+                }
+                Wid::Strip(side, n, pos) => {
+                    if let Some(p) = self.strip(side, n).and_then(|s| s.inside(pos as usize)) {
                         self.add_tab(vec![p], false);
                     }
                 }
@@ -688,7 +712,12 @@ impl App {
         if self.side.area.contains(x, y) {
             return push(&mut self.side.scroll, 90.0);
         }
-        for p in &mut self.tabs[self.tab].panes {
+        if m.shift {
+            if let Some(p) = self.tabs[self.tab].panes.iter_mut().find(|p| p.view.mode == Mode::Columns && p.across.area.contains(x, y)) {
+                return push(&mut p.across.scroll, 90.0);
+            }
+        }
+        for p in self.tabs[self.tab].lists_mut() {
             if p.area.contains(x, y) {
                 let step = if p.view.mode == Mode::Grid { p.flow.step.1.min(170.0) } else { 105.0 };
                 push(&mut p.scroll, step);
@@ -820,12 +849,19 @@ impl App {
             0x23 => p.len() - 1,
             // In a plain list, left and right go out of and into folders.
             0x25 if !k.ctrl && !k.alt => {
-                self.go_up();
+                // The first column is as far as it goes.
+                if p.view.mode != Mode::Columns || p.place.parent().is_some_and(|q| !q.is_page()) {
+                    self.go_up();
+                }
                 return true;
             }
             0x27 if !k.ctrl && !k.alt => {
                 if p.picked.count == 1 && p.cursor.is_some_and(|c| p.entry(c).is_dir()) {
+                    let columns = p.view.mode == Mode::Columns;
                     self.run(Cmd::Open);
+                    if columns {
+                        self.into_first();
+                    }
                 }
                 return true;
             }
