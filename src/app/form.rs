@@ -4,12 +4,14 @@
 //! as a closure, so there is nothing to connect by hand and nothing to keep in step.
 
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gfx::{hash_of, Align, Color, FxMap, Rect};
 
 use super::menu::{Do, Item};
 use super::place::Place;
+use super::thumbs::Want;
 use super::{App, Focus, Grab};
 use crate::cmd::Key;
 use crate::ui::area::Writes;
@@ -569,18 +571,36 @@ impl App {
         if !label.is_empty() { self.ui.describe(id, |n| n.name = label.into()); }
     }
     pub fn pick_in(&mut self, b: Rect, value: &str, items: impl Fn(&App) -> Vec<Item> + 'static) {
+        self.pick_with(b, value, None, false, items);
+    }
+    /// The same with the icon of a program. A quiet value is one that nobody chose.
+    pub fn pick_with(&mut self, b: Rect, value: &str, program: Option<PathBuf>, quiet: bool, items: impl Fn(&App) -> Vec<Item> + 'static) {
         let id = self.on_drop_down(b, items);
         self.ui.describe(id, |n| { n.name = value.into(); n.value = value.into(); n.expanded = Some(false); });
         self.ui.field_box(b, false);
         self.ui.hit(id, b);
         self.ui.wash(id, b, 8.0);
         self.ui.focus_ring(id, b, 8.0);
-        let (c1, c3) = (self.ui.t.text, self.ui.t.text3);
+        let (ink, c3) = (if quiet { self.ui.t.text2 } else { self.ui.t.text }, self.ui.t.text3);
         let mut t = b.inset(12.0, 0.0);
         let arrow = t.cut_right(10.0);
         t.cut_right(8.0);
         self.ui.c.icon(glyph::DOWN, arrow, 8.0, c3);
-        self.ui.text(value, t, c1);
+        if let Some(p) = program {
+            let App { ui, thumbs, .. } = self;
+            let scale = ui.c.scale;
+            let at = Rect::new(t.x - 2.0, t.y, 16.0, t.h);
+            match thumbs.of(&p, 0, Want::Icon, 16.0 * scale, ui.now) {
+                Some((art, v)) => {
+                    let (w, h) = art.img.fit(16.0 * scale, 16.0 * scale);
+                    ui.moving |= v < 1.0;
+                    ui.c.image(&art.img, at.center(w.round() / scale, h.round() / scale), 0.0, v);
+                }
+                None => ui.c.icon(glyph::APPS, at, 12.0, c3),
+            }
+            t.cut_left(21.0);
+        }
+        self.ui.text(value, t, ink);
     }
 
     pub fn f_slider(&mut self, label: &str, note: &str, value: &str, v: f32, f: impl Fn(&mut App, f32) + 'static) {
