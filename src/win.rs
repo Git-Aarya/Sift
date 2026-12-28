@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::{AddClipboardFormatListener, COPYDATASTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_XBUTTON1, MK_XBUTTON2};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -54,6 +55,8 @@ struct Win {
     all: Cell<bool>,
     /// Click counting, since Windows stops at two.
     last_click: Cell<(u32, i32, i32, u8, u32)>,
+    /// A button went down in here, so this window hears about the mouse wherever it goes.
+    holds_mouse: Cell<bool>,
     /// The next character belongs to a key press that was already used.
     swallow: Cell<bool>,
     tracking: Cell<bool>,
@@ -102,19 +105,6 @@ pub fn run(places: Vec<String>, new_window: bool) {
     }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let module = GetModuleHandleW(None).unwrap_or_default();
-        let class = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(proc),
-            hInstance: module.into(),
-            hIcon: LoadIconW(Some(module.into()), PCWSTR(1 as *const u16)).unwrap_or_default(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: CLASS,
-            ..Default::default()
-        };
-        RegisterClassExW(&class);
-
         let target = Arc::new(AtomicIsize::new(0));
         let t = target.clone();
         let place = cfg.window.clone();
@@ -130,29 +120,8 @@ pub fn run(places: Vec<String>, new_window: bool) {
         );
         open_first(&mut app, &places);
 
-        let w = std::rc::Rc::new(Win {
-            hwnd: Cell::new(HWND::default()),
-            app: RefCell::new(app),
-            screen: RefCell::new(Screen::new()),
-            start: Instant::now(),
-            dirty: Cell::new(true),
-            all: Cell::new(true),
-            last_click: Cell::new((0, 0, 0, 0, 0)),
-            swallow: Cell::new(false),
-            tracking: Cell::new(false),
-            modal: Cell::new(false),
-            left_at: Cell::new(None),
-            before_full: Cell::new(None),
-            taskbar: RefCell::new(None),
-            progress: Cell::new(NO_PROGRESS),
-            quit: Cell::new(false),
-        });
-        WIN.with(|c| *c.borrow_mut() = Some(w.clone()));
-        let (x, y, cx, cy) = placement(&place);
-        let Ok(hwnd) = CreateWindowExW(WS_EX_APPWINDOW, CLASS, w!("Sift"), WS_OVERLAPPEDWINDOW, x, y, cx, cy, None, None, Some(module.into()), None) else { return };
-        w.hwnd.set(hwnd);
-        // Creation came before the app could answer, so ask again for the frame without a title bar.
-        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        let Some(w) = create(app, placement(&place)) else { return };
+        let hwnd = w.hwnd.get();
         target.store(hwnd.0 as isize, Ordering::Relaxed);
         w.style();
         // Paint while the window is composed but not yet visible, so it never flashes white.
@@ -169,6 +138,46 @@ pub fn run(places: Vec<String>, new_window: bool) {
         remote::clean_up(true);
         WIN.with(|c| c.borrow_mut().take());
     }
+}
+
+/// Makes the window around an app, without showing it yet.
+unsafe fn create(app: App, (x, y, cx, cy): (i32, i32, i32, i32)) -> Option<std::rc::Rc<Win>> {
+    let module = GetModuleHandleW(None).unwrap_or_default();
+    let class = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(proc),
+        hInstance: module.into(),
+        hIcon: LoadIconW(Some(module.into()), PCWSTR(1 as *const u16)).unwrap_or_default(),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        lpszClassName: CLASS,
+        ..Default::default()
+    };
+    RegisterClassExW(&class);
+    let w = std::rc::Rc::new(Win {
+        hwnd: Cell::new(HWND::default()),
+        app: RefCell::new(app),
+        screen: RefCell::new(Screen::new()),
+        start: Instant::now(),
+        dirty: Cell::new(true),
+        all: Cell::new(true),
+        last_click: Cell::new((0, 0, 0, 0, 0)),
+        holds_mouse: Cell::new(false),
+        swallow: Cell::new(false),
+        tracking: Cell::new(false),
+        modal: Cell::new(false),
+        left_at: Cell::new(None),
+        before_full: Cell::new(None),
+        taskbar: RefCell::new(None),
+        progress: Cell::new(NO_PROGRESS),
+        quit: Cell::new(false),
+    });
+    WIN.with(|c| *c.borrow_mut() = Some(w.clone()));
+    let hwnd = CreateWindowExW(WS_EX_APPWINDOW, CLASS, w!("Sift"), WS_OVERLAPPEDWINDOW, x, y, cx, cy, None, None, Some(module.into()), None).ok()?;
+    w.hwnd.set(hwnd);
+    // Creation came before the app could answer, so ask again for the frame without a title bar.
+    let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    Some(w)
 }
 
 /// Passes on what is dragged over the window.
@@ -494,7 +503,8 @@ impl Win {
         self.app.try_borrow().map(|a| a.ui.at(x, y)).unwrap_or_default()
     }
 
-    unsafe fn button(&self, b: Mouse, down: bool, x: i32, y: i32) {
+    /// `more` says that another button is still down.
+    unsafe fn button(&self, b: Mouse, down: bool, x: i32, y: i32, more: bool) {
         let (ux, uy) = self.units(x, y);
         if down {
             let (time, last) = (GetMessageTime() as u32, self.last_click.get());
@@ -503,10 +513,15 @@ impl Win {
             let n = if quick && last.3 < 3 { last.3 + 1 } else { 1 };
             self.last_click.set((time, x, y, n, b as u32));
             SetCapture(self.hwnd.get());
+            self.holds_mouse.set(true);
             self.with(|a| a.mouse_down(b, ux, uy, n, mods()));
         } else {
-            let _ = ReleaseCapture();
             self.with(|a| a.mouse_up(b, ux, uy, mods()));
+            if !more {
+                // Windows reports this the same way as losing the mouse to another window.
+                self.holds_mouse.set(false);
+                let _ = ReleaseCapture();
+            }
         }
         self.act();
     }
@@ -663,12 +678,13 @@ impl Win {
                     _ if wp.0 >> 16 & 0xffff == 1 => Mouse::Back,
                     _ => Mouse::Forward,
                 };
-                self.button(b, matches!(m, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN), x, y);
+                let any = (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2).0 as usize;
+                self.button(b, matches!(m, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN), x, y, wp.0 & any != 0);
                 done
             }
             WM_CAPTURECHANGED => {
                 // Another window took the mouse: whatever was being dragged is over.
-                if HWND(lp.0 as *mut _) != h {
+                if HWND(lp.0 as *mut _) != h && self.holds_mouse.replace(false) {
                     self.with(|a| a.drop_grab());
                 }
                 done
@@ -842,4 +858,140 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
 #[allow(dead_code)]
 pub fn uptime() -> Option<Duration> {
     win().map(|w| w.start.elapsed())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmd::Cmd;
+    use crate::config::WindowPlace;
+
+    /// A real window that nobody gets to see, driven by the messages Windows sends to one.
+    struct Hidden {
+        w: std::rc::Rc<Win>,
+        dir: PathBuf,
+    }
+
+    impl Hidden {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("window-test-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(dir.join("Inner")).unwrap();
+            std::fs::write(dir.join("a.txt"), "a").unwrap();
+            std::fs::write(dir.join("b.txt"), "b").unwrap();
+            let mut app = App::new(Config::default(), || {}, true);
+            app.add_tab(vec![Place::Folder(dir.clone())], true);
+            let place = WindowPlace { x: 40, y: 40, w: 1200, h: 800, maximized: false };
+            let w = unsafe { create(app, (place.x, place.y, place.w, place.h)) }.expect("a window");
+            let me = Self { w, dir };
+            me.until(|a| a.here().len() == 3);
+            me
+        }
+        /// Paints until something is so.
+        fn until(&self, f: impl Fn(&App) -> bool) {
+            for _ in 0..600 {
+                self.w.paint();
+                if f(&self.w.app.borrow()) {
+                    // Once more, so that what is drawn is up to date.
+                    return self.w.paint();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("this didn't happen in time");
+        }
+        /// The middle of something on screen, in pixels.
+        fn spot(&self, id: Wid) -> (i32, i32) {
+            let a = self.w.app.borrow();
+            let r = a.ui.rect_of(id).unwrap_or_else(|| panic!("{id:?} isn't there"));
+            let k = self.w.dpi() * a.cfg.zoom;
+            (((r.x + r.w / 2.0) * k) as i32, ((r.y + r.h / 2.0) * k) as i32)
+        }
+        fn send(&self, m: u32, keys: usize, (x, y): (i32, i32)) -> isize {
+            unsafe { SendMessageW(self.w.hwnd.get(), m, Some(WPARAM(keys)), Some(LPARAM(((y & 0xffff) << 16 | x & 0xffff) as isize))).0 }
+        }
+        fn click(&self, id: Wid) {
+            let at = self.spot(id);
+            self.send(WM_MOUSEMOVE, 0, at);
+            self.send(WM_LBUTTONDOWN, 1, at);
+            self.send(WM_LBUTTONUP, 0, at);
+            self.w.paint();
+        }
+        /// What Windows is told is at a place in the window.
+        fn part(&self, (x, y): (i32, i32)) -> u32 {
+            let mut p = POINT { x, y };
+            unsafe {
+                let _ = ClientToScreen(self.w.hwnd.get(), &mut p);
+            }
+            self.send(WM_NCHITTEST, 0, (p.x, p.y)) as u32
+        }
+        fn side(&self, title: &str) -> Wid {
+            let a = self.w.app.borrow();
+            Wid::Side(a.side.rows.iter().position(|r| r.title == title).unwrap_or_else(|| panic!("no {title}")) as u16)
+        }
+    }
+
+    impl Drop for Hidden {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.w.hwnd.get());
+            }
+            WIN.with(|c| c.borrow_mut().take());
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn clicks_arrive() {
+        let h = Hidden::new("clicks");
+        let place = || h.w.app.borrow().here().place.clone();
+        // The first row is the folder.
+        h.click(Wid::Row(0, 1));
+        assert_eq!(h.w.app.borrow().here().chosen_paths(), [h.dir.join("a.txt")]);
+        h.click(h.side("Home"));
+        assert_eq!(place(), Place::Home);
+        h.click(Wid::Do(Cmd::Back));
+        assert_eq!(place(), Place::Folder(h.dir.clone()));
+        h.until(|a| a.here().len() == 3);
+        h.click(Wid::SearchBox);
+        assert_eq!(h.w.app.borrow().focus, crate::app::Focus::Filter);
+        h.click(Wid::Do(Cmd::NewTab));
+        assert_eq!(h.w.app.borrow().tabs.len(), 2);
+        h.click(Wid::TabClose(1));
+        assert_eq!(h.w.app.borrow().tabs.len(), 1);
+        h.until(|a| a.here().len() == 3);
+        let at = h.spot(Wid::Row(0, 0));
+        for m in [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            h.send(m, (m == WM_LBUTTONDOWN) as usize, at);
+        }
+        assert_eq!(place(), Place::Folder(h.dir.join("Inner")));
+    }
+
+    #[test]
+    fn losing_the_mouse_ends_a_drag() {
+        let h = Hidden::new("capture");
+        let at = h.spot(Wid::SideEdge);
+        let before = h.w.app.borrow().cfg.sidebar_width;
+        h.send(WM_LBUTTONDOWN, 1, at);
+        h.send(WM_MOUSEMOVE, 1, (at.0 + 50, at.1));
+        let wide = h.w.app.borrow().cfg.sidebar_width;
+        assert!(wide > before, "{wide} {before}");
+        // Another window takes the mouse, as when a message box opens.
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        h.send(WM_MOUSEMOVE, 1, (at.0 + 90, at.1));
+        assert_eq!(h.w.app.borrow().cfg.sidebar_width, wide);
+    }
+
+    #[test]
+    fn windows_knows_the_parts() {
+        let h = Hidden::new("parts");
+        for id in [h.side("Home"), Wid::Row(0, 0), Wid::SearchBox, Wid::Do(Cmd::NewTab), Wid::Minimize, Wid::CloseWindow] {
+            assert_eq!(h.part(h.spot(id)), HTCLIENT, "{id:?}");
+        }
+        assert_eq!(h.part(h.spot(Wid::Maximize)), HTMAXBUTTON);
+        let (x, y) = h.spot(Wid::Minimize);
+        assert_eq!(h.part((x, 1)), HTTOP);
+        // The empty part of the title bar moves the window.
+        assert_eq!(h.part((x - 80, y)), HTCAPTION);
+    }
 }
