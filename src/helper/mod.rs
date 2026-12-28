@@ -9,7 +9,7 @@
 use std::io::{self, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use convert::{How, Sheet};
 use fileops::bin::Binned;
@@ -79,6 +79,9 @@ pub enum Ask {
     Extract { archives: Vec<PathBuf>, inner: Vec<String>, to: Option<PathBuf>, password: Option<String> },
     Convert { from: Vec<PathBuf>, ext: String, to: Option<PathBuf>, quality: u8, max_side: Option<u32>, strip: bool },
     Combine { from: Vec<PathBuf>, to: PathBuf, frame_ms: Option<u32> },
+    /// Takes a PDF apart: `every` so many pages, or one file with `only` these. Several files go to
+    /// a new folder, `to`.
+    Split { from: PathBuf, to: Option<PathBuf>, every: usize, only: Vec<usize> },
     Rotate { files: Vec<PathBuf>, turns: u8 },
     Hash(Vec<PathBuf>),
     Twins { folder: PathBuf, min: u64 },

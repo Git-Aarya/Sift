@@ -212,6 +212,29 @@ fn job(l: &Live, ask: Ask) -> Outcome {
                 Err(e) => convert_error(to, e),
             }
         }
+        Ask::Split { from, to, every, only } => {
+            let ctl = convert::Control { cancel: &l.stop, progress: &|v| l.report(part(v, 0, 1), "") };
+            let parts = if only.is_empty() { convert::Parts::Every(every) } else { convert::Parts::Only(only) };
+            let new = to.map(|t| fileops::free_name(&t));
+            if let Some(Err(e)) = new.as_ref().map(std::fs::create_dir) {
+                return fail(from, &e.to_string(), e.kind() == io::ErrorKind::PermissionDenied);
+            }
+            let dir = new.as_deref().or(from.parent()).unwrap_or(&from);
+            match convert::split(&from, dir, &parts, &ctl) {
+                Ok(made) => {
+                    let files = made.len() as u64;
+                    let done = new.into_iter().chain(made).take(1).map(|p| (from.clone(), p)).collect();
+                    Outcome { done, files, ..Default::default() }
+                }
+                Err(e) => {
+                    // The folder was made a moment ago, and only for this.
+                    if let Some(d) = &new {
+                        let _ = std::fs::remove_dir_all(d);
+                    }
+                    convert_error(from, e)
+                }
+            }
+        }
         Ask::Rotate { files, turns } => {
             let mut o = Outcome::default();
             let n = files.len() as u64;
