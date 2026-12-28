@@ -26,7 +26,7 @@ use crate::sys::kind::Kind;
 use crate::sys::list::{self, Listing, CLOUD_ONLY};
 use crate::sys::sort::natural;
 use crate::sys::wide::os;
-use crate::ui::Scroll;
+use crate::ui::{glyph, Scroll};
 
 /// When things change quickly, the last one has to stay this long before it is loaded.
 const SETTLE: f64 = 0.09;
@@ -77,6 +77,8 @@ pub struct Subject {
     /// The open folder itself, because nothing in it is selected. Then how many files and folders
     /// are in it.
     pub here: Option<(u64, u64)>,
+    /// Its sign, for what is no file and no folder.
+    pub mark: Option<char>,
 }
 
 #[derive(Clone)]
@@ -375,7 +377,7 @@ impl App {
                 None => Inner::at(p, &[pos]).map_or(At::Nothing, At::Inner),
             };
             let from = match &p.place {
-                Place::Folder(_) | Place::Archive { .. } => String::new(),
+                Place::Folder(_) | Place::Archive { .. } | Place::Net(_) => String::new(),
                 Place::Cloud { .. } => remote.map(|r| r.who.clone()).unwrap_or_default(),
                 _ => dir.map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
             };
@@ -392,9 +394,10 @@ impl App {
                 at,
                 far: e.attrs & CLOUD_ONLY != 0,
                 here: None,
+                mark: (p.place == Place::Net(String::new())).then_some(glyph::DESKTOP),
             };
         }
-        let none = Subject { key: 0, stamp: 0, name: String::new(), kind: Kind::Folder, dir: true, size: None, modified: 0, created: 0, from: String::new(), at: At::Nothing, far: false, here: None };
+        let none = Subject { key: 0, stamp: 0, name: String::new(), kind: Kind::Folder, dir: true, size: None, modified: 0, created: 0, from: String::new(), at: At::Nothing, far: false, here: None, mark: None };
         if p.picked.count > 1 {
             let (mut files, mut dirs, mut size) = (0, 0, 0);
             for i in p.picked.iter().filter(|&i| i < p.list.len()) {
@@ -405,10 +408,11 @@ impl App {
             return Subject { key: 2, stamp: self.look_key_now(), name: fmt::plural(files + dirs, "item", "items"), size: Some(size), at: At::Many { files, dirs }, dir: false, kind: Kind::Other, ..none };
         }
         let at = p.place.folder().map_or(At::Nothing, |f| At::Disk(f.to_path_buf()));
+        let mark = p.place.folder().is_none().then(|| self.names().glyph(&p.place));
         let dirs = p.list.entries.iter().filter(|e| e.is_dir()).count();
         // What all of it adds up to is only known when nothing in it is still being measured.
         let size = p.list.entries.iter().try_fold(0, |n, e| e.known_size().map(|s| n + s)).filter(|_| !p.list.is_empty());
-        Subject { key: hash_of(&p.place.to_text()), stamp: hash_of(&(p.list.len(), size)), name: self.names().title(&p.place), size, at, here: Some(((p.list.len() - dirs) as u64, dirs as u64)), ..none }
+        Subject { key: hash_of(&p.place.to_text()), stamp: hash_of(&(p.list.len(), size)), name: self.names().title(&p.place), size, at, here: Some(((p.list.len() - dirs) as u64, dirs as u64)), mark, ..none }
     }
 
     /// Keeps what is shown in step with what is selected. Runs before every frame.

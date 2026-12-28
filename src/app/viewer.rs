@@ -341,7 +341,10 @@ impl App {
             _ => {
                 let App { ui, icons, .. } = self;
                 let c = ui.t.folder;
-                if v.of.dir {
+                if let Some(ch) = v.of.mark {
+                    let c = ui.t.link;
+                    ui.c.icon(ch, box_, s * 0.72, c);
+                } else if v.of.dir {
                     icons.folder(ui, box_, s, c, None, 1.0);
                 } else {
                     icons.file(ui, box_, s, v.of.kind, v.of.ext(), 1.0);
@@ -428,6 +431,7 @@ impl App {
         let title = ui.f.title;
         y += ui.para(&v.of.name, Rect::new(x, y, w, 80.0), title, 23.0, 3, Align::Center, c1);
         let say = match (&v.of.at, v.of.here) {
+            _ if matches!(v.of.mark, Some(glyph::NETWORK | glyph::DESKTOP)) => "",
             (At::Nothing, _) | (_, Some(_)) => "Select a file to see what is in it",
             _ if matches!(v.body, Body::Offer) => "This file isn\u{2019}t on this PC. Showing it downloads it.",
             _ => "",
