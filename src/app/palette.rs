@@ -15,6 +15,7 @@ use gfx::{hash_of, Align, Color, Rect, Style};
 use super::input::Mods;
 use super::jobs::{name_of, things};
 use super::menu::Item;
+use super::openers::By;
 use super::place::{service_glyph, Place};
 use super::remote::Inner;
 use super::run::path_key;
@@ -71,6 +72,8 @@ struct Pick {
 type Ends = &'static [&'static str];
 /// Any file will do.
 pub const ANY: Ends = &["*"];
+/// Programs, also by their names in the start menu.
+const PROGRAMS: Ends = &["exe"];
 
 fn ends_with(p: &Path, ends: Ends) -> bool {
     ends == ANY || p.extension().is_some_and(|e| ends.iter().any(|x| e.eq_ignore_ascii_case(x)))
@@ -190,7 +193,7 @@ impl What {
 /// Orders the places to choose from: groups with a good match first, then the likeliest group.
 /// Each folder is there only once.
 fn in_order(mut rows: Vec<Row>, typed: bool) -> Vec<Row> {
-    const GROUPS: [&str; 9] = ["Go to", "Used last", "In this folder", "Nearby", "Open right now", "Places", "Folders you use a lot", "Folders", "New folder"];
+    const GROUPS: [&str; 10] = ["Programs", "Go to", "Used last", "In this folder", "Nearby", "Open right now", "Places", "Folders you use a lot", "Folders", "New folder"];
     let rank = |r: &Row| GROUPS.iter().position(|g| *g == r.head).unwrap_or(GROUPS.len() - 2);
     let mut good = [!typed; GROUPS.len()];
     for r in rows.iter().filter(|r| r.score >= STRONG) {
@@ -518,6 +521,18 @@ impl App {
         self.show_palette(Some(Pick { title: title.into(), glyph, ends, does: "Choose this file", skip: Vec::new(), make: false, then: Rc::new(then) }));
     }
 
+    /// Lets the person choose a program. Hands over its name in the start menu, when it has one,
+    /// and what Windows starts it by.
+    pub fn pick_program(&mut self, title: impl Into<String>, then: impl Fn(&mut App, Option<String>, String) + 'static) {
+        self.pick_file(title, glyph::APPS, PROGRAMS, move |app, p| {
+            let name = app.programs.list.iter().find(|q| q.1 == p).map(|q| q.0.clone());
+            then(app, name, p.to_string_lossy().into_owned());
+        });
+        if let Some(k) = self.palette.as_mut().and_then(|p| p.pick.as_mut()) {
+            k.does = "Use this program";
+        }
+    }
+
     fn show_palette(&mut self, pick: Option<Pick>) {
         self.menu = None;
         self.palette = Some(Box::new(Palette {
@@ -781,9 +796,17 @@ impl App {
             Some(r)
         };
 
-        let mut places: Vec<Row> = Vec::new();
         // A path is looked up on the disk.
         let path = p.pick.is_some() && is_path(&text);
+        if p.pick.as_ref().is_some_and(|k| k.ends == PROGRAMS) {
+            let all = self.programs.list.iter().filter(|_| !path).map(|(name, id)| Row::new(What::Program(id.clone()), name.clone(), glyph::APPS, "Programs"));
+            let mut rows: Vec<Row> = all.filter_map(|r| good(r, "")).collect();
+            rows.sort_by_cached_key(|r| (if typed.is_empty() { 0 } else { -r.score }, r.title.to_lowercase()));
+            rows.dedup_by(|a, b| a.title == b.title);
+            return rows;
+        }
+
+        let mut places: Vec<Row> = Vec::new();
         if !commands && !path && (p.pick.is_some() || matches!(p.only, Only::All | Only::Folders)) {
             if p.pick.as_ref().is_some_and(|k| k.ends.is_empty()) {
                 for f in &self.cfg.sent {
@@ -1007,7 +1030,7 @@ impl App {
                     }
                     self.palette_changed();
                 }
-                What::File(f) | What::Folder(f) => {
+                What::File(f) | What::Folder(f) | What::Program(f) => {
                     self.close_palette();
                     then(self, f);
                 }
@@ -1054,7 +1077,7 @@ impl App {
             What::Tab(i) => self.show_tab(i.min(self.tabs.len() - 1)),
             What::Folder(f) | What::File(f) if m.ctrl => self.reveal(&f),
             What::Folder(f) => to(self, Place::Folder(f)),
-            What::File(f) if super::ops::can_browse(&f) => to(self, Place::Archive { file: f, inner: String::new() }),
+            What::File(f) if self.opener(&f) == By::Sift => to(self, Place::Archive { file: f, inner: String::new() }),
             What::File(f) => self.open_paths(vec![f]),
             What::Remote(account, item) if item.is_dir => {
                 let trail = vec![super::place::Step { id: item.id.clone(), name: item.name.clone() }];
@@ -1530,6 +1553,37 @@ mod tests {
         a.close_palette();
         a.pick_folder("Again", glyph::FOLDER, |_, _| {});
         assert_ne!(a.palette.as_ref().unwrap().run, run);
+    }
+
+    #[test]
+    fn programs_are_chosen_by_name() {
+        let mut s = super::super::stage::Stage::new("picker-programs", &[]);
+        let a = &mut s.0;
+        a.programs.since = Some(a.ui.now);
+        a.programs.list = [("Word", "x!w"), ("Paint", "shell:p"), ("Paint 3D", "x!3"), ("Paint", "shell:q")].map(|(n, id)| (n.to_string(), PathBuf::from(id))).to_vec();
+        let got = Rc::new(std::cell::RefCell::new(None));
+        let to = got.clone();
+        a.pick_program("Open with", move |_, name, id| *to.borrow_mut() = Some((name, id)));
+        let names = |a: &App| a.palette.as_ref().unwrap().rows.iter().filter(|r| r.head == "Programs").map(|r| r.title.clone()).collect::<Vec<_>>();
+        assert_eq!(names(a), ["Paint", "Paint 3D", "Word"], "all of them, before anything is typed");
+        a.palette.as_mut().unwrap().field.set("paint");
+        a.palette_changed();
+        assert_eq!(names(a), ["Paint", "Paint 3D"]);
+        s.until(|a| !a.palette.as_ref().unwrap().waiting);
+        s.0.palette_enter(Mods::default());
+        assert_eq!(got.take(), Some((Some("Paint".to_string()), "shell:p".to_string())));
+        assert!(s.0.palette.is_none());
+        // One without a name in the start menu goes by its path.
+        let exe = s.1.join("Mine.exe");
+        std::fs::write(&exe, "x").unwrap();
+        let to = got.clone();
+        s.0.pick_program("Open with", move |_, name, id| *to.borrow_mut() = Some((name, id)));
+        s.0.palette.as_mut().unwrap().field.set(&exe.to_string_lossy());
+        s.0.palette_changed();
+        s.until(|a| !a.palette.as_ref().unwrap().waiting);
+        assert!(names(&s.0).is_empty());
+        s.0.palette_enter(Mods::default());
+        assert_eq!(got.take(), Some((None, exe.to_string_lossy().into_owned())));
     }
 
     #[test]
