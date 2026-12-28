@@ -39,6 +39,8 @@ const DIRECT: usize = 3000;
 /// How many recipes are remembered.
 pub const RECENT: usize = 8;
 
+const TOKENS: &str = "Put in the old name, a number, a date\u{2026}";
+
 /// Patterns that are good as they are.
 const READY: [(&str, &str); 7] = [
     ("Old name and number", "{name} {n}"),
@@ -490,7 +492,7 @@ impl App {
         self.ui.focus = Wid::Field(PATTERN);
     }
 
-    fn put_token(&mut self, field: &'static str, token: &str) {
+    pub fn put_token(&mut self, field: &'static str, token: &str) {
         let now = self.ui.now;
         let f = self.form.fields.entry(field).or_default();
         // Coming here with Tab selects the whole field, and that isn't meant to be replaced.
@@ -538,23 +540,11 @@ impl App {
         let Some(mut b) = self.renaming.take() else { return };
         let beside = whole.w >= 480.0;
         let (left_w, space) = if beside { ((whole.w * 0.37).clamp(232.0, 350.0), if whole.w < 700.0 { 14.0 } else { 22.0 }) } else { (whole.w, 0.0) };
-        // The options stay where they are while the names go by. In a low window they scroll as far
-        // as they have to.
-        let from = if beside { area.y - (b.left_h - area.h).max(0.0).min(area.y - whole.y) } else { whole.y };
-        self.form.at = Rect::new(whole.x, from, left_w, 0.0);
-        self.draw_renaming_options(&mut b);
-        b.left_h = self.form.at.y - from;
-        if beside && self.reveal_stop {
-            if let Some(f) = self.ui.focus_rect.filter(|f| f.x < whole.x + left_w && f.y > whole.y - 1.0) {
-                self.reveal_stop = false;
-                let (y, more) = (f.y - from, (b.left_h - area.h).max(0.0));
-                let hidden = area.y - from;
-                if y - 14.0 < hidden || y + f.h + 14.0 > hidden + area.h {
-                    if let Some((scroll, _)) = self.dialog_scroll() {
-                        scroll.to = if y - 14.0 < hidden { (y - 14.0).max(0.0) } else { (y + f.h + 14.0 - area.h).min(more) };
-                    }
-                }
-            }
+        if beside {
+            let h = b.left_h;
+            b.left_h = self.pinned(whole, left_w, h, |app| app.draw_renaming_options(&mut b));
+        } else {
+            self.draw_renaming_options(&mut b);
         }
         b.next = self.on(App::next_problem);
 
@@ -574,7 +564,7 @@ impl App {
         self.renaming = Some(b);
     }
 
-    fn small_label(&mut self, text: &str, r: Rect) {
+    pub fn small_label(&mut self, text: &str, r: Rect) {
         let c = self.ui.t.text2;
         self.ui.small(text, r, c);
     }
@@ -590,7 +580,7 @@ impl App {
         true
     }
 
-    fn quiet_note(&mut self, text: &str) {
+    pub fn quiet_note(&mut self, text: &str) {
         let r = self.form.at;
         let (f, c) = (self.ui.f.small, self.ui.t.text3);
         let h = self.ui.para(text, Rect::new(r.x + 2.0, r.y, r.w - 4.0, 0.0), f, 17.0, 3, Align::Left, c);
@@ -617,14 +607,15 @@ impl App {
         ui.c.text(text, r, style, Align::Center, c);
     }
 
-    fn token_button(&mut self, r: Rect, field: &'static str) {
+    /// A button that offers what can be put in a field.
+    pub fn token_button(&mut self, r: Rect, field: &'static str, tip: &str, items: fn(&'static str) -> Vec<Item>) {
         let id = Wid::Act(self.form.next());
         self.on(move |app| {
             // Whoever changes their mind goes on typing.
             app.ui.focus = Wid::Field(field);
-            app.open_menu(App::token_items(field), r, id);
+            app.open_menu(items(field), r, id);
         });
-        self.ui.icon_button(id, r, glyph::ADD, 14.0, "Put in the old name, a number, a date\u{2026}", true, false);
+        self.ui.icon_button(id, r, glyph::ADD, 14.0, tip, true, false);
         self.ui.focus_ring(id, r, 7.0);
     }
 
@@ -658,7 +649,7 @@ impl App {
         self.field_in(r, PATTERN, if files > 1 { "Keep the old names" } else { "Keep the old name" });
         self.ui.describe(Wid::Field(PATTERN), |n| n.name = "New name".into());
         self.on_edit(PATTERN, App::plan_names);
-        self.token_button(add, PATTERN);
+        self.token_button(add, PATTERN, TOKENS, App::token_items);
         self.f_gap(4.0);
         if !self.field_problem(b, rename::Field::Pattern) {
             let twice = b.plan.wrong.iter().any(|&i| matches!(b.plan.rows[i].problem, Some(Problem::Twice(_))));
@@ -736,7 +727,7 @@ impl App {
         self.field_in(r, WITH, "Nothing");
         self.ui.describe(Wid::Field(WITH), |n| n.name = "Replace with".into());
         self.on_edit(WITH, App::plan_names);
-        self.token_button(add, WITH);
+        self.token_button(add, WITH, TOKENS, App::token_items);
         self.f_gap(4.0);
         if !self.field_problem(b, rename::Field::With) && b.set.regex {
             self.quiet_note("$1 is what the first pair of brackets found.");
@@ -986,6 +977,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::super::stage::Stage;
     use super::*;
 
     #[test]
@@ -999,72 +991,14 @@ mod tests {
         assert_eq!(deep[2].len(), 2);
     }
 
-    struct Stage(App, PathBuf);
-
     impl Stage {
-        fn new(name: &str, files: &[&str]) -> Self {
-            let dir = std::env::temp_dir().join(format!("renaming-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            for f in files {
-                let p = dir.join(f);
-                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-                std::fs::write(p, f).unwrap();
-            }
-            let mut app = App::new(Default::default(), || {}, true);
-            app.add_tab(vec![Place::Folder(dir.clone())], true);
-            let mut s = Self(app, dir);
-            s.until(|a| !a.here().list.is_empty());
-            s
-        }
-        fn frame(&mut self) {
-            let now = self.0.ui.now + 0.05;
-            self.0.frame(1100, 760, 1.0, now);
-        }
-        fn until(&mut self, f: impl Fn(&App) -> bool) {
-            for _ in 0..800 {
-                self.frame();
-                if f(&self.0) {
-                    return;
-                }
-                if let Some(then) = self.0.work.wait(std::time::Duration::from_millis(10)) {
-                    then(&mut self.0);
-                }
-            }
-            panic!("this didn't happen in time");
-        }
         fn open(&mut self) {
             self.0.here_mut().pick_all();
             self.0.bulk_rename();
             self.until(|a| a.renaming.as_ref().is_some_and(|b| b.plan.of.is_some()));
         }
-        fn write(&mut self, field: &'static str, text: &str) {
-            self.0.focus_field(field);
-            text.chars().for_each(|c| self.0.typed(c));
-        }
         fn new_names(&self) -> Vec<String> {
             self.0.renaming.as_ref().unwrap().plan.rows.iter().map(|r| r.name.clone()).collect()
-        }
-        /// Every file in the folder, with what it holds: its first name.
-        fn on_disk(&self) -> Vec<String> {
-            fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
-                for e in std::fs::read_dir(dir).unwrap().flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        walk(&p, base, out);
-                    } else {
-                        out.push(format!("{} = {}", p.strip_prefix(base).unwrap().to_string_lossy(), std::fs::read_to_string(&p).unwrap()));
-                    }
-                }
-            }
-            let mut out = Vec::new();
-            walk(&self.1, &self.1, &mut out);
-            out.sort();
-            out
-        }
-    }
-    impl Drop for Stage {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.1);
         }
     }
 
