@@ -283,6 +283,7 @@ impl App {
             Cmd::Themes => self.open_settings(1),
             Cmd::Accounts => self.open_settings(5),
             Cmd::Keyboard => self.open_settings(6),
+            Cmd::DefaultApps => self.open_settings(super::openers::PAGE),
             Cmd::Integrate => self.open_settings(7),
             Cmd::CopyWindow => self.picture_of_window(),
             Cmd::Quit => self.acts.push(Act::Quit),

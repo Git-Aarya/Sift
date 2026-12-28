@@ -1,6 +1,7 @@
 //! The settings: topics in a list, their rows beside it, and a field that looks through all of
 //! them at once.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use gfx::{Align, Rect};
@@ -9,21 +10,23 @@ use super::dialog::Dialog;
 use super::form::End;
 use super::load::index_dir;
 use super::menu::Item;
+use super::openers::SIFT;
 use super::place::Place;
 use super::App;
 use crate::cmd::{Cmd, Keymap};
-use crate::config::{Column, Config, Group, Mode, Script, Tidied, Typing, View};
+use crate::config::{Column, Config, Group, Mode, Opener, Script, Tidied, Typing, View};
 use crate::store;
 use crate::sys::drives::DriveKind;
 use crate::sys::fmt;
 use crate::ui::{glyph, Button, Scroll};
 
 /// Every topic: its number in a path, its name and its symbol.
-pub const PAGES: [(u8, &str, char); 10] = [
+pub const PAGES: [(u8, &str, char); 11] = [
     (0, "General", glyph::SETTINGS),
     (1, "Appearance", glyph::PALETTE),
     (2, "Layout", glyph::PANEL_LEFT),
     (3, "Files and folders", glyph::FOLDER),
+    (super::openers::PAGE, "Default apps", glyph::OPEN_WITH),
     (4, "Search", glyph::SEARCH),
     (5, "Accounts", glyph::CLOUD),
     (6, "Keyboard", glyph::KEYBOARD),
@@ -141,6 +144,7 @@ impl App {
             6 => self.settings_keyboard(),
             8 => self.settings_automation(),
             7 => self.settings_windows(),
+            super::openers::PAGE => self.settings_openers(),
             _ => self.settings_about(),
         }
     }
@@ -321,6 +325,7 @@ impl App {
                         v.clear();
                     }
                 }
+                c.apps.retain(|_, o| !Path::new(&o.id).is_absolute() || Path::new(&o.id).exists());
                 c
             });
             tx.send(move |app| {
@@ -351,6 +356,10 @@ impl App {
         };
         let terminal = strange(&mut c.terminal, &own.terminal, terminals());
         let editor = strange(&mut c.editor, &own.editor, editors());
+        // Every program here is started with files later on, whatever it is.
+        let (apps, plain): (BTreeMap<String, Opener>, _) = std::mem::take(&mut c.apps).into_iter().partition(|(k, o)| !o.id.is_empty() && o.id != SIFT && own.apps.get(k) != Some(o));
+        c.apps = plain;
+        c.apps.extend(own.apps.iter().filter(|a| apps.contains_key(a.0)).map(|a| (a.0.clone(), a.1.clone())));
         let mut facts: Vec<(&str, String)> = Vec::new();
         if !scripts.is_empty() {
             facts.push(("Scripts", scripts.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")));
@@ -360,6 +369,13 @@ impl App {
         }
         facts.extend(terminal.clone().map(|t| ("Terminal", t)));
         facts.extend(editor.clone().map(|e| ("Editor", e)));
+        if !apps.is_empty() {
+            // A path says more about a program than the name that somebody gave it.
+            let mut names: Vec<&str> = apps.values().map(|o| if Path::new(&o.id).is_absolute() { &*o.id } else { &*o.name }).collect();
+            names.sort_unstable();
+            names.dedup();
+            facts.push(("Default apps", names.join(", ")));
+        }
         if facts.is_empty() {
             return self.apply_import(c);
         }
@@ -368,6 +384,7 @@ impl App {
             (c.scripts, c.tidy) = (scripts, tidy);
             c.terminal = terminal.unwrap_or(c.terminal);
             c.editor = editor.unwrap_or(c.editor);
+            c.apps.extend(apps);
             c
         };
         self.open_dialog(
@@ -410,6 +427,7 @@ impl App {
             servers: old.servers.clone(),
             terminal: or(&c.terminal, &old.terminal),
             editor: or(&c.editor, &old.editor),
+            apps: or(&c.apps, &old.apps),
             scripts: old.scripts.iter().chain(&c.scripts).cloned().collect(),
             commands: old.commands.clone(),
             renames: old.renames.clone(),
@@ -829,6 +847,9 @@ mod tests {
         s.0.cfg.tidy = vec![Tidied { path: "C:\\Inbox".into(), auto: true, ..Default::default() }];
         s.0.cfg.terminal = "strange.exe -x".into();
         s.0.cfg.editor = "cmd.exe /k edit".into();
+        let there = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let app = |id: &str| Opener { name: "Photos".into(), id: id.into() };
+        s.0.cfg.apps = [("image", app(&there)), ("video", app("C:\\no\\such.exe")), (".gif", app("Photos!App")), (".png", Opener::default()), ("pdf", app("Same!App"))].map(|a| (a.0.to_string(), a.1)).into();
         s.0.export_settings(&s.1.clone());
         let file = s.1.join("Sift settings.json");
         s.until(|_| file.is_file());
@@ -840,6 +861,7 @@ mod tests {
         assert_eq!((s.0.cfg.scripts.len(), s.0.cfg.tidy.len(), s.0.cfg.tidy[0].auto), (2, 1, true));
         // Another one is asked, and nothing happens before the answer.
         let mut new = Config { zoom: 1.25, scripts: vec![script("Backup")], ..Default::default() };
+        new.apps = [(".gif", app("Own!App")), ("pdf", app("Same!App"))].map(|a| (a.0.to_string(), a.1)).into();
         new.keys = s.0.cfg.keys.clone();
         for all in [false, true] {
             s.0.cfg = new.clone();
@@ -853,6 +875,8 @@ mod tests {
             assert_eq!((c.scripts.len(), c.tidy.len()), if all { (2, 1) } else { (1, 0) });
             assert_eq!((c.terminal.as_str(), c.editor.as_str()), if all { ("", "cmd.exe /k edit") } else { ("", "") }, "one that isn't here is no use");
             assert!(c.tidy.iter().all(|t| !t.auto));
+            let apps: Vec<(&str, &str)> = c.apps.iter().map(|(k, o)| (k.as_str(), o.id.as_str())).collect();
+            assert_eq!(apps, if all { vec![(".gif", "Photos!App"), (".png", ""), ("image", &there), ("pdf", "Same!App")] } else { vec![(".gif", "Own!App"), (".png", ""), ("pdf", "Same!App")] });
         }
     }
 

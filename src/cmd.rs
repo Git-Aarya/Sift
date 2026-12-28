@@ -165,6 +165,7 @@ commands! {
     NextTheme, "Next theme", g::PALETTE, "Ctrl+Shift+K", "colour color switch";
     Accounts, "Connect an account", g::CLOUD, "", "google drive onedrive gmail outlook github sign in login";
     Keyboard, "Keyboard shortcuts", g::KEYBOARD, "F1", "keys hotkeys help";
+    DefaultApps, "Choose default apps", g::OPEN_WITH, "", "open with program association file types photos videos music formats";
     Integrate, "Make Sift the default", g::DESKTOP, "", "win+e replace explorer";
     CopyWindow, "Save a picture of this window", g::PICTURE, "", "screenshot";
     Quit, "Quit", g::CLOSE, "Ctrl+Q", "exit close";
