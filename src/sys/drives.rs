@@ -77,7 +77,7 @@ fn drive(root: &str) -> Option<Drive> {
 /// Total and free bytes on the drive that holds `path`.
 pub fn space(path: &Path) -> Option<(u64, u64)> {
     let (mut free, mut total) = (0u64, 0u64);
-    unsafe { GetDiskFreeSpaceExW(Wide::new(path).ptr(), Some(&mut free), Some(&mut total), None) }.ok()?;
+    unsafe { GetDiskFreeSpaceExW(Wide::path(path).ptr(), Some(&mut free), Some(&mut total), None) }.ok()?;
     Some((total, free))
 }
 
