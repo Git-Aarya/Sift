@@ -486,6 +486,9 @@ impl App {
         if b == Mouse::Left {
             match grab {
                 Grab::Rows { side, pos, was_picked, .. } => {
+                    if self.tabs[self.tab].active != side as usize || self.here().cursor != Some(pos) {
+                        return;
+                    }
                     let p = self.here_mut();
                     // The press was a click after all, so it selects just this one.
                     if was_picked && p.picked.count > 1 && pos < p.len() {
@@ -656,6 +659,9 @@ impl App {
                 self.focus = Focus::Files;
             }
             Wid::RowCheck(side, pos) => {
+                if self.tabs[self.tab].panes.get(side as usize).is_none_or(|p| pos as usize >= p.len()) {
+                    return;
+                }
                 self.activate(side);
                 self.picked_at = self.ui.now;
                 self.here_mut().pick_toggle(pos as usize);
@@ -1162,5 +1168,28 @@ impl App {
             p.pick_only(pos);
             p.reveal();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_after_sort() {
+        let mut s = super::super::stage::Stage::new("release-sort", &["a", "b", "c"]);
+        let a = &mut s.0;
+        a.here_mut().pick_all();
+        a.press_row(0, 0, 0.0, 0.0, 1, Mods::default());
+        a.sort_by(crate::config::Column::Name, Some(true));
+        a.mouse_up(Mouse::Left, 0.0, 0.0, Mods::default());
+        assert!(a.here().is_picked(2));
+    }
+
+    #[test]
+    fn stale_checkbox() {
+        let mut s = super::super::stage::Stage::new("gone-checkbox", &[]);
+        s.0.click(Wid::RowCheck(0, 0), Mods::default());
+        assert_eq!(s.0.here().picked.count, 0);
     }
 }
