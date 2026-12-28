@@ -15,7 +15,6 @@ use super::{thumbs, App, Focus, Rename};
 use crate::cmd::Cmd;
 use crate::helper::{Ask, Classic, Handler, Outcome, Role, Tell};
 use crate::sys::data::{self, Data};
-use crate::sys::kind::Kind;
 use crate::sys::{list, reg};
 use crate::ui::glyph;
 

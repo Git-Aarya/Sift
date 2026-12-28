@@ -49,7 +49,6 @@ glyphs! {
     NETWORK = '\u{e968}',
     RECENT = '\u{e81c}',
     ZIP = '\u{f012}',
-    PREVIEW = '\u{e8ff}',
     PANEL_RIGHT = '\u{e90d}',
     PANEL_LEFT = '\u{e90c}',
     SPLIT = '\u{e8a0}',
