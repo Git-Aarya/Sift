@@ -12,6 +12,7 @@ use windows::core::{w, Interface, BOOL, HSTRING, PCSTR, PCWSTR, PSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::NetworkManagement::WNet::*;
+use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::StructuredStorage::{PropVariantToFileTime, PropVariantToStringAlloc, PropVariantToUInt64};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::*;
@@ -29,6 +30,7 @@ use rename::Detail;
 use super::{read, Ask, Classic, Failure, Handler, Out, Outcome, Reading, Tell, Wish, Words};
 use crate::app::source::pack;
 use crate::sys::fmt;
+use crate::sys::kind::{self, Kind};
 use crate::sys::list::CLOUD_ONLY;
 
 type Res<T> = windows::core::Result<T>;
@@ -93,7 +95,7 @@ pub fn run() {
                         // Some other program may know how to show this one.
                         _ => {
                             let _com = Com::new();
-                            show(&out, id, picture(&path, w.max(h).min(1024), false));
+                            show(&out, id, &path, picture(&path, w.max(h).min(1024), false));
                         }
                     }
                 });
@@ -218,21 +220,40 @@ fn paint(q: &Queue, out: &Out) {
             Ask::Thumb { path, size } => picture(path, *size, false).or_else(|| own(path, *size)),
             _ => None,
         }));
-        show(out, id, made.unwrap_or(None));
+        if let Ask::Icon { path, .. } | Ask::Thumb { path, .. } = &ask {
+            show(out, id, path, made.unwrap_or(None));
+        }
     }
 }
 
-fn show(out: &Out, id: u32, p: Option<Pixels>) {
+fn show(out: &Out, id: u32, path: &Path, p: Option<Pixels>) {
     match p {
         Some(p) => out.say_with(id, &Tell::Picture { w: p.w, h: p.h, pages: 1 }, &p.px),
-        None => out.say(id, &Tell::Picture { w: 0, h: 0, pages: 0 }),
+        None => out.say(id, &Tell::NoPicture { later: unsettled(path) }),
     }
 }
 
-/// Thumbnails Windows doesn't make by itself, but could.
+/// Whether a file without a picture may have one in a moment: it isn't there yet, or has only just
+/// been put there and may still be busy.
+fn unsettled(path: &Path) -> bool {
+    const A_WHILE: i64 = 120 * 10_000_000;
+    let how = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    unsafe {
+        // Only asks about the file, so one that is in the cloud stays there.
+        let Ok(f) = CreateFileW(&HSTRING::from(path.as_os_str()), 0, how, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, None) else { return true };
+        let mut i = FILE_BASIC_INFO::default();
+        let known = GetFileInformationByHandleEx(f, FileBasicInfo, &mut i as *mut _ as *mut _, std::mem::size_of::<FILE_BASIC_INFO>() as u32);
+        let _ = CloseHandle(f);
+        known.is_err() || fileops::now() as i64 - i.ChangeTime.max(i.LastWriteTime) < A_WHILE
+    }
+}
+
+/// Thumbnails Windows doesn't make by itself, or not right now, but could.
 fn own(path: &Path, size: u32) -> Option<Pixels> {
+    const MOST: u64 = 64 << 20;
     let ext = path.extension()?.to_string_lossy().to_lowercase();
-    if !matches!(ext.as_str(), "pdf" | "svg") {
+    let image = kind::of(ext.as_bytes()) == Kind::Image && std::fs::metadata(path).is_ok_and(|m| m.len() <= MOST);
+    if !image && ext != "pdf" {
         return None;
     }
     let l = convert::look(path, size, size, 0).ok()?;

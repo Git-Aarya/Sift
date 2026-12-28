@@ -182,8 +182,10 @@ pub enum Tell {
     Match { path: PathBuf, line: u32, text: String },
     /// The finished job. Always the last thing said about it.
     Done(Outcome),
-    /// Pixels follow as the blob. Nothing when there is no picture.
+    /// Pixels follow as the blob.
     Picture { w: u32, h: u32, pages: u32 },
+    /// There is no picture, or with `later` maybe only not yet.
+    NoPicture { later: bool },
     Facts(Vec<(String, String)>),
     /// One list for each file, with as many texts as details were asked for. Empty is unknown.
     Details(Vec<Vec<String>>),

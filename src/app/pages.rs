@@ -53,7 +53,7 @@ impl App {
         let pdf = pdf.clone();
         self.ask(Role::Shell, Ask::Look { path: pdf.clone(), w: 16, h: 16, page: 0 }, move |app, tell, _| {
             match tell {
-                Tell::Picture { pages: 0, .. } | Tell::Gone => app.warn(format!("\u{201c}{}\u{201d} can\u{2019}t be opened. It may need a password.", name_of(&pdf))),
+                Tell::Picture { pages: 0, .. } | Tell::NoPicture { .. } | Tell::Gone => app.warn(format!("\u{201c}{}\u{201d} can\u{2019}t be opened. It may need a password.", name_of(&pdf))),
                 Tell::Picture { pages: 1, .. } => app.toast(glyph::DOCUMENT, "That PDF has only one page"),
                 Tell::Picture { pages, .. } => app.ask_split(pdf.clone(), pages as usize),
                 _ => {}
