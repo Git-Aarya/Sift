@@ -202,8 +202,19 @@ fn job(l: &Live, ask: Ask) -> Outcome {
         Ask::AddToZip { archive, folder, from } => {
             let ctl = archive::Control { cancel: &l.stop, progress: &|a, b, n| l.report(bytes(a, b), n) };
             match archive::add_to_zip(&archive, &folder, &from, archive::Conflict::KeepBoth, &ctl) {
-                Ok(()) => Outcome { done: vec![(archive.clone(), archive)], ..Default::default() },
+                Ok(links) => Outcome { done: vec![(archive.clone(), archive)], skipped: links as u64, ..Default::default() },
                 Err(e) => archive_error(archive, e),
+            }
+        }
+        Ask::Inside(file) => {
+            let all = archive::list(&file, &archive::Control { cancel: &l.stop, progress: &|_, _, _| {} });
+            match all.map(|a| serde_json::to_vec(&a)) {
+                Ok(Ok(json)) => {
+                    l.out.say_with(l.id, &Tell::Inside, &json);
+                    Outcome::default()
+                }
+                Ok(Err(e)) => fail(file, &e.to_string(), false),
+                Err(e) => archive_error(file, e),
             }
         }
         Ask::Extract { archives, inner, to, password } => extract(l, archives, inner, to, password),
@@ -341,7 +352,7 @@ fn compress(l: &Live, from: Vec<PathBuf>, to: PathBuf, level: u8, password: Opti
     let dest = (1..10_000).map(named).find(|p| std::fs::symlink_metadata(p).is_err()).unwrap_or(to);
     let ctl = archive::Control { cancel: &l.stop, progress: &|a, b, n| l.report(bytes(a, b), n) };
     match archive::create(&dest, &from, format, level, password.as_deref().filter(|p| !p.is_empty()), &ctl) {
-        Ok(()) => Outcome { bytes: std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0), done: vec![(from.first().cloned().unwrap_or_default(), dest)], files: 1, ..Default::default() },
+        Ok(links) => Outcome { bytes: std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0), done: vec![(from.first().cloned().unwrap_or_default(), dest)], files: 1, skipped: links as u64, ..Default::default() },
         Err(e) => archive_error(dest, e),
     }
 }
@@ -356,12 +367,13 @@ fn extract(l: &Live, archives: Vec<PathBuf>, inner: Vec<String>, to: Option<Path
         };
         let r = match &to {
             Some(dir) => archive::extract(&a, &inner, dir, archive::Conflict::KeepBoth, password.as_deref(), &ctl),
-            None => archive::extract_here(&a, password.as_deref(), &ctl).map(|p| vec![p]),
+            None => archive::extract_here(&a, password.as_deref(), &ctl),
         };
         match r {
-            Ok(tops) => {
+            Ok(got) => {
                 o.files += 1;
-                o.done.extend(tops.into_iter().map(|t| (a.clone(), t)));
+                o.skipped += got.links as u64;
+                o.done.extend(got.paths.into_iter().map(|t| (a.clone(), t)));
             }
             Err(e) => {
                 let bad = archive_error(a, e);

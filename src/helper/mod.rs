@@ -76,6 +76,8 @@ pub enum Ask {
     Purge(Vec<Binned>),
     Compress { from: Vec<PathBuf>, to: PathBuf, level: u8, password: Option<String> },
     AddToZip { archive: PathBuf, folder: String, from: Vec<PathBuf> },
+    /// What is in an archive.
+    Inside(PathBuf),
     /// Without `to`, each archive goes into its own folder. `inner` picks parts of one archive.
     Extract { archives: Vec<PathBuf>, inner: Vec<String>, to: Option<PathBuf>, password: Option<String> },
     Convert { from: Vec<PathBuf>, ext: String, to: Option<PathBuf>, quality: u8, max_side: Option<u32>, strip: bool },
@@ -184,6 +186,8 @@ pub enum Tell {
     /// One list for each file, with as many texts as details were asked for. Empty is unknown.
     Details(Vec<Vec<String>>),
     Read(Reading),
+    /// The blob has a list of everything in an archive.
+    Inside,
     Handlers(Vec<Handler>),
     /// The command someone chose in Windows' own menu that only this app can do.
     Verb(String),
