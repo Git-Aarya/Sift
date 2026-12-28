@@ -659,15 +659,18 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        let (program, code) = editor(&self.cfg.editor);
-        if !code && paths[0].is_dir() {
-            return self.warn("Notepad can't open folders. Choose another editor in Settings.");
-        }
-        let args = paths.iter().map(|p| format!("\"{}\"", p.to_string_lossy())).collect::<Vec<_>>().join(" ");
-        self.launch(&program, &args, None, |app, o| {
-            if !o.failed.is_empty() {
-                app.warn("The editor didn't start. You can choose another one in Settings.");
+        let chosen = self.cfg.editor.clone();
+        self.work.slow(move |tx| {
+            let (program, code) = editor(&chosen);
+            if !code && paths[0].is_dir() {
+                return tx.send(|app| app.warn("Notepad can't open folders. Choose another editor in Settings."));
             }
+            let args = paths.iter().map(|p| integrate::jump::quoted(p)).collect::<Vec<_>>().join(" ");
+            tx.send(move |app| app.launch(&program, &args, None, |app, o| {
+                if !o.failed.is_empty() {
+                    app.warn("The editor didn't start. You can choose another one in Settings.");
+                }
+            }));
         });
     }
 
@@ -765,7 +768,9 @@ pub fn split_command(text: &str) -> (&str, &str) {
     if let Some((p, rest)) = t.strip_prefix('"').and_then(|r| r.split_once('"')) {
         return (p, rest.trim());
     }
-    match t.to_ascii_lowercase().find(".exe ") {
+    let lower = t.to_ascii_lowercase();
+    match lower.find(".exe ") {
+        None if lower.ends_with(".exe") && Path::new(t).is_absolute() => (t, ""),
         Some(i) => (&t[..i + 4], t[i + 4..].trim()),
         None => t.split_once(' ').map(|(p, a)| (p, a.trim())).unwrap_or((t, "")),
     }
@@ -799,7 +804,8 @@ pub fn editor(chosen: &str) -> (String, bool) {
 pub fn terminal(chosen: &str, dir: &Path) -> (String, String) {
     let d = dir.to_string_lossy();
     let c = chosen.trim();
-    if d.to_ascii_lowercase().starts_with("\\\\wsl") {
+    let lower = d.to_ascii_lowercase();
+    if lower.starts_with("\\\\wsl$\\") || lower.starts_with("\\\\wsl.localhost\\") {
         // "\\wsl.localhost\Ubuntu\home\me": the second part is the name of the system.
         let mut parts = d.trim_start_matches('\\').splitn(3, '\\').skip(1);
         let name = parts.next().unwrap_or_default().to_string();
@@ -823,6 +829,26 @@ pub fn terminal(chosen: &str, dir: &Path) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_checks_folder_on_worker() {
+        let mut s = crate::app::stage::Stage::new("editor-folder", &[]);
+        s.0.cfg.editor = "notepad.exe".into();
+        s.0.edit_file();
+        let warned = |a: &App| a.toasts.iter().any(|t| t.text().starts_with("Notepad"));
+        assert!(!warned(&s.0));
+        s.until(warned);
+    }
+
+    #[test]
+    fn absolute_program_without_arguments() {
+        assert_eq!(split_command(r"C:\My Apps\edit.exe"), (r"C:\My Apps\edit.exe", ""));
+    }
+
+    #[test]
+    fn network_name_is_not_a_distribution() {
+        assert_eq!(terminal("cmd.exe", Path::new(r"\\wsl-files\share")).0, "cmd.exe");
+    }
 
     #[test]
     fn terminals_start_in_the_right_place() {
