@@ -120,7 +120,8 @@ impl Needle {
             return self.look(office::zipped(buf, MOST_TEXT)?.as_bytes());
         }
         f.by_ref().take(4096).read_to_end(buf).ok()?;
-        let wide = buf.starts_with(&[0xff, 0xfe]);
+        let big = buf.starts_with(&[0xfe, 0xff]);
+        let wide = big || buf.starts_with(&[0xff, 0xfe]);
         // A zero byte near the start means it isn't text, and the rest needn't be read.
         if !wide && buf.contains(&0) {
             return None;
@@ -128,7 +129,7 @@ impl Needle {
         f.read_to_end(buf).ok()?;
         // UTF-16, as Notepad and PowerShell used to write.
         if wide {
-            let words: Vec<u16> = buf[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let words: Vec<u16> = buf[2..].chunks_exact(2).map(|c| if big { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }).collect();
             return self.look(String::from_utf16_lossy(&words).as_bytes());
         }
         self.look(buf)
@@ -149,23 +150,37 @@ impl Needle {
                 from = i + 1;
             }
         } else {
-            // Lower-casing can change lengths, so find the line first and then point at that.
-            let text = String::from_utf8_lossy(hay);
-            let mut at = 0;
-            let line = text.lines().find(|l| {
-                at = l.as_ptr() as usize - text.as_ptr() as usize;
-                l.to_lowercase().contains(&self.low)
-            })?;
-            let n = text[..at].bytes().filter(|b| *b == b'\n').count() as u32 + 1;
-            return Some((n, shorten(line)));
+            // Lower-casing can change byte lengths. Map the match back to the original line.
+            let mut start = 0;
+            for raw in hay.split(|b| matches!(b, b'\r' | b'\n')) {
+                let line = String::from_utf8_lossy(raw);
+                if let Some(offset) = line.to_lowercase().find(&self.low) {
+                    let mut low = 0;
+                    let at = line.char_indices().find(|(_, c)| {
+                        low += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+                        low > offset
+                    }).map_or(0, |(i, _)| i);
+                    let from = line.ceil_char_boundary(at.saturating_sub(40));
+                    return Some((line_number(&hay[..start]), shorten(&line[from..])));
+                }
+                start += raw.len() + 1;
+            }
+            return None;
         };
-        let start = hay[..at].iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        let end = memchr::memchr(b'\n', &hay[at..]).map_or(hay.len(), |i| at + i);
-        let line = 1 + memchr::memchr_iter(b'\n', &hay[..start]).count() as u32;
+        let start = memchr::memrchr2(b'\r', b'\n', &hay[..at]).map_or(0, |i| i + 1);
+        let end = memchr::memchr2(b'\r', b'\n', &hay[at..]).map_or(hay.len(), |i| at + i);
+        let line = line_number(&hay[..start]);
         // A very long line is shown from a little before the match.
-        let from = if at - start > 80 { at - 40 } else { start };
-        Some((line, shorten(&String::from_utf8_lossy(&hay[from..end.min(at + 300)]))))
+        let mut from = if at - start > 80 { at - 40 } else { start };
+        while from < at && hay[from] & 0xc0 == 0x80 {
+            from += 1;
+        }
+        Some((line, shorten(&String::from_utf8_lossy(&hay[from..end.min(at + 800)]))))
     }
+}
+
+fn line_number(before: &[u8]) -> u32 {
+    1 + memchr::memchr2_iter(b'\r', b'\n', before).filter(|&i| before[i] == b'\n' || before.get(i + 1) != Some(&b'\n')).count() as u32
 }
 
 fn shorten(s: &str) -> String {
@@ -175,6 +190,31 @@ fn shorten(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unicode_hit_in_long_line() {
+        let text = format!("{}été", "x".repeat(400));
+        assert!(Needle::new("été").look(text.as_bytes()).unwrap().1.contains("été"));
+        let text = format!("{}find", "界".repeat(40));
+        assert!(!Needle::new("find").look(text.as_bytes()).unwrap().1.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn mixed_newlines() {
+        for word in ["find", "été"] {
+            assert_eq!(Needle::new(word).look("a\r\nb\rc\nfind été\rend".as_bytes()), Some((4, "find été".into())));
+        }
+    }
+
+    #[test]
+    fn big_endian_text() {
+        let path = std::env::temp_dir().join(format!("grep-be-{}.txt", std::process::id()));
+        let bytes: Vec<u8> = "\u{feff}one\nfind".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        std::fs::write(&path, bytes).unwrap();
+        let hit = Needle::new("find").look_in(&path, &mut Vec::new());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(hit, Some((2, "find".into())));
+    }
 
     #[test]
     fn finds_the_line() {
