@@ -193,6 +193,33 @@ pub struct Opened {
     pub at: i64,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScriptKind {
+    #[default]
+    PowerShell,
+    Python,
+    Cmd,
+    Program,
+}
+
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Script {
+    pub name: String,
+    pub kind: ScriptKind,
+    pub text: String,
+    pub program: String,
+    pub args: String,
+    pub types: String,
+    /// Once for every file, one after the other.
+    pub each: bool,
+    /// Shows what it prints while it runs.
+    pub show: bool,
+    /// Asks first, for scripts that change files.
+    pub ask: bool,
+}
+
 macro_rules! config {
     ($($(#[$doc:meta])* $name:ident: $ty:ty = $default:expr,)*) => {
         #[derive(Clone, PartialEq, Debug, Serialize)]
@@ -292,6 +319,8 @@ config! {
     show_notes: bool = true,
     searches: Vec<SavedSearch> = Vec::new(),
     workspaces: Vec<Workspace> = Vec::new(),
+    scripts: Vec<Script> = Vec::new(),
+    commands: Vec<String> = Vec::new(),
     /// How often each folder is opened, for ranking suggestions. Never leaves this PC.
     visits: BTreeMap<String, u32> = BTreeMap::new(),
     /// The same for programs that were started from the search.
@@ -380,6 +409,7 @@ impl Config {
 
     /// Pulls numbers back into a usable range.
     fn sane(mut self) -> Self {
+        self.commands.truncate(12);
         let fix = |v: &mut f32, lo: f32, hi: f32, or: f32| *v = if v.is_finite() { v.clamp(lo, hi) } else { or };
         fix(&mut self.zoom, 0.75, 2.0, 1.0);
         fix(&mut self.corner, 0.0, 16.0, 10.0);
