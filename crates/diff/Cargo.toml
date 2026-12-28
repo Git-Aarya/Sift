@@ -1,0 +1,9 @@
+[package]
+name = "diff"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "What is different between two text files or two folders, for Sift"
+
+[dependencies]
+windows.workspace = true
