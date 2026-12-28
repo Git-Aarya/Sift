@@ -417,6 +417,9 @@ impl App {
     pub fn sort_items(&self) -> Vec<Item> {
         let v = &self.here().view;
         let mut out = vec![Item::heading("Sort by")];
+        if matches!(self.here().place, Place::Search { .. }) {
+            out.push(Item::plain(Column::Rank.title(), |app| app.sort_by(Column::Rank, Some(false))).on(v.sort == Column::Rank));
+        }
         for c in [Column::Name, Column::Modified, Column::Size, Column::Type, Column::Created, Column::Tags] {
             out.push(Item::plain(c.title(), move |app| app.sort_by(c, None)).on(v.sort == c));
         }
@@ -516,7 +519,10 @@ impl App {
         let copy = self.item(Cmd::Copy);
         out.push(if disk { copy } else { copy.line() });
         if one && e.is_dir() && disk {
-            out.push(self.item(Cmd::Paste).off(!self.can_paste()));
+            // On a folder, this means into it.
+            let to = p.path(first);
+            let run: Do = Rc::new(move |app| app.paste_into(to.clone()));
+            out.push(Item { label: "Paste into it".into(), run: Some(run), keys: String::new(), ..self.item(Cmd::Paste) }.off(!self.can_paste()));
         }
         if disk {
             out.push(Item::sub("Copy as", glyph::LINK, self.copy_as_items()));
@@ -539,7 +545,7 @@ impl App {
                 out.push(self.item(Cmd::CompressAs));
             }
             if all(&|e| !e.is_dir()) {
-                out.push(self.item(Cmd::Convert));
+                out.extend(self.convert_item());
             }
             let tags = self.tag_state();
             out.push(Item { swatches: Some((tags, Rc::new(|app, c| app.toggle_tag(c)))), line: true, ..Default::default() });
@@ -549,10 +555,75 @@ impl App {
                     out.push(self.item(if self.is_pinned(&p.path(first)) { Cmd::Unpin } else { Cmd::Pin }));
                 }
             }
-            out.push(self.item(Cmd::Shelve));
-            out.push(self.item(Cmd::MoreMenu).line());
+            out.push(Item::sub("More", glyph::MORE, self.more_items()).line());
+            out.push(self.item(Cmd::WindowsMenu));
         }
-        out.push(self.item(Cmd::Properties));
+        if disk {
+            out.push(self.item(Cmd::Properties));
+        }
+        out
+    }
+
+    /// The types these files can become, right in the menu. Everything else is in the dialog.
+    fn convert_item(&self) -> Option<Item> {
+        // They are looked up on the first right click, which this may be.
+        if self.tools.is_none() {
+            return Some(self.item(Cmd::Convert));
+        }
+        let all = self.can_become();
+        if all.is_empty() {
+            return None;
+        }
+        let common = all.iter().any(|t| t.common);
+        let mut items: Vec<Item> = Vec::new();
+        for t in all.iter().filter(|t| t.common || !common).take(10) {
+            let ext = t.ext;
+            items.push(Item::plain(ext.to_uppercase(), move |app| app.convert_now(ext)).keys(t.label));
+        }
+        let files = self.here().picked.count;
+        let kinds = self.here().chosen().iter().map(|&c| self.here().entry(c).kind).collect::<Vec<_>>();
+        if files > 1 {
+            let pages = kinds.iter().all(|k| matches!(k, Kind::Image | Kind::Pdf));
+            if pages {
+                items.push(self.item(Cmd::ToPdf).line());
+            }
+            if kinds.iter().all(|k| *k == Kind::Image) {
+                items.push(self.item(Cmd::ToGif));
+            }
+        }
+        items.push(Item { label: "More options\u{2026}".into(), ..self.item(Cmd::Convert) }.line());
+        Some(Item::sub("Convert to", glyph::CONVERT, items))
+    }
+
+    /// Things for files that aren't needed every day.
+    fn more_items(&self) -> Vec<Item> {
+        let p = self.here();
+        let chosen = p.chosen();
+        let all = |f: &dyn Fn(&crate::sys::list::Entry) -> bool| chosen.iter().all(|&c| f(p.entry(c)));
+        let mut out = vec![self.item(Cmd::FolderFrom)];
+        if self.tabs[self.tab].panes.len() > 1 {
+            out.push(self.item(Cmd::CopyOther));
+            out.push(self.item(Cmd::MoveOther));
+        }
+        if all(&|e| e.kind == Kind::Image) {
+            out.push(self.item(Cmd::RotateLeft).line());
+            out.push(self.item(Cmd::RotateRight));
+            if chosen.len() == 1 {
+                out.push(self.item(Cmd::Wallpaper));
+            }
+        }
+        if all(&|e| !e.is_dir()) {
+            out.push(self.item(Cmd::Hash).line());
+        }
+        out.push(self.item(Cmd::WhoUses));
+        out.push(self.item(Cmd::SelectSame));
+        if chosen.len() == 1 && p.entry(chosen[0]).is_dir() {
+            out.push(self.item(Cmd::Terminal).line());
+            out.push(self.item(Cmd::Space));
+            out.push(self.item(Cmd::Duplicates));
+        }
+        out.push(self.item(Cmd::InExplorer));
+        out.push(Item { danger: true, ..self.item(Cmd::Erase) }.line());
         out
     }
 
@@ -560,7 +631,7 @@ impl App {
         let join = |f: fn(PathBuf) -> String| {
             move |app: &mut App| {
                 let s: Vec<String> = app.here().chosen_paths().into_iter().map(f).collect();
-                app.copy_text(&s.join("\r\n"));
+                app.copy_said(&s.join("\r\n"), if s.len() == 1 { "it" } else { "them" });
             }
         };
         vec![
@@ -597,6 +668,18 @@ impl App {
         }
         if p.place == Place::Bin {
             out.push(Item { danger: true, ..self.item(Cmd::EmptyBin) }.off(p.list.is_empty()).line());
+        }
+        if matches!(p.place, Place::Search { .. }) {
+            out.push(self.item(Cmd::SaveSearch).line());
+        }
+        if p.caps.make_dir && !folder {
+            out.push(self.item(Cmd::NewFolder).line());
+        }
+        if matches!(p.place, Place::Archive { .. }) || p.caps.upload {
+            out.push(self.item(Cmd::Paste).off(!self.can_paste()));
+        }
+        if let Place::Archive { .. } = p.place {
+            out.push(Item { label: "Extract everything".into(), ..self.item(Cmd::Extract) });
         }
         out
     }
@@ -708,6 +791,9 @@ impl App {
         }
         if !p.on_disk() {
             let mut v = vec![Cmd::Open, Cmd::Copy];
+            if matches!(p.place, Place::Archive { .. }) {
+                v.push(Cmd::Extract);
+            }
             if p.caps.rename && chosen.len() == 1 {
                 v.push(Cmd::Rename);
             }
