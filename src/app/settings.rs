@@ -333,7 +333,7 @@ impl App {
     }
 
     /// Shows lists that have no view of their own the way the settings say.
-    fn views_changed(&mut self) {
+    pub fn views_changed(&mut self) {
         let App { tabs, cfg, .. } = self;
         for p in tabs.iter_mut().flat_map(|t| &mut t.panes).filter(|p| !p.place.is_page()) {
             p.use_view(cfg);
