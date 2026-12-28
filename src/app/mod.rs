@@ -3,32 +3,49 @@
 
 pub mod arrange;
 pub mod chrome;
+pub mod dialog;
+pub mod dragging;
 pub mod files;
 pub mod flow;
+pub mod form;
 pub mod input;
+pub mod jobs;
 pub mod load;
 pub mod menu;
 pub mod ops;
 pub mod pane;
 pub mod place;
+pub mod remote;
 pub mod run;
+pub mod search;
 pub mod side;
+pub mod tools;
+pub mod undo;
 pub mod work;
 pub mod world;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use gfx::{Canvas, FxSet, Rect};
+use connect::{Caps, Item, Provider};
+use gfx::{Canvas, FxMap, FxSet, Rect};
 
 use crate::cmd::Keymap;
 use crate::config::Config;
+use crate::sys::data::Data;
 use crate::sys::{fmt, kind, reg};
 use crate::ui::icons::Icons;
 use crate::ui::{Field, Theme, Ui, Wid};
+use dialog::Dialog;
+use dragging::Over;
+use form::Form;
+use jobs::{Job, Toast};
 use menu::Menu;
 use pane::Pane;
 use place::{Names, Place};
+use remote::{Catalog, Inner};
 use side::Side;
+use undo::Past;
 use work::Work;
 use world::World;
 
@@ -57,6 +74,8 @@ pub enum Focus {
     Filter,
     Path,
     Rename,
+    /// The controls of a dialog or page.
+    Form,
 }
 
 /// The address bar while it is being typed in.
@@ -81,8 +100,10 @@ pub struct Rename {
 pub enum Grab {
     #[default]
     None,
-    /// Pressed on something; may turn into a drag.
-    Rows { side: u8, pos: usize, at: (f32, f32), was_picked: bool },
+    /// Pressed on something; may turn into a drag. The second button asks what to do at the end.
+    Rows { side: u8, pos: usize, at: (f32, f32), was_picked: bool, right: bool },
+    /// Things out of an archive or account, which are in `App::carried`.
+    Carry,
     Marquee { side: u8, from: (f32, f32), keep: Vec<usize> },
     Bar { bar: crate::ui::wid::Bar, grab: f32 },
     SideEdge,
@@ -92,6 +113,7 @@ pub enum Grab {
     Tab { from: usize, at: f32, moved: bool },
     Pin { from: usize, at: f32, moved: bool },
     Text(Wid),
+    Slide(u16),
     Zoom,
 }
 
@@ -102,9 +124,14 @@ pub enum Act {
     Maximize,
     Close,
     FullScreen,
-    /// Starts dragging files out of the window.
-    Drag(Vec<PathBuf>),
+    /// Starts dragging files, with the second mouse button or the first.
+    Drag(Vec<PathBuf>, bool),
     NewWindow(Vec<String>),
+    /// Shows the menu Windows has for these, at a point in the window.
+    WindowsMenu { paths: Vec<PathBuf>, at: (f32, f32) },
+    /// Leaves the screen while something is still being finished, and comes back.
+    Hide,
+    Show,
 }
 
 pub struct App {
@@ -124,12 +151,53 @@ pub struct App {
     pub closed: Vec<Vec<String>>,
     pub side: Side,
     pub grab: Grab,
+    /// What is being dragged out of an archive or account.
+    pub carried: Option<Inner>,
+    /// What is being dragged over the window, from here or from another program.
+    pub over: Option<Over>,
+    /// Files of this window are being dragged.
+    pub giving: bool,
     pub focus: Focus,
     pub menu: Option<Menu>,
+    /// The controls of whatever is on top: a page, or the dialog above it.
+    pub form: Form,
+    /// The page's controls while a dialog is above them, and what a dialog said when it closed.
+    pub page_form: Form,
+    form_said: Form,
+    pub dialogs: Vec<Dialog>,
+    /// Dialogs that wait for the open one to be closed.
+    queued: Vec<Dialog>,
+    /// The focused control should be scrolled into view.
+    reveal_stop: bool,
+    pub jobs: Vec<Job>,
+    pub toasts: Vec<Toast>,
+    /// Close the window as soon as the last job has ended.
+    pub close_when_done: bool,
+    /// Someone chose to close it no matter what.
+    leaving: bool,
     pub path: PathEdit,
     pub rename: Option<Rename>,
     /// Paths that were cut, drawn faded until they are pasted.
     pub cut: FxSet<PathBuf>,
+    /// The clipboard when there is no window, things copied out of an archive or account, and
+    /// Windows' count of changes to the clipboard after our last one.
+    fake_clip: Data,
+    inner_clip: Option<Inner>,
+    clip_seen: u32,
+    pub undo: Vec<Past>,
+    pub redo: Vec<Past>,
+    /// Open connections to accounts, and what their folders looked like.
+    clouds: FxMap<String, Arc<dyn Provider>>,
+    seen: Vec<(String, Vec<Item>, Caps)>,
+    /// Archives that are open, and the passwords of those that have one.
+    archives: Vec<Catalog>,
+    passwords: FxMap<PathBuf, String>,
+    /// What to do after a download, and files that were opened from inside something.
+    after: FxMap<u32, remote::Then>,
+    opened: FxMap<String, Vec<PathBuf>>,
+    pub index: search::Indexer,
+    /// What this PC can convert with, once somebody asked.
+    tools: Option<Arc<convert::Tools>>,
     pub acts: Vec<Act>,
     pub system_dark: bool,
     pub maximized: bool,
@@ -138,6 +206,8 @@ pub struct App {
     pub hold: Option<std::time::Instant>,
     /// Without a window, for tests and pictures. Leaves the clipboard and the desktop alone.
     pub headless: bool,
+    /// What Windows would have been asked to do, for those tests.
+    pub asked: Vec<String>,
     /// When the selection last changed with the mouse, for the bar that appears with it.
     pub picked_at: f64,
     /// Letters typed in quick succession, and when.
@@ -153,6 +223,9 @@ impl App {
     pub fn new(cfg: Config, wake: impl Fn() + Send + Sync + 'static, headless: bool) -> Self {
         let system_dark = reg::apps_use_dark();
         let ui = Ui::new(Canvas::new(gfx::Fonts::new().expect("DirectWrite is part of Windows")), Theme::new(cfg.palette(system_dark)));
+        let mut index = search::Indexer::default();
+        // The window comes first. Anything that can wait does.
+        index.next = (!headless).then_some(5.0);
         let mut app = Self {
             ui,
             icons: Icons::default(),
@@ -168,17 +241,44 @@ impl App {
             closed: Vec::new(),
             side: Side::default(),
             grab: Grab::None,
+            carried: None,
+            over: None,
+            giving: false,
             focus: Focus::Files,
             menu: None,
+            form: Form::default(),
+            page_form: Form::default(),
+            form_said: Form::default(),
+            dialogs: Vec::new(),
+            queued: Vec::new(),
+            reveal_stop: false,
+            jobs: Vec::new(),
+            toasts: Vec::new(),
+            close_when_done: false,
+            leaving: false,
             path: PathEdit::default(),
             rename: None,
             cut: FxSet::default(),
+            fake_clip: Data::Nothing,
+            inner_clip: None,
+            clip_seen: 0,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            clouds: FxMap::default(),
+            seen: Vec::new(),
+            archives: Vec::new(),
+            passwords: FxMap::default(),
+            after: FxMap::default(),
+            opened: FxMap::default(),
+            index,
+            tools: None,
             acts: Vec::new(),
             system_dark,
             maximized: false,
             full: false,
             hold: None,
             headless,
+            asked: Vec::new(),
             picked_at: 0.0,
             jump: (String::new(), 0.0),
             next_id: 1,
@@ -261,10 +361,7 @@ impl App {
             return;
         }
         let t = self.tabs.remove(i);
-        self.closed.push(t.panes.iter().map(|p| p.place.to_text()).collect());
-        if self.closed.len() > 20 {
-            self.closed.remove(0);
-        }
+        self.put_away(t);
         if self.tabs.is_empty() {
             self.acts.push(Act::Close);
             self.add_tab(vec![Place::Home], true);
@@ -274,6 +371,15 @@ impl App {
             self.tab -= 1;
         }
         self.show_tab(self.tab);
+    }
+
+    /// Remembers a tab that is going away, and ends what it was still waiting for.
+    fn put_away(&mut self, t: Tab) {
+        self.closed.push(t.panes.iter().map(|p| p.place.to_text()).collect());
+        if self.closed.len() > 20 {
+            self.closed.remove(0);
+        }
+        self.let_go(t.panes);
     }
 
     /// Everything that has to happen before a frame, and whatever is due by the clock.
@@ -297,7 +403,45 @@ impl App {
         if self.save_at.is_some_and(|s| s <= now) {
             self.save();
         }
+        if self.index.next.is_some_and(|t| t <= now) {
+            self.index.next = None;
+            self.update_index();
+            self.work.run(|| remote::clean_up(false), |_, ()| {});
+        }
+        self.drag_tick();
+        if self.close_when_done && self.jobs.is_empty() && self.dialogs.is_empty() {
+            self.close_when_done = false;
+            self.acts.push(Act::Close);
+        }
         self.rest_at = self.rest_helpers(now);
+    }
+
+    /// Whether the window may close right away. Otherwise asks what should become of the work that
+    /// isn't done.
+    pub fn may_close(&mut self) -> bool {
+        if self.jobs.is_empty() || self.leaving {
+            return true;
+        }
+        let list: Vec<String> = self.jobs.iter().take(4).map(|j| j.title.clone()).collect();
+        let d = Dialog::new("Something isn't finished yet", crate::ui::glyph::WARNING, move |app| {
+            for t in &list {
+                app.f_note(t);
+                app.f_gap(4.0);
+            }
+        })
+        .ok("Stop and close", |app| {
+            app.leaving = true;
+            app.jobs.iter().map(|j| j.id).collect::<Vec<_>>().into_iter().for_each(|id| app.stop_job(id));
+            app.acts.push(Act::Close);
+        })
+        .danger()
+        .cancel_says("Keep it open")
+        .other("Finish in the background", |app| {
+            app.close_when_done = true;
+            app.acts.push(Act::Hide);
+        });
+        self.open_dialog(d);
+        false
     }
 
     pub fn save(&mut self) {
@@ -314,7 +458,7 @@ impl App {
     /// When something is due next, on the app's own clock.
     pub fn next_due(&self) -> Option<f64> {
         let panes = self.tabs.iter().flat_map(|t| &t.panes).filter_map(|p| p.stale);
-        panes.chain(self.ui.wake).chain(self.save_at).chain(self.rest_at).min_by(f64::total_cmp)
+        panes.chain(self.ui.wake).chain(self.save_at).chain(self.rest_at).chain(self.index.next).min_by(f64::total_cmp)
     }
 
     /// Describes one frame. `scale` is the monitor's.
@@ -359,8 +503,23 @@ impl App {
         if sw < 8.0 {
             all.cut_left(8.0 - sw);
         }
+        // A page keeps its controls apart from those of a dialog above it, and has no focus then.
+        let below = !self.dialogs.is_empty();
+        let focus = self.ui.focus;
+        if below {
+            std::mem::swap(&mut self.form, &mut self.page_form);
+            self.ui.focus = Wid::None;
+        }
+        self.form.clear();
         self.draw_panes(all);
+        if below {
+            std::mem::swap(&mut self.form, &mut self.page_form);
+            self.ui.focus = focus;
+        }
         self.draw_path_hints();
+        self.draw_drop();
+        self.draw_cards();
+        self.draw_dialogs();
         self.draw_menu();
     }
 }
@@ -379,11 +538,15 @@ impl App {
     pub fn drop_grab(&mut self) {
         self.grab = Grab::None;
         self.ui.down = Wid::None;
+        if self.carried.take().is_some() {
+            self.over = None;
+        }
     }
 
     /// Frees caches that the next frame can fill again.
     pub fn trim(&mut self) {
         self.ui.c.trim();
         self.icons.clear();
+        self.seen.clear();
     }
 }
