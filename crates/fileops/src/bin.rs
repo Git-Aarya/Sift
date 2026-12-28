@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use crate::{Error, Watcher};
+use crate::{Error, Progress, Watcher};
 
 /// Something in the bin.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -18,7 +18,7 @@ pub struct Binned {
     pub is_dir: bool,
 }
 
-use super::{parent, plain, real, safe_root, same, surrogate, volume};
+use super::{outermost, parent, plain, real, safe_root, same, surrogate, volume};
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -26,6 +26,8 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::Path,
     sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
 };
 use windows::{
     core::HSTRING,
@@ -170,14 +172,18 @@ fn setting(path: &str, key: &str) -> Option<u32> {
     }
     Some(value)
 }
-fn check(p: &Path) -> Result<(PathBuf, u64, u64), Error> {
-    safe_root(p)?;
-    let root = volume(p)?;
-    if unsafe { GetDriveTypeW(&root) } != 3 {
+/// The bin of a drive: where it is, and how much it takes.
+#[derive(Clone)]
+struct Bin {
+    folder: PathBuf,
+    limit: u64,
+}
+fn bin_of(root: &HSTRING) -> Result<Bin, Error> {
+    if unsafe { GetDriveTypeW(root) } != 3 {
         return Err(unsupported());
     }
     let mut guid = [0u16; 128];
-    unsafe { GetVolumeNameForVolumeMountPointW(&root, &mut guid)? }
+    unsafe { GetVolumeNameForVolumeMountPointW(root, &mut guid)? }
     let text = String::from_utf16_lossy(&guid);
     let guid = text
         .split_once('{')
@@ -200,35 +206,85 @@ fn check(p: &Path) -> Result<(PathBuf, u64, u64), Error> {
     let root = plain(Path::new(&root.to_os_string()));
     let folder = root.join("$Recycle.Bin").join(sid()?);
     // Windows makes the folder when the first thing is deleted from a drive.
-    if folder.is_dir() && !same(&real(&folder)?, &folder)
-        || p.starts_with(root.join("$Recycle.Bin"))
-    {
+    if folder.is_dir() && !same(&real(&folder)?, &folder) {
+        return Err(unsupported());
+    }
+    Ok(Bin { folder, limit })
+}
+/// The bins of the drives that came up, and which folder is on which of them.
+#[derive(Default)]
+struct Bins {
+    roots: HashMap<PathBuf, HSTRING>,
+    bins: HashMap<String, Result<Bin, Error>>,
+}
+impl Bins {
+    fn of(&mut self, p: &Path) -> Result<Bin, Error> {
+        let dir = parent(p);
+        let root = match self.roots.get(dir) {
+            Some(r) => r.clone(),
+            None => {
+                let r = volume(dir)?;
+                self.roots.insert(dir.into(), r.clone());
+                r
+            }
+        };
+        self.bins.entry(root.to_string_lossy().to_lowercase()).or_insert_with(|| bin_of(&root)).clone()
+    }
+}
+/// Which bin something goes to, and how large it is.
+fn check(p: &Path, bins: &mut Bins, w: &dyn Watcher) -> Result<(Bin, u64), Error> {
+    safe_root(p)?;
+    let bin = bins.of(p)?;
+    if p.starts_with(bin.folder.parent().unwrap_or(&bin.folder)) {
         return Err(unsupported());
     }
     let mut stack = vec![(p.to_path_buf(), fs::symlink_metadata(p)?)];
     let mut total = 0u64;
     while let Some((path, m)) = stack.pop() {
         if m.is_dir() && !surrogate(&path, &m)? {
+            if !w.go_on() {
+                return Err(Error::Stopped);
+            }
             for child in fs::read_dir(&path)? {
                 // The size comes with the listing, so there is no need to ask for each file again.
                 let child = child?;
-                stack.push((child.path(), child.metadata()?))
+                let m = child.metadata()?;
+                if m.is_dir() {
+                    stack.push((child.path(), m))
+                } else {
+                    total = total.saturating_add(m.len())
+                }
             }
         } else {
             total = total.saturating_add(m.len())
         }
-        if total >= limit {
+        if total >= bin.limit {
             return Err(unsupported());
         }
     }
-    Ok((folder, total, limit))
+    Ok((bin, total))
 }
 /// What became of each item: where it was, where it is now, and whether that worked.
-type Fates = Arc<Mutex<Vec<(PathBuf, Option<PathBuf>, windows_core::HRESULT)>>>;
+type Fates = Vec<(PathBuf, Option<PathBuf>, windows_core::HRESULT)>;
+/// Who wants to know how far it is. Only there while [`recycle`] is running, which is also the only
+/// time that Windows calls the [`Sink`].
+struct Listener(*const (dyn Watcher + 'static));
+unsafe impl Send for Listener {}
+#[derive(Default)]
+struct Told {
+    fates: Mutex<Fates>,
+    listener: Mutex<Option<Listener>>,
+    total: u64,
+}
+impl Told {
+    fn go_on(&self) -> bool {
+        super::lock(&self.listener).as_ref().is_some_and(|l| unsafe { (*l.0).go_on() })
+    }
+}
 
 #[windows_core::implement(IFileOperationProgressSink)]
 struct Sink {
-    fates: Fates,
+    told: Arc<Told>,
 }
 fn path_of(item: windows_core::Ref<IShellItem>) -> Option<PathBuf> {
     let p = unsafe { item.as_ref()?.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
@@ -307,7 +363,8 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         flags: u32,
         _item: windows_core::Ref<IShellItem>,
     ) -> windows_core::Result<()> {
-        if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+        // An error here also ends everything that would come after this.
+        if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 || !self.told.go_on() {
             return Err(windows::Win32::Foundation::E_ABORT.into());
         }
         Ok(())
@@ -320,7 +377,16 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         new_item: windows_core::Ref<IShellItem>,
     ) -> windows_core::Result<()> {
         if let Some(from) = path_of(item) {
-            super::lock(&self.fates).push((from, path_of(new_item), hr));
+            let to = path_of(new_item);
+            let mut fates = super::lock(&self.told.fates);
+            fates.push((from, to, hr));
+            let p = Progress { files: fates.len() as u64, total_files: self.told.total.max(fates.len() as u64), ..Default::default() };
+            if let Some(l) = super::lock(&self.told.listener).as_ref() {
+                // Often enough for a bar to move smoothly.
+                if p.files % 8 == 0 {
+                    unsafe { (*l.0).progress(p, &fates[fates.len() - 1].0) }
+                }
+            }
         }
         Ok(())
     }
@@ -363,33 +429,81 @@ impl Drop for Apartment {
         unsafe { CoUninitialize() }
     }
 }
-/// Moves things to the bin in one go, so that a thousand files take no longer than they must.
-fn recycle(paths: &[PathBuf]) -> Result<Vec<(PathBuf, Result<Binned, Error>)>, Error> {
-    let fates = Fates::default();
-    unsafe {
-        let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
-        op.SetOperationFlags(FOF_NO_UI | FOFX_RECYCLEONDELETE)?;
-        let sink: IFileOperationProgressSink = Sink { fates: fates.clone() }.into();
-        for p in paths {
-            let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(p.as_os_str()), None)?;
-            op.DeleteItem(&item, &sink)?;
+/// The names of files as Windows' shell wants them. Finding a folder takes it a while, and all the
+/// files in there next to nothing.
+struct Ids(Vec<*const Common::ITEMIDLIST>);
+impl Drop for Ids {
+    fn drop(&mut self) {
+        for id in &self.0 {
+            unsafe { ILFree(Some(*id)) }
         }
+    }
+}
+impl Ids {
+    /// Things that aren't there any more are left out.
+    fn of(paths: &[PathBuf]) -> Ids {
+        let mut ids = Ids(vec![]);
+        for group in paths.chunk_by(|a, b| parent(a) == parent(b)) {
+            unsafe {
+                let folder = ILCreateFromPathW(&HSTRING::from(parent(&group[0]).as_os_str()));
+                let inside = if folder.is_null() { None } else { SHBindToObject::<_, _, IShellFolder>(None, folder, None).ok() };
+                for p in group {
+                    let mut id = std::ptr::null_mut();
+                    if let (Some(inside), Some(name)) = (&inside, p.file_name()) {
+                        let mut child = std::ptr::null_mut();
+                        if inside.ParseDisplayName(Default::default(), None, &HSTRING::from(name), None, &mut child, std::ptr::null_mut()).is_ok() {
+                            id = ILCombine(Some(folder), Some(child));
+                            ILFree(Some(child))
+                        }
+                    }
+                    if id.is_null() {
+                        id = ILCreateFromPathW(&HSTRING::from(p.as_os_str()))
+                    }
+                    if !id.is_null() {
+                        ids.0.push(id)
+                    }
+                }
+                if !folder.is_null() {
+                    ILFree(Some(folder))
+                }
+            }
+        }
+        ids
+    }
+}
+/// Moves things to the bin in one go, so that a thousand files take no longer than they must.
+fn recycle(paths: &[PathBuf], w: &dyn Watcher) -> Result<Vec<(PathBuf, Result<Binned, Error>)>, Error> {
+    // Only for as long as this function runs: it is taken away again before that returns.
+    let listener = Listener(unsafe { std::mem::transmute::<*const (dyn Watcher + '_), *const (dyn Watcher + 'static)>(w) });
+    let told = Arc::new(Told { listener: Mutex::new(Some(listener)), total: paths.len() as u64, ..Default::default() });
+    let asked = (|| unsafe {
+        let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+        op.SetOperationFlags(FOF_NO_UI | FOFX_RECYCLEONDELETE | FOF_NO_CONNECTED_ELEMENTS)?;
+        let sink: IFileOperationProgressSink = Sink { told: told.clone() }.into();
+        op.Advise(&sink)?;
+        let ids = Ids::of(paths);
+        op.DeleteItems(&SHCreateShellItemArrayFromIDLists(&ids.0)?)?;
         // What went wrong with each file is in `fates`.
         let _ = op.PerformOperations();
-    }
-    let fates = std::mem::take(&mut *super::lock(&fates));
+        windows::core::Result::Ok(())
+    })();
+    *super::lock(&told.listener) = None;
+    asked?;
+    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    let mut fates: HashMap<String, _> = super::lock(&told.fates).drain(..).map(|(from, to, hr)| (key(&from), (to, hr))).collect();
     Ok(paths
         .iter()
         .map(|p| {
-            let fate = fates.iter().find(|f| same(&f.0, p));
+            let fate = fates.remove(&key(p));
             let binned = fate
-                .and_then(|f| counterpart(f.1.as_ref()?, "$R", "$I"))
+                .as_ref()
+                .and_then(|f| counterpart(f.0.as_ref()?, "$R", "$I"))
                 .and_then(|info| read(&info));
             let result = match (binned, fate) {
                 (Some(b), _) => Ok(b),
-                (None, Some((_, _, hr))) if hr.is_err() => Err(windows::core::Error::from(*hr).into()),
+                (None, Some((_, hr))) if hr.is_err() => Err(windows::core::Error::from(hr).into()),
                 // It is still there, so nothing happened to it.
-                _ if fs::symlink_metadata(p).is_ok() => Err(Error::Denied),
+                _ if fs::symlink_metadata(p).is_ok() => Err(if w.go_on() { Error::Denied } else { Error::Stopped }),
                 _ => Err(Error::Other("It was deleted, but isn't in the Recycle Bin.".into())),
             };
             (p.clone(), result)
@@ -397,17 +511,19 @@ fn recycle(paths: &[PathBuf]) -> Result<Vec<(PathBuf, Result<Binned, Error>)>, E
         .collect())
 }
 /// Moves files and folders to the Recycle Bin. Returns what is there now, and what isn't and why.
-/// Nothing is ever deleted for good: what the bin can't take fails with [`Error::NoBin`].
-pub fn put(paths: &[PathBuf]) -> (Vec<Binned>, Vec<(PathBuf, Error)>) {
+/// Nothing is ever deleted for good: what the bin can't take fails with [`Error::NoBin`]. What it
+/// didn't get to because somebody stopped it is still where it was, which is no failure.
+pub fn put(paths: &[PathBuf], w: &dyn Watcher) -> (Vec<Binned>, Vec<(PathBuf, Error)>) {
     let (mut done, mut failed, mut plan) = (vec![], vec![], vec![]);
     let mut sizes = HashMap::new();
-    for p in paths {
+    let mut bins = Bins::default();
+    for p in outermost(paths) {
         let full = std::path::absolute(p).map(|p| plain(&p)).map_err(Error::from);
-        match full.and_then(|full| check(&full).map(|c| (full, c))) {
-            Ok((full, (dir, n, limit))) => {
-                let used = sizes.entry(dir).or_insert(0u64);
+        match full.and_then(|full| check(&full, &mut bins, w).map(|c| (full, c))) {
+            Ok((full, (bin, n))) => {
+                let used = sizes.entry(bin.folder).or_insert(0u64);
                 *used = used.saturating_add(n);
-                if *used >= limit {
+                if *used >= bin.limit {
                     failed.push((full, unsupported()));
                 } else {
                     plan.push(full);
@@ -416,32 +532,35 @@ pub fn put(paths: &[PathBuf]) -> (Vec<Binned>, Vec<(PathBuf, Error)>) {
             Err(e) => failed.push((p.clone(), e)),
         }
     }
-    if plan.is_empty() {
-        return (done, failed);
-    }
-    let made = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() };
-    let result = made.map_err(Error::from).and_then(|_| {
-        let _apt = Apartment;
-        recycle(&plan)
-    });
-    match result {
-        Ok(all) => {
-            for (p, r) in all {
-                match r {
-                    Ok(b) => done.push(b),
-                    Err(e) => failed.push((p, e)),
+    if !plan.is_empty() && w.go_on() {
+        let made = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() };
+        let result = made.map_err(Error::from).and_then(|_| {
+            let _apt = Apartment;
+            recycle(&plan, w)
+        });
+        match result {
+            Ok(all) => {
+                for (p, r) in all {
+                    match r {
+                        Ok(b) => done.push(b),
+                        Err(e) => failed.push((p, e)),
+                    }
                 }
             }
+            Err(e) => failed.extend(plan.into_iter().map(|p| (p, e.clone()))),
         }
-        Err(e) => failed.extend(plan.into_iter().map(|p| (p, e.clone()))),
     }
+    failed.retain(|f| f.1 != Error::Stopped);
     (done, failed)
 }
-fn validate(item: &Binned) -> Result<PathBuf, Error> {
+/// The bins of this user, without any that lead somewhere else.
+fn own_bins() -> Vec<PathBuf> {
+    folders().into_iter().filter(|f| real(f).is_ok_and(|r| same(&r, f))).collect()
+}
+/// Makes sure that this is what is in the bin, and finds the file that says so.
+fn validate(item: &Binned, bins: &[PathBuf]) -> Result<PathBuf, Error> {
     let p = &item.stored;
-    if !folders().iter().any(|folder| same(folder, parent(p)))
-        || !same(&real(parent(p))?, parent(p))
-    {
+    if !bins.iter().any(|folder| same(folder, parent(p))) {
         return Err(Error::Denied);
     }
     let info = counterpart(p, "$R", "$I").ok_or(Error::Denied)?;
@@ -451,45 +570,63 @@ fn validate(item: &Binned) -> Result<PathBuf, Error> {
     Ok(info)
 }
 pub fn restore(items: &[Binned], w: &dyn Watcher) -> Vec<(Binned, Result<PathBuf, Error>)> {
+    let bins = own_bins();
     let mut results = vec![];
-    for item in items {
+    let mut told = Instant::now();
+    for (i, item) in items.iter().enumerate() {
         if !w.go_on() {
             break;
         }
         let result = (|| {
-            let info = validate(item)?;
+            let info = validate(item, &bins)?;
             let target = super::free_name(&item.original);
             fs::create_dir_all(parent(&target))?;
             super::rename(&item.stored, &target, false)?;
             fs::remove_file(info)?;
             Ok(target)
         })();
-        results.push((item.clone(), result))
+        results.push((item.clone(), result));
+        if told.elapsed() >= Duration::from_millis(50) {
+            told = Instant::now();
+            w.progress(Progress { files: i as u64 + 1, total_files: items.len() as u64, ..Default::default() }, &item.original)
+        }
     }
     results
 }
+/// Deletes what is in the bin for good.
 pub fn purge(items: &[Binned], w: &dyn Watcher) -> Vec<(Binned, Error)> {
+    let bins = own_bins();
     let mut failed = vec![];
+    let mut plan = vec![];
     for item in items {
-        if !w.go_on() {
-            break;
-        }
-        let r = (|| {
-            let info = validate(item)?;
-            let report = super::erase(std::slice::from_ref(&item.stored), w);
-            if let Some((_, e)) = report.failed.into_iter().next() {
-                return Err(e);
-            }
-            if report.stopped {
-                return Err(Error::Denied);
-            }
-            fs::remove_file(info)?;
-            Ok(())
-        })();
-        if let Err(e) = r {
-            failed.push((item.clone(), e))
+        match validate(item, &bins) {
+            Ok(info) => plan.push((item, info)),
+            Err(e) => failed.push((item.clone(), e)),
         }
     }
+    let stored: Vec<PathBuf> = plan.iter().map(|p| p.0.stored.clone()).collect();
+    let report = super::erase(&stored, w);
+    // Something in a folder that couldn't go speaks for the whole folder.
+    let mut why: HashMap<PathBuf, Error> = HashMap::new();
+    for (p, e) in report.failed {
+        if let Some(item) = p.ancestors().find(|a| a.parent().is_some_and(|d| bins.iter().any(|b| same(b, d)))) {
+            why.entry(item.into()).or_insert(e);
+        }
+    }
+    let mut infos = vec![];
+    for (item, info) in plan {
+        if let Some(e) = why.remove(&item.stored) {
+            failed.push((item.clone(), e))
+        } else if matches!(fs::symlink_metadata(&item.stored), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            infos.push(info)
+        }
+    }
+    // The note about a file has to stay until the file is gone, or nobody would find it any more.
+    thread::scope(|scope| {
+        for some in infos.chunks(infos.len().div_ceil(8).max(64)) {
+            scope.spawn(move || some.iter().for_each(|info| drop(fs::remove_file(info))));
+        }
+    });
     failed
 }
 

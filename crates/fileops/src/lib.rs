@@ -136,7 +136,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::sync_channel,
-        Mutex,
+        Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -326,6 +326,10 @@ pub fn name_problem(name: &str) -> Option<&'static str> {
     None
 }
 fn numbered(p: &Path, is_dir: bool, copy: bool) -> PathBuf {
+    numbered_beside(p, is_dir, copy, &HashSet::new())
+}
+/// The same, keeping clear of names that will be there soon.
+fn numbered_beside(p: &Path, is_dir: bool, copy: bool, taken: &HashSet<u64>) -> PathBuf {
     let stem = if is_dir { p.file_name() } else { p.file_stem() }.unwrap_or_default();
     for i in if copy { 1u64.. } else { 2u64.. } {
         let mut name = stem.to_owned();
@@ -342,7 +346,7 @@ fn numbered(p: &Path, is_dir: bool, copy: bool) -> PathBuf {
             }
         }
         let candidate = p.with_file_name(name);
-        if fs::symlink_metadata(&candidate).is_err() {
+        if fs::symlink_metadata(&candidate).is_err() && !(taken.len() > 0 && taken.contains(&name_key(&candidate))) {
             return candidate;
         }
     }
@@ -362,18 +366,16 @@ fn unique(dir: &Path) -> Result<PathBuf, Error> {
     Ok(dir.join(format!(".op-{:032x}", u128::from_le_bytes(b))))
 }
 fn rename(src: &Path, dest: &Path, replace: bool) -> Result<(), Error> {
-    unsafe {
-        MoveFileExW(
-            &wide(src)?,
-            &wide(dest)?,
-            if replace {
-                MOVEFILE_REPLACE_EXISTING
-            } else {
-                MOVE_FILE_FLAGS(0)
-            },
-        )?
+    if rename_near(src, dest, replace)? { Ok(()) } else { Err(code(17)) }
+}
+/// Gives something a new name and folder. `false` when that would be on another drive.
+fn rename_near(src: &Path, dest: &Path, replace: bool) -> Result<bool, Error> {
+    let flags = if replace { MOVEFILE_REPLACE_EXISTING } else { MOVE_FILE_FLAGS(0) };
+    match unsafe { MoveFileExW(&wide(src)?, &wide(dest)?, flags) } {
+        Ok(()) => Ok(true),
+        Err(e) if e.code().0 & 0xffff == 17 => Ok(false),
+        Err(e) => Err(e.into()),
     }
-    Ok(())
 }
 /// Gives many files new names at once, each within its folder. Names may trade places. When one of
 /// them can't be changed, all of them keep their names.
@@ -558,6 +560,10 @@ fn settle(p: &Path, sure: bool) -> Result<(), Error> {
         _ => Ok(()),
     }
 }
+/// Deletes a folder if there is nothing in it, without waiting for that to happen.
+fn dispose_empty(p: &Path) -> bool {
+    open_link(p, 0x10000).is_ok_and(|f| delete_open(&f).is_ok()) || fs::remove_dir(p).is_ok()
+}
 fn dispose(p: &Path, is_dir: bool) -> Result<(), Error> {
     for retry in 0..5 {
         if open_link(p, 0x10000).is_ok_and(|f| delete_open(&f).is_ok()) {
@@ -695,12 +701,40 @@ fn link_copy(src: &Path, dest: &Path) -> Result<(), Error> {
     result
 }
 
+/// How far a job is, and how much there is to do as far as anyone knows.
+#[derive(Default)]
+struct Tally {
+    bytes: u64,
+    files: u64,
+    total_bytes: u64,
+    total_files: u64,
+    /// What was counted but won't be done, because it was left out or didn't work.
+    less_bytes: u64,
+    less_files: u64,
+    /// How many are still finding more to do.
+    counting: u32,
+    told: Option<Instant>,
+}
+impl Tally {
+    fn now(&self) -> Progress {
+        let total = |all: u64, less: u64, done: u64| all.saturating_sub(less).max(done);
+        Progress {
+            bytes: self.bytes,
+            total_bytes: total(self.total_bytes, self.less_bytes, self.bytes),
+            files: self.files,
+            total_files: total(self.total_files, self.less_files, self.files),
+            counting: self.counting > 0,
+        }
+    }
+}
 struct Job<'a> {
     w: &'a dyn Watcher,
     stop: AtomicBool,
     ask: Mutex<()>,
     report: Mutex<Report>,
-    state: Mutex<(Progress, Instant)>,
+    tally: Mutex<Tally>,
+    /// What stayed where it is because someone said so.
+    skipped: Mutex<Vec<PathBuf>>,
 }
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -712,13 +746,8 @@ impl<'a> Job<'a> {
             stop: AtomicBool::new(false),
             ask: Mutex::new(()),
             report: Mutex::default(),
-            state: Mutex::new((
-                Progress {
-                    counting: true,
-                    ..Default::default()
-                },
-                Instant::now() - Duration::from_secs(1),
-            )),
+            tally: Mutex::default(),
+            skipped: Mutex::default(),
         }
     }
     fn active(&self) -> bool {
@@ -730,18 +759,34 @@ impl<'a> Job<'a> {
         }
     }
     fn progress(&self, p: &Path, bytes: u64, files: u64) {
-        let mut state = lock(&self.state);
-        state.0.bytes += bytes;
-        state.0.files += files;
-        if state.1.elapsed() >= Duration::from_millis(50) {
-            state.1 = Instant::now();
-            self.w.progress(state.0, p)
+        let mut t = lock(&self.tally);
+        t.bytes += bytes;
+        t.files += files;
+        if t.told.is_none_or(|at| at.elapsed() >= Duration::from_millis(50)) {
+            t.told = Some(Instant::now());
+            self.w.progress(t.now(), p)
         }
     }
-    fn count(&self, bytes: u64) {
-        let mut state = lock(&self.state);
-        state.0.total_bytes = state.0.total_bytes.saturating_add(bytes);
-        state.0.total_files += 1
+    /// A copy that failed starts from the beginning when it is tried again.
+    fn not_done(&self, bytes: u64) {
+        let mut t = lock(&self.tally);
+        t.bytes = t.bytes.saturating_sub(bytes)
+    }
+    /// There is this much more to do.
+    fn expect(&self, bytes: u64, files: u64) {
+        let mut t = lock(&self.tally);
+        t.total_bytes = t.total_bytes.saturating_add(bytes);
+        t.total_files += files
+    }
+    /// This much of what was expected won't be done.
+    fn leave(&self, bytes: u64, files: u64) {
+        let mut t = lock(&self.tally);
+        t.less_bytes = t.less_bytes.saturating_add(bytes);
+        t.less_files += files
+    }
+    fn counting(&self, on: bool) {
+        let mut t = lock(&self.tally);
+        t.counting = if on { t.counting + 1 } else { t.counting.saturating_sub(1) }
     }
     fn fail(&self, p: &Path, e: Error) {
         lock(&self.report).failed.push((plain(p), e))
@@ -759,16 +804,156 @@ impl<'a> Job<'a> {
         self.fail(p, e);
         false
     }
+    /// The folders that can't go, because something in them had to stay.
+    fn kept(&self) -> HashSet<PathBuf> {
+        let mut kept = HashSet::new();
+        for (p, _) in &lock(&self.report).failed {
+            keep(&mut kept, p)
+        }
+        for p in lock(&self.skipped).iter() {
+            keep(&mut kept, &plain(p))
+        }
+        kept
+    }
     fn finish(self) -> Report {
         let mut r = self.report.into_inner().unwrap_or_default();
         r.stopped = self.stop.load(Ordering::Relaxed);
-        let mut p = lock(&self.state).0;
-        p.counting = false;
-        p.bytes = r.bytes;
-        p.files = r.files;
+        let p = Progress {
+            counting: false,
+            bytes: r.bytes,
+            files: r.files,
+            ..lock(&self.tally).now()
+        };
         self.w.progress(p, Path::new(""));
         r
     }
+}
+/// Notes something that stays, and with it every folder it is in.
+fn keep(kept: &mut HashSet<PathBuf>, p: &Path) {
+    for folder in p.ancestors() {
+        if !kept.insert(folder.into()) {
+            break;
+        }
+    }
+}
+/// Adds up the files in something the way a job comes across them. This is a lot quicker than doing
+/// anything with them, so while a job is running, how much there is to do is known soon.
+fn add_up(root: &Path, go_on: &dyn Fn() -> bool, found: &mut dyn FnMut(u64, u64)) {
+    let is_folder = |p: &Path, m: &Metadata| m.file_attributes() & 16 != 0 && !surrogate(p, m).unwrap_or(true);
+    let size = |m: &Metadata| if m.file_attributes() & 16 != 0 { 0 } else { m.len() };
+    let Ok(m) = fs::symlink_metadata(root) else { return };
+    if !is_folder(root, &m) {
+        return found(size(&m), 1);
+    }
+    let mut folders = vec![root.to_owned()];
+    while let Some(folder) = folders.pop() {
+        if !go_on() {
+            return;
+        }
+        let (mut bytes, mut files) = (0, 0);
+        for e in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let Ok(m) = e.metadata() else { continue };
+            // Only a link has to be looked at itself.
+            if m.file_attributes() & 16 != 0 && is_folder(&e.path(), &m) {
+                folders.push(e.path())
+            } else {
+                files += 1;
+                bytes += size(&m)
+            }
+        }
+        found(bytes, files)
+    }
+}
+/// How many things are being worked on.
+#[derive(Default)]
+struct Busy(Mutex<usize>, Condvar);
+struct Turn<'a>(&'a Busy);
+impl Busy {
+    fn more(&self) {
+        *lock(&self.0) += 1
+    }
+    /// The turn of one of them, which is over when this is dropped.
+    fn turn(&self) -> Turn<'_> {
+        Turn(self)
+    }
+    /// Waits until all of them are through.
+    fn wait(&self) {
+        let mut n = lock(&self.0);
+        while *n > 0 {
+            n = self.1.wait(n).unwrap_or_else(|e| e.into_inner())
+        }
+    }
+}
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut n = lock(&self.0 .0);
+        *n -= 1;
+        if *n == 0 {
+            self.0 .1.notify_all()
+        }
+    }
+}
+/// What there is to know about a drive before writing to it or reading from it.
+#[derive(Clone, Copy)]
+struct Drive {
+    /// How many files at once it can handle well.
+    hands: usize,
+    network: bool,
+    fat: bool,
+}
+/// Drives and folders that came up, each looked at only once. Picking many files means the same
+/// few of them again and again.
+#[derive(Default)]
+struct Known {
+    drives: HashMap<String, Drive>,
+    folders: HashMap<PathBuf, PathBuf>,
+}
+impl Known {
+    fn real(&mut self, p: &Path) -> Result<PathBuf, Error> {
+        if let Some(r) = self.folders.get(p) {
+            return Ok(r.clone());
+        }
+        let r = real(p)?;
+        self.folders.insert(p.into(), r.clone());
+        Ok(r)
+    }
+    /// The drive a folder is on, and what identifies it.
+    fn drive(&mut self, folder: &Path) -> (String, Drive) {
+        let place = self.real(folder).unwrap_or_else(|_| folder.into());
+        let root = volume(&place).map(|v| v.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let drive = *self.drives.entry(root.clone()).or_insert_with(|| Drive {
+            hands: threads(&place),
+            network: on_remote(&place),
+            fat: fat32(&place),
+        });
+        (root, drive)
+    }
+}
+/// How things get from one folder to another.
+#[derive(Clone, Copy)]
+struct Way {
+    drive: Drive,
+    /// They have to be copied. Otherwise they only get a new name.
+    far: bool,
+}
+/// What is in a folder of the same request goes along with that folder.
+pub(crate) fn outermost(paths: &[PathBuf]) -> Vec<&PathBuf> {
+    let key = |p: &Path| p.components().as_path().to_string_lossy().to_lowercase();
+    let all: HashSet<String> = if paths.len() > 1 { paths.iter().map(|p| key(p)).collect() } else { HashSet::new() };
+    let mut last: Option<(&Path, bool)> = None;
+    let mut out = vec![];
+    for p in paths {
+        let dir = parent(p);
+        let inside = match last {
+            Some((d, inside)) if d == dir => inside,
+            _ => all.len() > 1 && dir.ancestors().any(|a| all.contains(&key(a))),
+        };
+        last = Some((dir, inside));
+        if !inside {
+            out.push(p)
+        }
+    }
+    out
 }
 struct Callback<'a> {
     job: &'a Job<'a>,
@@ -823,10 +1008,11 @@ struct Batch {
     bytes: u64,
 }
 impl Batch {
+    const BYTES: u64 = 64 << 20;
     fn add(&mut self, t: Task, held: File, j: &Job) {
         self.bytes += t.size;
         self.files.push((t, held));
-        if self.files.len() >= 64 || self.bytes >= 64 << 20 {
+        if self.files.len() >= 64 || self.bytes >= Self::BYTES {
             self.finish(j)
         }
     }
@@ -912,6 +1098,7 @@ fn copy_file(t: &Task, j: &Job) -> Result<Option<File>, Error> {
             if !matches!(e.code().0 & 0xffff, 80 | 183) {
                 let _ = dispose(&tmp, false);
             }
+            j.not_done(cb.last);
             return Err(e.into());
         }
     }
@@ -929,6 +1116,7 @@ fn copy_file(t: &Task, j: &Job) -> Result<Option<File>, Error> {
     })();
     if committed.is_err() {
         let _ = dispose(&tmp, t.is_dir);
+        j.not_done(cb.last)
     }
     committed.map(|()| held)
 }
@@ -965,7 +1153,7 @@ fn allowed(p: &Path) -> Result<(), Error> {
     }
     Ok(())
 }
-fn check_pair(a: &Path, b: &Path, moving: bool) -> Result<(), Error> {
+fn check_pair(a: &Path, b: &Path, moving: bool, known: &mut Known) -> Result<(), Error> {
     allowed(a)?;
     allowed(b)?;
     if moving {
@@ -974,10 +1162,10 @@ fn check_pair(a: &Path, b: &Path, moving: bool) -> Result<(), Error> {
     let m = fs::symlink_metadata(a)?;
     if m.is_dir() && !surrogate(a, &m)? {
         let actual = real(a)?;
-        if real(parent(b))?.ancestors().any(|v| same(v, &actual)) || same(&real(b)?, &actual) {
+        if known.real(parent(b))?.ancestors().any(|v| same(v, &actual)) || same(&real(b)?, &actual) {
             return Err(Error::IntoItself);
         }
-    } else if same(&real(parent(a))?, &real(parent(b))?)
+    } else if same(&known.real(parent(a))?, &known.real(parent(b))?)
         && a.file_name()
             .zip(b.file_name())
             .is_some_and(|(x, y)| same(Path::new(x), Path::new(y)))
@@ -992,15 +1180,12 @@ struct Folder {
     meta: Metadata,
     existing: bool,
     merged: bool,
-    errors: usize,
+    top: bool,
 }
-fn prepare(
-    src: &Path,
-    dst: &Path,
-    merged: bool,
-    moving: bool,
-    j: &Job,
-) -> Result<Option<Task>, Error> {
+/// Looks at something and where it goes, and asks when there is something with that name already.
+/// Nothing is returned when it stays where it is.
+fn prepare(item: &Item, moving: bool, taken: &HashSet<u64>, j: &Job) -> Result<Option<Task>, Error> {
+    let (src, dst) = (item.src.as_path(), item.dst.as_path());
     let m = fs::symlink_metadata(src)?;
     let is_dir = m.file_attributes() & 16 != 0;
     let link = surrogate(src, &m)?;
@@ -1025,9 +1210,12 @@ fn prepare(
                 }
                 Answer::Skip => {
                     lock(&j.report).skipped += 1;
+                    if moving {
+                        lock(&j.skipped).push(src.into())
+                    }
                     return Ok(None);
                 }
-                Answer::KeepBoth => target = numbered(dst, is_dir, false),
+                Answer::KeepBoth => target = numbered_beside(dst, is_dir, false, taken),
                 Answer::Replace if old_dir || is_dir => {
                     j.fail(src, Error::Denied);
                     return Ok(None);
@@ -1039,14 +1227,14 @@ fn prepare(
     Ok(Some(Task {
         src: src.into(),
         dst: target,
-        merged,
+        merged: item.merged,
         moving,
         replace,
         link,
         is_dir,
         size: if is_dir { 0 } else { m.len() },
         network: false,
-        top: false,
+        top: item.top,
     }))
 }
 fn on_remote(p: &Path) -> bool {
@@ -1066,241 +1254,299 @@ fn fat32(p: &Path) -> bool {
 fn transfer(pairs: &[(PathBuf, PathBuf)], moving: bool, w: &dyn Watcher) -> Report {
     run(pairs, moving, false, w)
 }
+/// One thing on the way from here to there.
+struct Item {
+    src: PathBuf,
+    dst: PathBuf,
+    /// It goes into a folder that was there before.
+    merged: bool,
+    /// Asked for by itself, not as part of a folder.
+    top: bool,
+}
+/// A folder that is being gone through. Only the ones on the way down are open, so it doesn't
+/// matter how much is in them.
+struct Level {
+    entries: fs::ReadDir,
+    src: PathBuf,
+    dst: PathBuf,
+    merged: bool,
+}
 /// With `apart`, everything is treated as if it went to another drive.
 fn run(pairs: &[(PathBuf, PathBuf)], moving: bool, apart: bool, w: &dyn Watcher) -> Report {
     let j = Job::new(w);
+    let mut known = Known::default();
     for (src, dst) in pairs {
-        if let Err(e) = check_pair(src, dst, moving) {
+        if let Err(e) = check_pair(src, dst, moving, &mut known) {
             j.fail(src, e)
         }
     }
     if !lock(&j.report).failed.is_empty() {
         return j.finish();
     }
-    for (source, dest) in pairs {
-        if !j.active() {
-            break;
-        }
-        let dir = parent(dest);
-        if let Err(e) = fs::create_dir_all(dir) {
-            j.fail(source, e.into());
-            continue;
-        }
-        let workers = threads(source).min(threads(dir));
-        let network = on_remote(source) || on_remote(dir);
-        let fat = fat32(dir);
-        let mut folders = vec![];
-        let initial = {
-            let r = lock(&j.report);
-            (r.failed.len(), r.skipped)
-        };
-        lock(&j.state).0.counting = true;
-        if !moving && source.is_file() {
-            let mut free = 0u64;
-            if let Ok(path) = wide(dir) {
-                if unsafe { GetDiskFreeSpaceExW(&path, Some(&mut free), None, None) }.is_ok()
-                    && fs::symlink_metadata(source).is_ok_and(|m| m.len() > free)
-                {
-                    j.fail(source, Error::DiskFull);
+    let mut ways: HashMap<(&Path, &Path), Way> = HashMap::new();
+    let mut plan = vec![];
+    for (src, dst) in pairs {
+        let (from, to) = (parent(src), parent(dst));
+        let way = match ways.get(&(from, to)) {
+            Some(w) => *w,
+            None => {
+                if let Err(e) = fs::create_dir_all(to) {
+                    j.fail(src, e.into());
                     continue;
                 }
+                let ((a, from_drive), (b, to_drive)) = (known.drive(from), known.drive(to));
+                let drive = Drive {
+                    hands: from_drive.hands.min(to_drive.hands),
+                    network: from_drive.network || to_drive.network,
+                    fat: to_drive.fat,
+                };
+                let way = Way { drive, far: !moving || apart || a != b };
+                ways.insert((from, to), way);
+                way
             }
+        };
+        if !way.far {
+            // It gets there in one go, however much is in it.
+            j.expect(0, 1)
         }
-        let mut scheduled = HashSet::new();
-        {
-            let (tx, rx) = sync_channel::<Task>(workers * 8);
-            let rx = Mutex::new(rx);
-            // Each worker owns its temporary file. Collision decisions stay on the walker.
-            thread::scope(|workers_scope| {
-                for _ in 0..workers {
-                    workers_scope.spawn(|| {
-                        let mut batch = Batch::default();
-                        loop {
-                            let Ok(t) = lock(&rx).recv() else { break };
-                            while j.active() {
-                                match copy_file(&t, &j) {
-                                    Ok(held) => {
-                                        j.progress(&t.src, 0, 1);
-                                        match held {
-                                            Some(f) => batch.add(t, f, &j),
-                                            None => completed(t, &j, true),
-                                        }
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        if !j.retry(&t.src, e) {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
+        plan.push((src, dst, way))
+    }
+    let hands = plan.iter().map(|p| p.2.drive.hands).min().unwrap_or(1);
+    let mut folders: Vec<Folder> = vec![];
+    let (tx, rx) = sync_channel::<Task>(64);
+    let rx = Mutex::new(rx);
+    let busy = Busy::default();
+    let over = AtomicBool::new(false);
+    // Each worker owns its temporary file. Collision decisions stay on the walker.
+    let work = || {
+        let mut batch = Batch::default();
+        loop {
+            let Ok(t) = lock(&rx).recv() else { break };
+            let _turn = busy.turn();
+            if t.size >= Batch::BYTES {
+                // Those shouldn't have to wait for a large one.
+                batch.finish(&j)
+            }
+            while j.active() {
+                match copy_file(&t, &j) {
+                    Ok(held) => {
+                        j.progress(&t.src, 0, 1);
+                        match held {
+                            Some(f) => batch.add(t, f, &j),
+                            None => completed(t, &j, true),
                         }
-                        // Also when it was stopped: these are copied, so their move gets finished.
-                        batch.finish(&j)
-                    });
-                }
-                let mut stack = vec![(source.clone(), dest.clone(), false)];
-                while let Some((src, dst, merged)) = stack.pop() {
-                    if !j.active() {
                         break;
                     }
-                    let mut t = match prepare(&src, &dst, merged, moving, &j) {
-                        Ok(Some(t)) => t,
-                        Ok(None) => continue,
-                        Err(e) => {
-                            if j.retry(&src, e) {
-                                stack.push((src, dst, merged))
-                            }
-                            continue;
-                        }
-                    };
-                    t.top = src == *source;
-                    let existing = fs::symlink_metadata(&t.dst).is_ok();
-                    if moving && !apart && (!existing || t.replace) {
-                        let res = wide(&src).and_then(|a| wide(&t.dst).map(|b| (a, b)));
-                        if let Ok((a, b)) = res {
-                            match unsafe {
-                                MoveFileExW(
-                                    &a,
-                                    &b,
-                                    if t.replace {
-                                        MOVEFILE_REPLACE_EXISTING
-                                    } else {
-                                        MOVE_FILE_FLAGS(0)
-                                    },
-                                )
-                            } {
-                                Ok(()) => {
-                                    j.count(t.size);
-                                    j.progress(&src, t.size, 1);
-                                    completed(t, &j, true);
-                                    continue;
-                                }
-                                Err(e) if e.code().0 & 0xffff == 17 => {}
-                                Err(e) => {
-                                    if j.retry(&src, e.into()) {
-                                        stack.push((src, dst, merged))
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    if t.is_dir && !t.link {
-                        if !existing {
-                            if let Err(e) = fs::create_dir(&t.dst) {
-                                if j.retry(&src, e.into()) {
-                                    stack.push((src, dst, merged))
-                                }
-                                continue;
-                            }
-                        }
-                        let meta = match fs::symlink_metadata(&src) {
-                            Ok(m) => m,
-                            Err(e) => {
-                                j.fail(&src, e.into());
-                                continue;
-                            }
-                        };
-                        if surrogate(&src, &meta).unwrap_or(true)
-                            || fs::symlink_metadata(&t.dst)
-                                .map_or(true, |m| surrogate(&t.dst, &m).unwrap_or(true))
-                        {
-                            j.fail(&src, Error::Denied);
-                            continue;
-                        }
-                        folders.push(Folder {
-                            src: src.clone(),
-                            dst: t.dst.clone(),
-                            meta,
-                            existing,
-                            merged,
-                            errors: initial.0,
-                        });
-                        match fs::read_dir(&src) {
-                            Ok(entries) => {
-                                for entry in entries {
-                                    if !j.active() {
-                                        break;
-                                    }
-                                    match entry {
-                                        Ok(v) => stack.push((
-                                            v.path(),
-                                            t.dst.join(v.file_name()),
-                                            existing,
-                                        )),
-                                        Err(e) => j.fail(&src, e.into()),
-                                    }
-                                }
-                            }
-                            Err(e) => j.fail(&src, e.into()),
-                        }
-                    } else {
-                        if fat && t.size > u32::MAX as u64 {
-                            j.fail(&src, Error::TooBig);
-                            continue;
-                        }
-                        if !scheduled.insert(t.dst.clone()) {
-                            j.fail(&src, Error::BadName);
-                            continue;
-                        }
-                        t.network = network;
-                        j.count(t.size);
-                        if tx.send(t).is_err() {
+                    Err(e) => {
+                        if !j.retry(&t.src, e) {
+                            j.leave(t.size, 1);
                             break;
                         }
                     }
                 }
-                drop(tx);
-                lock(&j.state).0.counting = false;
+            }
+        }
+        // Also when it was stopped: these are copied, so their move gets finished.
+        batch.finish(&j)
+    };
+    thread::scope(|scope| {
+        if plan.iter().any(|p| p.2.far) {
+            j.counting(true);
+            scope.spawn(|| {
+                let go_on = || !over.load(Ordering::Relaxed) && j.active();
+                for (src, ..) in plan.iter().filter(|p| p.2.far) {
+                    add_up(src, &go_on, &mut |bytes, files| j.expect(bytes, files))
+                }
+                j.counting(false)
             });
         }
-        for folder in folders.into_iter().rev() {
-            let r = lock(&j.report);
-            let incomplete = r.failed.len() != folder.errors
-                || r.skipped != initial.1
-                || r.stopped
-                || j.stop.load(Ordering::Relaxed);
-            drop(r);
-            if !folder.existing {
-                if let Err(e) = folder_info(&folder) {
-                    j.fail(&folder.dst, e)
+        thread::scope(|workers| {
+            // Threads only start when there is something for them.
+            let mut started = 0;
+            let mut give = |t: Task| {
+                if started < hands {
+                    started += 1;
+                    workers.spawn(work);
                 }
-            }
-            // Only works on empty ones, so everything that is still in there stays.
-            let gone = !moving
-                || match dispose(&folder.src, true) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        if !incomplete {
-                            j.fail(&folder.src, e)
-                        }
-                        false
+                busy.more();
+                let _ = tx.send(t);
+            };
+            // What was given to the workers may not be there yet, so its name is kept in mind.
+            let mut taken: HashSet<u64> = HashSet::new();
+            for &(source, dest, way) in &plan {
+                let lost = |i: &Item| {
+                    if way.far {
+                        add_up(&i.src, &|| j.active(), &mut |bytes, files| j.leave(bytes, files))
+                    } else if i.top {
+                        j.leave(0, 1)
                     }
                 };
-            if folder.existing {
-                continue;
-            }
-            let mut r = lock(&j.report);
-            if gone {
-                let pair = (plain(&folder.src), plain(&folder.dst));
-                if folder.src == *source {
-                    r.done.push(pair)
-                } else if folder.merged {
-                    r.merged.push(pair)
+                let mut levels: Vec<Level> = vec![];
+                let mut next = Some(Item { src: source.clone(), dst: dest.clone(), merged: false, top: true });
+                // Going into a folder that is there already, where each thing gets its new name.
+                let mut merging = false;
+                while j.active() {
+                    let item = match (next.take(), levels.last_mut()) {
+                        (Some(i), _) => i,
+                        (None, None) => break,
+                        (None, Some(level)) => match level.entries.next() {
+                            Some(Ok(e)) => Item { src: e.path(), dst: level.dst.join(e.file_name()), merged: level.merged, top: false },
+                            Some(Err(e)) => {
+                                j.fail(&level.src, e.into());
+                                levels.pop();
+                                continue;
+                            }
+                            None => {
+                                levels.pop();
+                                continue;
+                            }
+                        },
+                    };
+                    if taken.contains(&name_key(&item.dst)) {
+                        // Someone may have to be asked about that one, so it has to be there.
+                        busy.wait()
+                    }
+                    let done = (|| -> Result<bool, Error> {
+                        let Some(mut t) = prepare(&item, moving, &taken, &j)? else { return Ok(false) };
+                        let existing = fs::symlink_metadata(&t.dst).is_ok();
+                        if !way.far && (!existing || t.replace) && rename_near(&t.src, &t.dst, t.replace)? {
+                            if !t.top {
+                                j.expect(0, 1)
+                            }
+                            j.progress(&t.src, 0, 1);
+                            completed(t, &j, true);
+                            return Ok(true);
+                        }
+                        if t.is_dir && !t.link {
+                            if !existing {
+                                fs::create_dir(&t.dst)?
+                            }
+                            let meta = fs::symlink_metadata(&t.src)?;
+                            if surrogate(&t.src, &meta)? || surrogate(&t.dst, &fs::symlink_metadata(&t.dst)?)? {
+                                return Err(Error::Denied);
+                            }
+                            let entries = fs::read_dir(&t.src);
+                            folders.push(Folder {
+                                src: t.src.clone(),
+                                dst: t.dst.clone(),
+                                meta,
+                                existing,
+                                merged: t.merged,
+                                top: t.top,
+                            });
+                            if !way.far && !merging {
+                                merging = true;
+                                j.counting(true)
+                            }
+                            match entries {
+                                Ok(entries) => levels.push(Level { entries, src: t.src, dst: t.dst, merged: existing }),
+                                Err(e) => j.fail(&t.src, e.into()),
+                            }
+                            return Ok(true);
+                        }
+                        if way.drive.fat && t.size > u32::MAX as u64 {
+                            return Err(Error::TooBig);
+                        }
+                        // Files that make up most of what is left on a drive are worth asking about
+                        // before they are half way there.
+                        if t.size >= 16 << 20 && free_space(parent(&t.dst)).is_some_and(|free| free < t.size) {
+                            return Err(Error::DiskFull);
+                        }
+                        taken.insert(name_key(&t.dst));
+                        t.network = way.drive.network;
+                        if !way.far {
+                            j.expect(t.size, u64::from(!t.top))
+                        }
+                        give(t);
+                        Ok(true)
+                    })();
+                    match done {
+                        Ok(true) => {}
+                        Ok(false) => lost(&item),
+                        Err(e) => {
+                            if j.retry(&item.src, e) {
+                                next = Some(item)
+                            } else {
+                                lost(&item)
+                            }
+                        }
+                    }
                 }
-                continue;
-            }
-            // The move ended halfway. These are the parts that did get there, each as a whole.
-            for e in fs::read_dir(&folder.dst).into_iter().flatten().flatten() {
-                let from = folder.src.join(e.file_name());
-                if matches!(fs::symlink_metadata(&from), Err(e) if e.kind() == io::ErrorKind::NotFound) {
-                    r.merged.push((plain(&from), plain(&e.path())))
+                if merging {
+                    j.counting(false);
+                    j.progress(source, 0, 1)
                 }
+            }
+            drop(tx)
+        });
+        over.store(true, Ordering::Relaxed)
+    });
+    // The dates of a folder change with everything that is put into it, and only an empty one can
+    // go, so this has to wait until the files are through.
+    let mut kept = if moving && !folders.is_empty() { j.kept() } else { HashSet::new() };
+    let stopped = j.stop.load(Ordering::Relaxed);
+    for folder in folders.into_iter().rev() {
+        if !folder.existing {
+            if let Err(e) = folder_info(&folder) {
+                j.fail(&folder.dst, e)
+            }
+        }
+        let from = plain(&folder.src);
+        // Only works on empty ones, so everything that is still in there stays.
+        let gone = !moving
+            || if stopped || kept.contains(&from) {
+                dispose_empty(&folder.src)
+            } else {
+                match dispose(&folder.src, true) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        j.fail(&folder.src, e);
+                        false
+                    }
+                }
+            };
+        if !gone {
+            keep(&mut kept, &from)
+        }
+        if folder.existing {
+            continue;
+        }
+        let mut r = lock(&j.report);
+        if gone {
+            let pair = (from, plain(&folder.dst));
+            if folder.top {
+                r.done.push(pair)
+            } else if folder.merged {
+                r.merged.push(pair)
+            }
+            continue;
+        }
+        // The move ended halfway. These are the parts that did get there, each as a whole.
+        for e in fs::read_dir(&folder.dst).into_iter().flatten().flatten() {
+            let from = folder.src.join(e.file_name());
+            if matches!(fs::symlink_metadata(&from), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                r.merged.push((plain(&from), plain(&e.path())))
             }
         }
     }
+    if pairs.len() > 1 {
+        // In the order they were asked for, not the one they were ready in.
+        let order: HashMap<PathBuf, usize> = pairs.iter().enumerate().map(|(i, p)| (plain(&p.0), i)).collect();
+        lock(&j.report).done.sort_by_cached_key(|(from, _)| order.get(from).copied().unwrap_or(usize::MAX))
+    }
     j.finish()
+}
+/// Stands for a name in a folder, however it is written.
+fn name_key(p: &Path) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    p.to_string_lossy().to_lowercase().hash(&mut h);
+    h.finish()
+}
+fn free_space(folder: &Path) -> Option<u64> {
+    let mut free = 0;
+    unsafe { GetDiskFreeSpaceExW(&wide(folder).ok()?, Some(&mut free), None, None).ok()? };
+    Some(free)
 }
 fn folder_info(f: &Folder) -> Result<(), Error> {
     let h = open_link(&f.dst, 0x100)?;
@@ -1327,6 +1573,8 @@ pub fn move_to(pairs: &[(PathBuf, PathBuf)], w: &dyn Watcher) -> Report {
 }
 fn into(sources: &[PathBuf], dest: &Path, moving: bool, w: &dyn Watcher) -> Report {
     let mut pairs = vec![];
+    let mut known = Known::default();
+    let sources = if moving { outermost(sources) } else { sources.iter().collect() };
     for source in sources {
         let Some(name) = source.file_name() else {
             return Report {
@@ -1335,9 +1583,10 @@ fn into(sources: &[PathBuf], dest: &Path, moving: bool, w: &dyn Watcher) -> Repo
             };
         };
         let mut dst = dest.join(name);
-        if real(dest)
+        if known
+            .real(dest)
             .ok()
-            .zip(real(parent(source)).ok())
+            .zip(known.real(parent(source)).ok())
             .is_some_and(|(a, b)| same(&a, &b))
         {
             if moving {
@@ -1355,84 +1604,116 @@ pub fn copy(sources: &[PathBuf], dest: &Path, w: &dyn Watcher) -> Report {
 pub fn move_into(sources: &[PathBuf], dest: &Path, w: &dyn Watcher) -> Report {
     into(sources, dest, true, w)
 }
+/// Deletes for good. Of a link only the link goes, not what it leads to.
 pub fn erase(paths: &[PathBuf], w: &dyn Watcher) -> Report {
     let j = Job::new(w);
-    for root in paths {
-        if !j.active() {
-            break;
-        }
-        if let Err(e) = safe_root(root) {
-            j.fail(root, e);
-            continue;
-        }
-        let mut folders = vec![];
-        let mut stack = vec![root.clone()];
-        let n = threads(root);
-        let (tx, rx) = sync_channel::<(PathBuf, bool, u64)>(n * 8);
-        let rx = Mutex::new(rx);
-        thread::scope(|scope| {
-            for _ in 0..n {
-                scope.spawn(|| loop {
-                    let Ok((p, dir, size)) = lock(&rx).recv() else {
-                        break;
-                    };
-                    while j.active() {
-                        match dispose(&p, dir) {
-                            Ok(()) => {
-                                j.progress(&p, size, 1);
-                                let mut r = lock(&j.report);
-                                r.files += 1;
-                                r.bytes += size;
-                                break;
-                            }
-                            Err(e) => {
-                                if !j.retry(&p, e) {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                });
+    let mut known = Known::default();
+    let mut hands = usize::MAX;
+    let mut roots = vec![];
+    for root in outermost(paths) {
+        match safe_root(root) {
+            Ok(()) => {
+                hands = hands.min(known.drive(parent(root)).1.hands);
+                roots.push(root)
             }
-            while let Some(p) = stack.pop() {
-                if !j.active() {
+            Err(e) => j.fail(root, e),
+        }
+    }
+    let mut folders: Vec<PathBuf> = vec![];
+    let (tx, rx) = sync_channel::<(PathBuf, bool, u64)>(64);
+    let rx = Mutex::new(rx);
+    let over = AtomicBool::new(false);
+    let work = || loop {
+        let Ok((p, is_dir, size)) = lock(&rx).recv() else { break };
+        while j.active() {
+            match dispose(&p, is_dir) {
+                Ok(()) => {
+                    j.progress(&p, size, 1);
+                    let mut r = lock(&j.report);
+                    r.files += 1;
+                    r.bytes += size;
                     break;
                 }
-                let result = (|| -> Result<(), Error> {
-                    let m = fs::symlink_metadata(&p)?;
-                    let dir = m.file_attributes() & 16 != 0;
-                    if dir && !surrogate(&p, &m)? {
-                        let entries = fs::read_dir(&p)?;
-                        folders.push(p.clone());
-                        for entry in entries {
-                            if !j.active() {
-                                break;
-                            }
-                            stack.push(entry?.path())
-                        }
-                    } else {
-                        j.count(m.len());
-                        let _ = tx.send((p.clone(), dir, m.len()));
-                    }
-                    Ok(())
-                })();
-                if let Err(e) = result {
-                    if j.retry(&p, e) {
-                        stack.push(p)
+                Err(e) => {
+                    if !j.retry(&p, e) {
+                        j.leave(size, 1);
+                        break;
                     }
                 }
             }
-            drop(tx);
-            lock(&j.state).0.counting = false;
+        }
+    };
+    j.counting(true);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let go_on = || !over.load(Ordering::Relaxed) && j.active();
+            for root in &roots {
+                add_up(root, &go_on, &mut |bytes, files| j.expect(bytes, files))
+            }
+            j.counting(false)
         });
-        for p in folders.into_iter().rev() {
-            while j.active() {
-                match dispose(&p, true) {
-                    Ok(()) => break,
-                    Err(e) => {
-                        if !j.retry(&p, e) {
-                            break;
+        thread::scope(|workers| {
+            let mut started = 0;
+            for root in &roots {
+                let mut levels: Vec<(PathBuf, fs::ReadDir)> = vec![];
+                let mut next = Some((root.to_path_buf(), None));
+                while j.active() {
+                    let (p, meta) = match (next.take(), levels.last_mut()) {
+                        (Some(i), _) => i,
+                        (None, None) => break,
+                        (None, Some((folder, entries))) => match entries.next() {
+                            Some(Ok(e)) => (e.path(), e.metadata().ok()),
+                            Some(Err(e)) => {
+                                j.fail(folder, e.into());
+                                levels.pop();
+                                continue;
+                            }
+                            None => {
+                                levels.pop();
+                                continue;
+                            }
+                        },
+                    };
+                    let done = (|| -> Result<(), Error> {
+                        let m = match meta {
+                            Some(m) => m,
+                            None => fs::symlink_metadata(&p)?,
+                        };
+                        let is_dir = m.file_attributes() & 16 != 0;
+                        if is_dir && !surrogate(&p, &m)? {
+                            levels.push((p.clone(), fs::read_dir(&p)?));
+                            folders.push(p.clone());
+                            return Ok(());
                         }
+                        if started < hands {
+                            started += 1;
+                            workers.spawn(work);
+                        }
+                        let _ = tx.send((p.clone(), is_dir, if is_dir { 0 } else { m.len() }));
+                        Ok(())
+                    })();
+                    if let Err(e) = done {
+                        if j.retry(&p, e) {
+                            next = Some((p, None))
+                        } else {
+                            add_up(&p, &|| j.active(), &mut |bytes, files| j.leave(bytes, files))
+                        }
+                    }
+                }
+            }
+            drop(tx)
+        });
+        over.store(true, Ordering::Relaxed)
+    });
+    let mut kept = j.kept();
+    for p in folders.into_iter().rev() {
+        // Why this one can't go was said about what is in it.
+        while !kept.contains(&plain(&p)) && j.active() {
+            match dispose(&p, true) {
+                Ok(()) => break,
+                Err(e) => {
+                    if !j.retry(&p, e) {
+                        keep(&mut kept, &plain(&p));
                     }
                 }
             }
@@ -1681,6 +1962,168 @@ mod tests {
             fs::remove_dir_all(&copies).unwrap()
         }
     }
+    /// Remembers what was said last about how far it is, and answers what it is told to.
+    struct Last(Answer, Mutex<(Progress, u32)>);
+    impl Last {
+        fn new(a: Answer) -> Self {
+            Last(a, Mutex::default())
+        }
+    }
+    impl Watcher for Last {
+        fn go_on(&self) -> bool {
+            true
+        }
+        fn progress(&self, p: Progress, _: &Path) {
+            assert!(p.bytes <= p.total_bytes && p.files <= p.total_files, "{p:?}");
+            lock(&self.1).0 = p
+        }
+        fn trouble(&self, _: &Path, _: &Error) -> Retry {
+            Retry::Skip
+        }
+        fn clash(&self, _: &Clash) -> Answer {
+            lock(&self.1).1 += 1;
+            self.0
+        }
+    }
+
+    #[test]
+    fn picked_files_and_folders_go_together() {
+        let d = Tmp::new();
+        let out = d.0.join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("1.txt"), "old").unwrap();
+        let mut picked = vec![];
+        for from in ["x", "y"] {
+            fs::create_dir_all(d.0.join(from).join("sub")).unwrap();
+            fs::write(d.0.join(from).join("sub/deep.txt"), from).unwrap();
+            for i in 0..200 {
+                let p = d.0.join(from).join(format!("{i}.txt"));
+                fs::write(&p, format!("{from}{i}")).unwrap();
+                picked.push(p)
+            }
+            picked.push(d.0.join(from).join("sub"))
+        }
+        // Both have the same names, so the second lot has to wait for the first and then ask.
+        let w = Last::new(Answer::KeepBoth);
+        let r = copy(&picked, &out, &w);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!((r.files, lock(&w.1).1), (402, 202));
+        let copies = all(&out);
+        assert_eq!((copies["7.txt"].as_str(), copies["7 (2).txt"].as_str()), ("x7", "y7"));
+        assert_eq!((copies["1.txt"].as_str(), copies["1 (2).txt"].as_str(), copies["1 (3).txt"].as_str()), ("old", "x1", "y1"));
+        assert_eq!((copies["sub\\deep.txt"].as_str(), copies["sub\\deep (2).txt"].as_str()), ("x", "y"));
+        let sources: Vec<&PathBuf> = r.done.iter().map(|d| &d.0).collect();
+        assert_eq!(sources, picked[..401].iter().collect::<Vec<_>>(), "in the order they were picked");
+        // Skipping all of them leaves nothing to do, and that is what it says.
+        let w = Last::new(Answer::Skip);
+        let r = copy(&picked, &out, &w);
+        assert_eq!((r.files, r.skipped, r.done.len()), (0, 402, 0));
+        let p = lock(&w.1).0;
+        assert_eq!((p.files, p.total_files, p.bytes, p.total_bytes, p.counting), (0, 0, 0, 0, false));
+        // A folder and something in it are one thing to move, and to delete.
+        let to = d.0.join("to");
+        fs::create_dir(&to).unwrap();
+        let w = Last::new(Answer::Stop);
+        let r = move_into(&[d.0.join("x"), d.0.join("x/3.txt"), d.0.join("x/sub/deep.txt")], &to, &w);
+        assert_eq!((r.failed.len(), r.done.len(), lock(&w.1).1), (0, 1, 0), "{r:?}");
+        assert!(to.join("x/3.txt").exists() && !to.join("3.txt").exists());
+        let r = erase(&[d.0.join("Y/3.txt"), d.0.join("y"), to.clone()], &W);
+        assert!(r.failed.is_empty() && !d.0.join("y").exists() && !to.exists(), "{r:?}");
+        assert_eq!(r.files, 402);
+    }
+
+    #[test]
+    fn a_new_name_is_not_given_twice() {
+        let d = Tmp::new();
+        let (a, b) = (d.0.join("a"), d.0.join("b"));
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::write(a.join("n.txt"), "one").unwrap();
+        fs::write(a.join("n (2).txt"), "two").unwrap();
+        fs::write(b.join("n.txt"), "old").unwrap();
+        // Whichever comes first, all three of them are there in the end.
+        for picked in [["n.txt", "n (2).txt"], ["n (2).txt", "n.txt"]] {
+            let out = d.0.join("out");
+            copy_to(&[(b.clone(), out.clone())], &W);
+            let r = copy(&picked.map(|p| a.join(p)), &out, &W);
+            assert!(r.failed.is_empty(), "{r:?}");
+            let mut there: Vec<String> = all(&out).into_values().collect();
+            there.sort();
+            assert_eq!(there, ["old", "one", "two"]);
+            fs::remove_dir_all(&out).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_folder_that_keeps_something_stays() {
+        let d = Tmp::new();
+        let (a, b) = (d.0.join("a"), d.0.join("b"));
+        for i in 0..40 {
+            fs::create_dir_all(a.join(format!("{i}/in"))).unwrap();
+            fs::write(a.join(format!("{i}/in/f.txt")), "new").unwrap();
+            fs::write(a.join(format!("{i}/g.txt")), "g").unwrap();
+            if i % 2 == 0 {
+                fs::create_dir_all(b.join(format!("{i}/in"))).unwrap();
+                fs::write(b.join(format!("{i}/in/f.txt")), "old").unwrap();
+            }
+        }
+        let start = Instant::now();
+        let w = Last::new(Answer::Skip);
+        let r = run(&[(a.clone(), b.clone())], true, true, &w);
+        assert!(r.failed.is_empty(), "only what was skipped is left, which nobody has to be told: {r:?}");
+        assert_eq!((r.files, r.skipped), (60, 20));
+        let p = lock(&w.1).0;
+        assert_eq!((p.files, p.total_files, p.counting), (60, 60, false));
+        let left: Vec<String> = all(&a).into_keys().filter(|k| k.ends_with(".txt")).collect();
+        assert!(left.len() == 20 && left.iter().all(|l| l.ends_with("f.txt")), "{left:?}");
+        assert!(!a.join("1").exists() && a.join("2/in").exists());
+        // Trying each of them again and again would take seconds.
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
+    /// Picking every file of a folder must be about as quick as copying the folder.
+    #[test]
+    #[ignore]
+    fn speed_of_many_picked() {
+        let d = Tmp::new();
+        let a = d.0.join("a");
+        fs::create_dir(&a).unwrap();
+        let picked: Vec<PathBuf> = (0..4000).map(|i| a.join(format!("{i}.bin"))).collect();
+        for p in &picked {
+            fs::write(p, [7; 4096]).unwrap()
+        }
+        for (name, moving, sources) in [("folder", false, vec![a.clone()]), ("files", false, picked.clone()), ("renamed", true, picked)] {
+            let out = d.0.join(name);
+            fs::create_dir(&out).unwrap();
+            let start = Instant::now();
+            let r = into(&sources, &out, moving, &W);
+            assert!(r.failed.is_empty() && r.files == 4000, "{r:?}");
+            println!("speed: {name} {:?}", start.elapsed())
+        }
+    }
+    /// Only touches the files it made itself.
+    #[test]
+    #[ignore]
+    fn speed_of_the_bin() {
+        let d = Tmp::new();
+        let picked: Vec<PathBuf> = (0..2000).map(|i| d.0.join(format!("Sift test {i}.txt"))).collect();
+        for p in &picked {
+            fs::write(p, "test").unwrap()
+        }
+        let start = Instant::now();
+        let (gone, failed) = bin::put(&picked, &W);
+        println!("speed: put {:?}", start.elapsed());
+        assert!(failed.is_empty() && gone.len() == 2000);
+        let start = Instant::now();
+        let back = bin::restore(&gone, &W);
+        println!("speed: restore {:?}", start.elapsed());
+        assert!(back.iter().all(|b| b.1.is_ok()) && picked.iter().all(|p| p.exists()));
+        let (gone, _) = bin::put(&picked, &W);
+        let start = Instant::now();
+        let failed = bin::purge(&gone, &W);
+        println!("speed: purge {:?}", start.elapsed());
+        assert!(failed.is_empty() && gone.iter().all(|g| !g.stored.exists()))
+    }
     #[test]
     fn tree() {
         let d = Tmp::new();
@@ -1880,7 +2323,7 @@ mod tests {
         let d = Tmp::new();
         let p = d.0.join("example.txt");
         fs::write(&p, "fixture").unwrap();
-        let (a, failed) = bin::put(std::slice::from_ref(&p));
+        let (a, failed) = bin::put(std::slice::from_ref(&p), &W);
         assert!(failed.is_empty(), "{failed:?}");
         assert!(!p.exists());
         assert_eq!(a.len(), 1);
@@ -1888,7 +2331,7 @@ mod tests {
         let restored = bin::restore(&a, &W);
         assert_eq!(restored[0].1.as_ref().unwrap(), &p);
         assert_eq!(fs::read(&p).unwrap(), b"fixture");
-        let (b, _) = bin::put(&[p]);
+        let (b, _) = bin::put(&[p], &W);
         assert!(bin::purge(&b, &W).is_empty());
         assert!(!b[0].stored.exists())
     }
