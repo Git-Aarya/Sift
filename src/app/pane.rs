@@ -12,6 +12,7 @@ use super::columns::Across;
 use super::flow::Flow;
 use super::place::Place;
 use super::run::path_key;
+use super::thumbs::contents;
 use crate::config::{Column, Config, Group, Mode, View};
 use crate::sys::fmt;
 use crate::sys::list::{Entry, Listing};
@@ -341,10 +342,12 @@ impl Pane {
         matches!(self.place, Place::Folder(_) | Place::Search { .. } | Place::Tag(_) | Place::Recent | Place::Twins(_))
     }
 
-    /// Gives rows the names that their files got. That shows at once, without reading anything again.
-    pub fn rows_renamed(&mut self, pairs: &[(PathBuf, PathBuf)]) {
+    /// Gives rows the names that their files got. That shows at once, without reading anything
+    /// again. Returns what stood for each file before, and what does now.
+    pub fn rows_renamed(&mut self, pairs: &[(PathBuf, PathBuf)]) -> Vec<(u64, u64)> {
+        let mut same = Vec::new();
         if !self.on_disk() || self.list.is_empty() {
-            return;
+            return same;
         }
         let new: FxMap<String, &PathBuf> = pairs.iter().map(|(from, to)| (path_key(from), to)).collect();
         let done: FxSet<String> = pairs.iter().map(|(_, to)| path_key(to)).collect();
@@ -360,7 +363,9 @@ impl Pane {
             let key = path_key(&old);
             let now = match new.get(&key) {
                 Some(to) if to.parent() == old.parent() => {
+                    let was = contents(&self.list, i);
                     self.list.rename(i, &to.file_name().unwrap_or_default().to_string_lossy());
+                    same.push((was, contents(&self.list, i)));
                     to.to_path_buf()
                 }
                 // Some lists show a new name before the file has it.
@@ -372,6 +377,7 @@ impl Pane {
             }
         }
         self.stay.sort_by_key(|s| s.0);
+        same
     }
 
     /// Puts a new listing in place. When it is the same folder read again, the selection, cursor

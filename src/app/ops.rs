@@ -9,7 +9,7 @@ use super::place::Place;
 use super::remote::Inner;
 use super::run::path_key;
 use super::undo::Change;
-use super::{App, Focus, Rename};
+use super::{thumbs, App, Focus, Rename};
 use crate::cmd::Cmd;
 use crate::helper::{Ask, Classic, Outcome, Role, Tell};
 use crate::sys::data::{self, Data};
@@ -498,27 +498,40 @@ impl App {
         let from = p.list.path(r.row);
         let to = from.with_file_name(&new);
         // The new name shows at once, and the folder is read again when it is done.
-        p.list.rename(r.row, &new);
-        let id = r.pane;
-        self.rename_paths(vec![(from, to)], Some(id));
+        self.rename_row(r.pane, r.row, &new);
+        self.rename_paths(vec![(from, to)], Some(r.pane));
+    }
+
+    /// Shows another name for a file before it has it. What is known about its contents stays.
+    pub fn rename_row(&mut self, pane: u32, row: usize, new: &str) {
+        let looked = self.looked_file();
+        let Some(p) = self.pane_by_id(pane).filter(|p| row < p.list.len()) else { return };
+        let was = thumbs::contents(&p.list, row);
+        p.list.rename(row, new);
+        let is = thumbs::contents(&p.list, row);
+        self.thumbs.renamed(&[(was, is)]);
+        self.look_renamed(looked);
     }
 
     pub fn rename_paths(&mut self, pairs: Vec<(PathBuf, PathBuf)>, pane: Option<u32>) {
-        let olds: Vec<PathBuf> = pairs.iter().map(|p| p.0.clone()).collect();
+        let (olds, news): (Vec<PathBuf>, Vec<PathBuf>) = pairs.iter().cloned().unzip();
         let what = format!("renaming {}", things(&olds));
+        self.names_to_come.extend(news.iter().cloned());
         self.work.run(
             move || fileops::rename_all(&pairs).map_err(|e| e.1).map(|_| pairs.clone()).map_err(|e| (e, pairs)),
-            move |app, r| match r {
-                Ok(pairs) => {
-                    let new: Vec<PathBuf> = pairs.iter().map(|p| p.1.clone()).collect();
-                    app.want_paths(&new);
-                    app.did(what, Change::Renamed(pairs));
-                }
-                Err((e, pairs)) => {
-                    if let Some(id) = pane {
-                        app.reload(id);
+            move |app, r| {
+                app.names_to_come.retain(|n| !news.contains(n));
+                match r {
+                    Ok(pairs) => {
+                        app.want_paths(&news);
+                        app.did(what, Change::Renamed(pairs));
                     }
-                    app.rename_failed(e, pairs);
+                    Err((e, pairs)) => {
+                        if let Some(id) = pane {
+                            app.reload(id);
+                        }
+                        app.rename_failed(e, pairs);
+                    }
                 }
             },
         );

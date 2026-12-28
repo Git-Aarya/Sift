@@ -13,7 +13,7 @@ use super::pane::Pane;
 use super::App;
 use crate::helper::{Ask, Role, Tell};
 use crate::sys::kind::Kind;
-use crate::sys::list::CLOUD_ONLY;
+use crate::sys::list::{Listing, CLOUD_ONLY};
 
 /// How much memory they may use together. What is on screen always stays.
 const ROOM: usize = 24 << 20;
@@ -26,6 +26,8 @@ const OUT: usize = 16;
 const SIZES: [u32; 10] = [24, 32, 48, 64, 96, 128, 192, 256, 384, 512];
 /// Seconds a new picture takes to fade in.
 const FADE: f64 = 0.14;
+/// Seconds between the attempts at a file that may only need a moment.
+pub const LATER: [f64; 6] = [0.3, 1.0, 3.0, 8.0, 20.0, 45.0];
 
 type Key = (u64, u32);
 
@@ -40,18 +42,23 @@ pub struct Thumbs {
     /// The helper crashed over one of these, so now they are made one by one to find out which.
     careful: bool,
     strikes: FxMap<Key, u8>,
+    /// When one that is on screen should be asked for again.
+    pub again: Option<f64>,
 }
 
 struct Thumb {
     state: State,
     /// The last frame that showed it.
     used: u32,
+    /// How often there was no picture yet.
+    tries: u8,
 }
 
 enum State {
     /// Asked for under this number.
     Coming(u32),
-    Missing,
+    /// There is none. Files that are still being written get another try.
+    Missing { again: Option<f64> },
     Here { art: Art, since: f64 },
 }
 
@@ -90,11 +97,18 @@ pub fn want(kind: Kind, ext: &[u8], large: bool, system: bool) -> Option<Want> {
     }
 }
 
+/// Stands for a file and what is in it, for as long as it has its name and nobody changes it.
+pub fn contents(l: &Listing, i: usize) -> u64 {
+    let e = &l.entries[i];
+    hash_of(&(l.dirs.get(e.dir as usize).map(|d| d.as_os_str().as_encoded_bytes()), l.name_bytes(i), e.modified, e.size))
+}
+
 impl Thumbs {
     /// Starts a frame.
     pub fn begin(&mut self) {
         self.frame = self.frame.wrapping_add(1);
         self.wishes.clear();
+        self.again = None;
     }
 
     /// The picture for a row at `px` pixels, and how far it has faded in. Remembers to ask for it
@@ -108,7 +122,7 @@ impl Thumbs {
         let file = match want {
             Want::TypeIcon if e.is_dir() => 0,
             Want::TypeIcon => hash_of(&p.list.ext(i).to_ascii_lowercase()),
-            _ => hash_of(&(p.list.dirs.get(e.dir as usize).map(|d| d.as_os_str().as_encoded_bytes()), p.list.name_bytes(i), e.modified, e.size)),
+            _ => contents(&p.list, i),
         };
         self.look(file, || p.list.path(i), want, px, now)
     }
@@ -127,7 +141,14 @@ impl Thumbs {
                 State::Here { art, since } => Some((art.clone(), ((now - since) / FADE).clamp(0.0, 1.0) as f32)),
                 // Better slightly blurred than gone for a moment.
                 State::Coming(_) => self.other(key),
-                State::Missing => None,
+                State::Missing { again } => {
+                    match *again {
+                        Some(at) if at <= now => self.wishes.push(Wish { key, path: path(), icon: want != Want::Thumb }),
+                        Some(at) => self.again = Some(self.again.map_or(at, |a| a.min(at))),
+                        None => {}
+                    }
+                    None
+                }
             };
         }
         self.wishes.push(Wish { key, path: path(), icon: want != Want::Thumb });
@@ -145,9 +166,35 @@ impl Thumbs {
         }
     }
 
-    fn put(&mut self, key: Key, img: Option<Bitmap>, now: f64) {
+    /// Files that have other names now still look the same. Takes what stood for each before and
+    /// what stands for it now.
+    pub fn renamed(&mut self, files: &[(u64, u64)]) {
+        let mut found = Vec::new();
+        for (was, is) in files {
+            for want in [Want::Icon, Want::Thumb] {
+                let of = |file: u64| hash_of(&(file, want as u8));
+                found.extend(SIZES.iter().filter_map(|&s| match &self.all.get(&(of(*was), s))?.state {
+                    State::Here { art, since } => Some(((of(*is), s), art.clone(), *since)),
+                    _ => None,
+                }));
+            }
+        }
+        // Only now, because names can be traded.
+        for (key, art, since) in found {
+            self.remove(key);
+            self.bytes += art.img.bytes();
+            self.all.insert(key, Thumb { state: State::Here { art, since }, used: self.frame, tries: 0 });
+        }
+        if self.bytes > ROOM {
+            self.make_room(ROOM / 4 * 3, MOST / 4 * 3);
+        }
+    }
+
+    /// Takes in what came for a request. With `later` a missing one is asked for again.
+    fn put(&mut self, key: Key, img: Option<Bitmap>, later: bool, now: f64) {
         self.out = self.out.saturating_sub(1);
         self.strikes.remove(&key);
+        let mut tries = self.all.get(&key).map_or(0, |t| t.tries);
         let state = match img {
             Some(b) => {
                 self.bytes += b.bytes();
@@ -155,10 +202,14 @@ impl Thumbs {
                 let solid = [0, w - 1, w * (h - 1), w * h - 1].iter().all(|&at| b.px[at] >> 24 > 250);
                 State::Here { art: Art { img: Arc::new(b), solid }, since: now }
             }
-            None => State::Missing,
+            None => {
+                let wait = LATER.get(tries as usize).filter(|_| later);
+                tries = tries.saturating_add(1);
+                State::Missing { again: wait.map(|w| now + w) }
+            }
         };
         self.remove(key);
-        self.all.insert(key, Thumb { state, used: self.frame });
+        self.all.insert(key, Thumb { state, used: self.frame, tries });
         if self.bytes > ROOM || self.all.len() > MOST {
             self.make_room(ROOM / 4 * 3, MOST / 4 * 3);
         }
@@ -203,11 +254,15 @@ impl App {
         let t = &mut self.thumbs;
         let room = if t.careful { 1 } else { OUT }.saturating_sub(t.out);
         let mut next = std::mem::take(&mut t.wishes);
+        // There is no file yet with a name that it is only just getting.
+        next.retain(|w| !self.names_to_come.contains(&w.path));
         next.truncate(room);
         for w in next {
-            if self.thumbs.all.contains_key(&w.key) {
-                continue;
-            }
+            let tries = match self.thumbs.all.get(&w.key) {
+                Some(Thumb { state: State::Missing { .. }, tries, .. }) => *tries,
+                Some(_) => continue,
+                None => 0,
+            };
             let (key, size) = (w.key, w.key.1);
             let ask = if w.icon { Ask::Icon { path: w.path, size, dir: false } } else { Ask::Thumb { path: w.path, size } };
             let id = self.ask(Role::Shell, ask, move |app, tell, blob| {
@@ -216,7 +271,7 @@ impl App {
             });
             let t = &mut self.thumbs;
             t.out += 1;
-            t.all.insert(key, Thumb { state: State::Coming(id), used: t.frame });
+            t.all.insert(key, Thumb { state: State::Coming(id), used: t.frame, tries });
         }
     }
 
@@ -226,15 +281,16 @@ impl App {
         match tell {
             Tell::Picture { w, h, .. } => {
                 let px = (w > 0 && blob.len() == w as usize * h as usize * 4).then(|| blob.chunks_exact(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect::<Vec<u32>>());
-                t.put(key, px.map(|px| Bitmap::new(w, h, px.into_boxed_slice())), now);
+                t.put(key, px.map(|px| Bitmap::new(w, h, px.into_boxed_slice())), false, now);
             }
+            Tell::NoPicture { later } => t.put(key, None, later, now),
             _ => {
                 // Every request that was out hears this, so one more try each, and one at a time.
                 t.careful = true;
                 let n = t.strikes.entry(key).or_default();
                 *n += 1;
                 if *n >= 2 {
-                    t.put(key, None, now);
+                    t.put(key, None, false, now);
                 } else {
                     t.out = t.out.saturating_sub(1);
                     t.all.remove(&key);
@@ -258,7 +314,7 @@ mod tests {
         // Each of these takes a megabyte.
         for i in 0..40u64 {
             t.begin();
-            t.put((i, 512), square(512), 0.0);
+            t.put((i, 512), square(512), false, 0.0);
             if let Some(first) = t.all.get_mut(&(0, 512)) {
                 first.used = t.frame;
             }
@@ -269,6 +325,41 @@ mod tests {
         assert!(!t.all.contains_key(&(1, 512)));
         t.trim();
         assert_eq!((t.all.len(), t.bytes), (2, 2 << 20));
+    }
+
+    #[test]
+    fn a_picture_stays_with_its_file() {
+        let (mut t, key) = (Thumbs::default(), |file: u64, size: u32| (hash_of(&(file, Want::Thumb as u8)), size));
+        t.put(key(1, 64), square(64), false, 0.0);
+        t.put(key(1, 512), square(512), false, 0.0);
+        t.put(key(2, 64), square(48), false, 0.0);
+        let side = |t: &mut Thumbs, file: u64| t.look(file, PathBuf::new, Want::Thumb, 64.0, 9.0).map(|a| (a.0.img.w, a.1));
+        t.renamed(&[(1, 2), (2, 1), (3, 4)]);
+        assert_eq!((side(&mut t, 1), side(&mut t, 2), side(&mut t, 4)), (Some((48, 1.0)), Some((64, 1.0)), None));
+        let used: usize = t.all.values().map(|v| if let State::Here { art, .. } = &v.state { art.img.bytes() } else { 0 }).sum();
+        assert_eq!(t.bytes, used);
+    }
+
+    #[test]
+    fn a_file_that_needs_a_moment_is_asked_for_again() {
+        let mut t = Thumbs::default();
+        let key = (hash_of(&(7u64, Want::Thumb as u8)), 64);
+        let mut now = 0.0;
+        for wait in LATER {
+            t.put(key, None, true, now);
+            t.begin();
+            assert!(t.look(7, PathBuf::new, Want::Thumb, 64.0, now + wait / 2.0).is_none() && t.wishes.is_empty());
+            assert_eq!(t.again, Some(now + wait), "the window wakes up for it");
+            now += wait;
+            t.begin();
+            t.look(7, PathBuf::new, Want::Thumb, 64.0, now);
+            assert_eq!((t.wishes.len(), t.again), (1, None));
+        }
+        // Some files just don't have one.
+        t.put(key, None, true, now);
+        t.begin();
+        t.look(7, PathBuf::new, Want::Thumb, 64.0, now + 999.0);
+        assert!(t.wishes.is_empty() && t.again.is_none());
     }
 
     #[test]

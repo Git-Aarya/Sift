@@ -261,6 +261,8 @@ pub struct App {
     leaving: bool,
     pub path: PathEdit,
     pub rename: Option<Rename>,
+    /// Names that lists show already, although their files are only just getting them.
+    pub names_to_come: Vec<PathBuf>,
     /// Paths that were cut, drawn faded until they are pasted.
     pub cut: FxSet<PathBuf>,
     /// The clipboard when there is no window, things copied out of an archive or account, and
@@ -383,6 +385,7 @@ impl App {
             leaving: false,
             path: PathEdit::default(),
             rename: None,
+            names_to_come: Vec::new(),
             cut: FxSet::default(),
             fake_clip: Data::Nothing,
             inner_clip: None,
@@ -751,14 +754,15 @@ impl App {
     /// When something is due next, on the app's own clock.
     pub fn next_due(&self) -> Option<f64> {
         let panes = self.tabs.iter().flat_map(Tab::lists).filter_map(|p| p.stale);
-        panes.chain(self.ui.wake).chain(self.save_at).chain(self.rest_at).chain(self.index.next).chain(self.keeper.next).chain(self.look.next_due()).min_by(f64::total_cmp)
+        let looks = self.look.next_due().into_iter().chain(self.thumbs.again);
+        panes.chain(self.ui.wake).chain(self.save_at).chain(self.rest_at).chain(self.index.next).chain(self.keeper.next).chain(looks).min_by(f64::total_cmp)
     }
 
     /// Goes on with what is due while the window can't be seen.
     pub fn unseen(&mut self, now: f64) {
         self.ui.now = now;
         // Nothing moves on a screen that isn't there. Drawing again starts these anew.
-        (self.ui.moving, self.ui.wake) = (false, None);
+        (self.ui.moving, self.ui.wake, self.thumbs.again) = (false, None, None);
         self.tick(now);
     }
 

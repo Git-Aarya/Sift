@@ -168,7 +168,8 @@ impl App {
             let v = v.clone();
             self.follow(&v);
             if matches!(change, Change::Renamed(_)) {
-                self.tabs.iter_mut().flat_map(super::Tab::lists_mut).for_each(|p| p.rows_renamed(&v));
+                let same: Vec<(u64, u64)> = self.tabs.iter_mut().flat_map(super::Tab::lists_mut).flat_map(|p| p.rows_renamed(&v)).collect();
+                self.thumbs.renamed(&same);
             }
         }
         let (id, mut files) = (self.id(), change.files());
