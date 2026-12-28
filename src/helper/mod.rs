@@ -11,11 +11,13 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 
+use convert::{How, Sheet};
 use fileops::bin::Binned;
 use fileops::{Answer, Clash, Progress, Retry};
 use gfx::FxMap;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use syntax::markdown::Block;
 
 use crate::app::work::spawn;
 use crate::app::App;
@@ -91,6 +93,9 @@ pub enum Ask {
     Look { path: PathBuf, w: u32, h: u32, page: u32 },
     /// Properties such as length, dimensions and camera.
     Facts { path: PathBuf },
+    /// What a file says: text, formatted text or tables. `name` is what it is called, as the file
+    /// itself may be a copy. With `from`, only what comes after that many bytes.
+    Read { path: PathBuf, name: String, how: How, from: Option<u64>, end: bool },
 
     // Things Windows does.
     Open { paths: Vec<PathBuf>, verb: String, args: String, dir: Option<PathBuf> },
@@ -147,6 +152,7 @@ pub enum Tell {
     /// Pixels follow as the blob. Nothing when there is no picture.
     Picture { w: u32, h: u32, pages: u32 },
     Facts(Vec<(String, String)>),
+    Read(Reading),
     Handlers(Vec<Handler>),
     /// The command someone chose in Windows' own menu that only this app can do.
     Verb(String),
@@ -154,6 +160,31 @@ pub enum Tell {
     Windows { state: integrate::State, wrong: Option<String> },
     /// The helper is gone, and with it the job.
     Gone,
+}
+
+/// What is in a file, for someone who only looks at it.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Reading {
+    pub words: Words,
+    /// How large the file is, and which part of it this is.
+    pub size: u64,
+    pub from: u64,
+    pub to: u64,
+    /// The other way it can be shown.
+    pub other: Option<How>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum Words {
+    /// The blob starts with this many bytes of text. What its parts are comes after them.
+    Text { lang: Option<String>, len: usize },
+    Page(Vec<Block>),
+    Table(Vec<Sheet>),
+    /// Nothing anyone could read.
+    Nothing,
+    /// The file was started over, so what was read before is out of date.
+    Over,
+    Wrong(String),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

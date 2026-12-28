@@ -1,10 +1,10 @@
 //! The helper that talks to Windows' shell. Icons, previews, menus and "open" all run code that
 //! other programs installed, so none of it runs inside the window.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,10 @@ use windows::Win32::UI::Shell::PropertiesSystem::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{read, Ask, Classic, Failure, Handler, Out, Outcome, Tell, Wish};
+use convert::{Control, How, Said};
+
+use super::{read, Ask, Classic, Failure, Handler, Out, Outcome, Reading, Tell, Wish, Words};
+use crate::app::source::pack;
 
 type Res<T> = windows::core::Result<T>;
 
@@ -49,11 +52,31 @@ pub fn run() {
     let out = Arc::new(Out::new());
     let queue: Arc<Queue> = Arc::default();
     let open = Arc::new(AtomicUsize::new(0));
+    // Files that are being read, and the switch that ends each.
+    let reading: Arc<Mutex<HashMap<u32, Arc<AtomicBool>>>> = Arc::default();
     let mut painters = 0;
     let mut input = io::stdin().lock();
     while let Ok((id, ask, _)) = read::<Ask>(&mut input) {
         match ask {
-            Ask::Stop => queue.list.lock().unwrap().retain(|q| q.0 != id),
+            Ask::Stop => {
+                queue.list.lock().unwrap().retain(|q| q.0 != id);
+                if let Some(s) = reading.lock().unwrap().get(&id) {
+                    s.store(true, Ordering::Relaxed);
+                }
+            }
+            Ask::Read { path, name, how, from, end } => {
+                let (out, reading, stop) = (out.clone(), reading.clone(), Arc::new(AtomicBool::new(false)));
+                reading.lock().unwrap().insert(id, stop.clone());
+                std::thread::spawn(move || {
+                    let made = std::panic::catch_unwind(|| look_into(&path, &name, how, from, end, &stop));
+                    reading.lock().unwrap().remove(&id);
+                    if !stop.load(Ordering::Relaxed) {
+                        let nothing = || (Reading { words: Words::Nothing, size: 0, from: 0, to: 0, other: None }, Vec::new());
+                        let (r, blob) = made.unwrap_or_else(|_| nothing());
+                        out.say_with(id, &Tell::Read(r), &blob);
+                    }
+                });
+            }
             // On a thread of its own, so it never waits behind a folder full of thumbnails.
             Ask::Look { path, w, h, page } => {
                 let out = out.clone();
@@ -135,6 +158,31 @@ unsafe fn allow_dark_menus() {
         let f: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
         f(1);
     }
+}
+
+/// What a file says, ready to be sent to the window.
+fn look_into(path: &Path, name: &str, how: How, from: Option<u64>, end: bool, stop: &AtomicBool) -> (Reading, Vec<u8>) {
+    let c = Control { cancel: stop, progress: &|_| {} };
+    let p = match convert::peek(path, name, how, from, end, &c) {
+        Ok(p) => p,
+        Err(e) => {
+            let words = if matches!(e, convert::Error::Cancelled) { Words::Over } else { Words::Wrong(e.to_string()) };
+            return (Reading { words, size: 0, from: 0, to: 0, other: None }, Vec::new());
+        }
+    };
+    let mut blob = Vec::new();
+    let words = match p.said {
+        Said::Text(t) => {
+            let words = Words::Text { lang: t.lang.map(Into::into), len: t.text.len() };
+            blob = t.text.into_bytes();
+            blob.extend(pack(&t.parts));
+            words
+        }
+        Said::Page(b) => Words::Page(b),
+        Said::Table(t) => Words::Table(t),
+        Said::Nothing => Words::Nothing,
+    };
+    (Reading { words, size: p.size, from: p.from, to: p.to, other: p.other }, blob)
 }
 
 fn paint(q: &Queue, out: &Out) {
