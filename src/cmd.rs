@@ -121,7 +121,7 @@ commands! {
     ShelfCopy, "Copy the shelf here", g::COPY, "Alt+Shift+B", "collected basket everything";
     ShelfZip, "Compress the shelf", g::ZIP, "", "collected basket zip archive";
     ShelfClear, "Empty the shelf", g::BROOM, "", "collected basket clear";
-    Tidy, "Tidy up this folder\u{2026}", g::BROOM, "", "organise organize sort clean by type date";
+    Tidy, "Tidy up this folder\u{2026}", g::BROOM, "Ctrl+Shift+Y", "organise organize sort clean by type date rules automatic downloads";
     Duplicates, "Find duplicates here", g::STACK, "", "same identical copies";
     Space, "See what's taking up space", g::CHART, "Ctrl+U", "disk usage size treemap analyse storage";
     CopyTo, "Copy to\u{2026}", g::COPY, "Ctrl+Shift+M", "send folder choose destination";
