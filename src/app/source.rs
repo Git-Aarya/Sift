@@ -123,7 +123,8 @@ impl Source {
         self.parts.extend(parts.iter().map(|p| (base + p.0, p.1)));
         if self.text.len() > MOST {
             let half = self.text.len() - MOST / 2;
-            let at = self.text.as_bytes()[half..].iter().position(|b| *b == b'\n').map_or(self.text.len(), |i| half + i + 1);
+            let at = self.text.as_bytes()[half..].iter().position(|b| *b == b'\n')
+                .map(|i| half + i + 1).filter(|&i| i < self.text.len()).unwrap_or_else(|| self.text.ceil_char_boundary(half));
             self.text.drain(..at);
             let at = at as u32;
             self.parts.retain_mut(|p| {
@@ -143,7 +144,7 @@ impl Source {
         for (n, l) in self.text.split('\n').take(self.lines.max(1)).enumerate() {
             let n = n as u32;
             rows.push((at, n));
-            if let Some(most) = fits.filter(|&m| l.len() > m) {
+            if let Some(most) = fits.filter(|&m| l.len() > m || l.contains('\t')) {
                 let (mut from, mut column, mut gap) = (0, 0, None);
                 for (i, c) in l.char_indices() {
                     if column + step(c, column) > most && i > from {
@@ -345,6 +346,20 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tabs_wrap_short_lines() {
+        let mut s = plain("\t\t\t\tX");
+        s.lay(Some(12));
+        assert_eq!(s.rows.len(), 2);
+    }
+
+    #[test]
+    fn long_log_keeps_tail() {
+        let mut s = plain("");
+        s.add(&("界".repeat(MOST / 3) + "end"), &[]);
+        assert!(s.text.ends_with("end") && s.text.len() <= MOST);
+    }
 
     fn plain(text: &str) -> Source {
         Source::new(text.into(), vec![(text.len() as u32, Token::Plain)], None)
