@@ -79,6 +79,9 @@ pub struct Past {
     pub what: String,
     pub change: Change,
     id: u32,
+    /// Folders that were made for it, the outer ones first. They go again with an undo, as long as
+    /// nothing else is in them.
+    made: Vec<PathBuf>,
     /// When it was done, and what the files were like right after. Those come a moment later, and
     /// only for so many files.
     at: u64,
@@ -133,6 +136,16 @@ impl App {
         }
     }
 
+    /// The same for a change that needed new folders.
+    pub fn did_making(&mut self, what: impl Into<String>, change: Change, made: Vec<PathBuf>) {
+        if change.len() > 0 {
+            self.did(what, change);
+            if let Some(p) = self.undo.last_mut() {
+                p.made = made;
+            }
+        }
+    }
+
     /// Takes down a change, and what its files are like now.
     fn past(&mut self, what: String, change: Change) -> Past {
         if let Change::Moved(v) | Change::Renamed(v) = &change {
@@ -151,7 +164,7 @@ impl App {
                 },
             );
         }
-        Past { what, change, id, at: fileops::now(), marks: Vec::new() }
+        Past { what, change, id, made: Vec::new(), at: fileops::now(), marks: Vec::new() }
     }
 
     pub fn undo_label(&self) -> Option<String> {
@@ -172,15 +185,27 @@ impl App {
         }
     }
 
-    fn reverted(&mut self, what: String, change: Change, redo: bool) {
+    fn reverted(&mut self, what: String, change: Change, made: Vec<PathBuf>, redo: bool) {
         if change.len() == 0 {
             return;
         }
         self.touch(&change.dirs());
         self.want_paths(&change.files());
         self.toast(if redo { glyph::REDO } else { glyph::UNDO }, format!("{} {what}", if redo { "Did again:" } else { "Undid" }));
-        let past = self.past(what, change);
+        let past = Past { made, ..self.past(what, change) };
         self.put_back(past, !redo);
+    }
+
+    /// Removes folders that a change needed, unless there is something in them.
+    pub fn take_folders(&mut self, made: &[PathBuf]) {
+        if made.is_empty() {
+            return;
+        }
+        let made = made.to_vec();
+        self.work.run(
+            move || made.iter().rev().filter(|d| std::fs::remove_dir(d).is_ok()).filter_map(|d| d.parent().map(Path::to_path_buf)).collect::<Vec<_>>(),
+            |app, dirs| app.touch(&dirs),
+        );
     }
 
     /// Puts something on one of the two lists, so that it is what comes next there.
@@ -195,7 +220,7 @@ impl App {
     /// Looks at the files first.
     fn revert(&mut self, p: Past, redo: bool) {
         if matches!(p.change, Change::Gone(_)) {
-            return self.revert_now(p.what, p.change, redo);
+            return self.revert_now(p.what, p.change, p.made, redo);
         }
         self.work.run(
             move || {
@@ -217,7 +242,7 @@ impl App {
         if left.len() == 0 {
             return;
         }
-        let Some((first, inside)) = s.changed.first() else { return self.revert_now(p.what, left, redo) };
+        let Some((first, inside)) = s.changed.first() else { return self.revert_now(p.what, left, p.made, redo) };
         let place = files.get(*first).cloned().unwrap_or_default();
         let name = if *inside == place { format!("\u{201c}{}\u{201d}", name_of(&place)) } else { format!("\u{201c}{}\u{201d} in \u{201c}{}\u{201d}", name_of(inside), name_of(&place)) };
         let text = match s.changed.len() {
@@ -232,14 +257,14 @@ impl App {
         let what = p.what.clone();
         if others.len() > 0 {
             let what = what.clone();
-            d = d.other("Only the others", move |app| app.revert_now(what.clone(), others.clone(), redo));
+            d = d.other("Only the others", move |app| app.revert_now(what.clone(), others.clone(), Vec::new(), redo));
         }
         // Nothing has happened yet, so it is still there to be undone.
         d = d.dismissed(move |app| app.put_back(p.clone(), redo));
-        self.queue_dialog(d.ok("Move to the Recycle Bin", move |app| app.revert_now(what.clone(), left.clone(), redo)));
+        self.queue_dialog(d.ok("Move to the Recycle Bin", move |app| app.revert_now(what.clone(), left.clone(), Vec::new(), redo)));
     }
 
-    fn revert_now(&mut self, what: String, change: Change, redo: bool) {
+    fn revert_now(&mut self, what: String, change: Change, made: Vec<PathBuf>, redo: bool) {
         let say = if redo { "Doing it again" } else { "Undoing" };
         match change {
             Change::New(paths) => {
@@ -253,26 +278,29 @@ impl App {
                         return;
                     }
                     app.say_failures("Some of it couldn't be undone", &o);
-                    app.reverted(what, Change::Gone(o.binned), redo);
+                    app.reverted(what, Change::Gone(o.binned), made, redo);
                 });
             }
             Change::Gone(items) => {
                 self.start(say, glyph::UNDO, Ask::Restore(items), move |app, o: Outcome| {
                     app.say_failures("Some of it couldn't be brought back", &o);
-                    app.reverted(what, Change::New(o.done.into_iter().map(|d| d.1).collect()), redo);
+                    app.reverted(what, Change::New(o.done.into_iter().map(|d| d.1).collect()), made, redo);
                 });
             }
             Change::Moved(pairs) => {
                 let back: Vec<(PathBuf, PathBuf)> = pairs.into_iter().map(|(a, b)| (b, a)).collect();
                 self.start(say, glyph::UNDO, Ask::MovePairs(back), move |app, o: Outcome| {
                     app.say_failures("Some of it couldn't be moved back", &o);
-                    app.reverted(what, Change::Moved(o.done.into_iter().chain(o.merged).collect()), redo);
+                    if !redo {
+                        app.take_folders(&made);
+                    }
+                    app.reverted(what, Change::Moved(o.done.into_iter().chain(o.merged).collect()), made, redo);
                 });
             }
             Change::Renamed(pairs) => {
                 let back: Vec<(PathBuf, PathBuf)> = pairs.into_iter().map(|(a, b)| (b, a)).collect();
                 self.rename_job(say.into(), vec![back], move |app, mut done, wrong| match (done.pop(), wrong) {
-                    (Some(back), _) => app.reverted(what, Change::Renamed(back), redo),
+                    (Some(back), _) => app.reverted(what, Change::Renamed(back), made, redo),
                     (_, Some((e, pairs))) => {
                         // It can be tried again, for example when the program that has a file open is closed.
                         let past = app.past(what, Change::Renamed(pairs.into_iter().map(|(a, b)| (b, a)).collect()));
@@ -370,7 +398,7 @@ mod tests {
         }
         let all: Vec<PathBuf> = ["same.txt", "edited.txt", "replaced.txt", "deleted.txt", "a", "b", "c"].iter().map(|n| f(n)).collect();
         let marks: Vec<Option<Mark>> = all.iter().map(|p| Mark::of(p).ok()).collect();
-        let mut p = Past { what: "copying".into(), change: Change::New(all.clone()), id: 1, at: fileops::now(), marks };
+        let mut p = Past { what: "copying".into(), change: Change::New(all.clone()), id: 1, at: fileops::now(), marks, made: Vec::new() };
         assert_eq!(since(&p), Since::default());
 
         std::thread::sleep(std::time::Duration::from_millis(40));
