@@ -241,11 +241,20 @@ fn steps(a: &str, t: &Tools) -> Vec<Step> {
     out
 }
 
+/// What writes a file of the same type once more, only smaller.
+fn again(a: &str) -> Option<Engine> {
+    match a {
+        "jpg" | "png" => Some(Engine::Image),
+        "mp4" => Some(Engine::Media),
+        _ => None,
+    }
+}
+
 /// The cheapest way from one type to another, in at most three steps.
 pub fn route(from: &str, to: &str, t: &Tools) -> Option<Vec<Step>> {
     let to = *wanted(from, t).iter().find(|w| **w == to)?;
     if from == to {
-        return None;
+        return again(to).map(|engine| vec![Step { to, engine, cost: 1 }]);
     }
     let mut best: Option<(u32, Vec<Step>)> = None;
     search(from, to, t, 0, &mut Vec::new(), &mut best);
@@ -277,8 +286,9 @@ pub fn targets(exts: &[&str], t: &Tools) -> Vec<Target> {
     let mut out = Vec::new();
     for &to in wanted(first, t) {
         // A type that is already the right one doesn't stop the others.
-        let routes: Vec<_> = from.iter().filter(|f| f.as_str() != to).map(|f| route(f, to, t)).collect();
-        if routes.is_empty() || routes.iter().any(Option::is_none) {
+        let same = from.iter().all(|f| f == to);
+        let routes: Vec<_> = from.iter().filter(|f| same || f.as_str() != to).map(|f| route(f, to, t)).collect();
+        if routes.iter().any(Option::is_none) {
             continue;
         }
         let with = routes.iter().flatten().flatten().find_map(|s| match s.engine {
@@ -294,7 +304,8 @@ pub fn targets(exts: &[&str], t: &Tools) -> Vec<Target> {
             ext: to,
             label: LABELS.iter().find(|l| l.0 == to).map_or(to, |l| l.1),
             with,
-            common: out.len() < 3,
+            common: !same && out.iter().filter(|t: &&Target| t.common).count() < 3,
+            again: same,
             has_quality: matches!(to, "jpg" | "webp" | "mp3" | "m4a" | "ogg" | "opus" | "mp4" | "wmv" | "webm" | "mkv"),
         });
     }

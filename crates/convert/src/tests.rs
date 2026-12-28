@@ -100,6 +100,78 @@ fn pictures() {
     assert!(!fs::read_dir(&d.0).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".converting")), "cleans up");
 }
 
+/// A JPEG from a phone: a camera, a place, a comment and a film behind it.
+fn from_phone(d: &Dir) -> PathBuf {
+    let p = picture(d, "photo.jpg", 400, 300);
+    let mut b = fs::read(&p).unwrap();
+    let block = |kind: u8, data: &[u8]| [&[0xff, kind][..], &(data.len() as u16 + 2).to_be_bytes(), data].concat();
+    let mut exif = bare::upright(1)[4..].to_vec();
+    exif.extend(b"SECRET PLACE");
+    let extra = [block(0xe1, &exif), block(0xe1, b"http://ns.adobe.com/xap/1.0/\0SECRET"), block(0xed, b"Photoshop 3.0\0SECRET"), block(0xfe, b"SECRET"), block(0xe2, b"ICC_PROFILE\0\x01\x01mine")].concat();
+    b.splice(2..2, extra);
+    b.extend(b"\0\0\0\x18ftypmp42 SECRET film");
+    fs::write(&p, b).unwrap();
+    p
+}
+
+#[test]
+fn the_same_type_again() {
+    let d = Dir::new("again");
+    let photo = from_phone(&d);
+    let old = fs::read(&photo).unwrap();
+    let says = |b: &[u8], w: &str| b.windows(w.len()).any(|x| x == w.as_bytes());
+    let make = |p: &Path, o: Options| {
+        let made = quiet(|c| convert(p, p.extension().unwrap().to_str().unwrap(), &d.0, &o, tools(), c)).unwrap();
+        let b = fs::read(&made[0]).unwrap();
+        let l = look(&made[0], 5000, 5000, 0).unwrap();
+        assert!(near(halves(&l).0, [0, 0, 255, 255]), "{:?}", halves(&l));
+        (made[0].file_name().unwrap().to_string_lossy().into_owned(), b, (l.w, l.h))
+    };
+    // Smaller, with everything it says or without.
+    let (name, b, size) = make(&photo, Options { quality: Quality::Small, max_side: Some(200), strip_metadata: false });
+    assert_eq!((name.as_str(), size), ("photo - 200px.jpg", (200, 150)));
+    assert!(says(&b, "SECRET PLACE") && b.len() < old.len());
+    let (_, b, _) = make(&photo, Options { quality: Quality::Small, max_side: Some(200), strip_metadata: true });
+    assert!(!says(&b, "SECRET"));
+    // Without its details, and otherwise exactly the same.
+    let (name, b, size) = make(&photo, Options { quality: Quality::Best, max_side: None, strip_metadata: true });
+    assert_eq!((name.as_str(), size), ("photo - copy.jpg", (400, 300)));
+    assert!(!says(&b, "SECRET") && says(&b, "ICC_PROFILE") && b.ends_with(&[0xff, 0xd9]));
+    let scan = |b: &[u8]| b.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+    assert!(old[scan(&old)..].starts_with(&b[scan(&b)..]));
+    // One that was turned stays that way.
+    quiet(|c| rotate(&photo, 1, c)).unwrap();
+    let turned = look(&make_bare(&photo, &d), 5000, 5000, 0).unwrap();
+    assert_eq!((turned.w, turned.h), (300, 400));
+    // Writing it again must not make it larger.
+    let tiny = d.0.join("tiny.jpg");
+    images::write(&tiny, "jpg", images::Pixels { w: 64, h: 64, data: [0, 0, 255, 255].repeat(64 * 64) }, Quality::Small).unwrap();
+    assert!(make(&tiny, Options::default()).1.len() as u64 <= fs::metadata(&tiny).unwrap().len());
+    // Drawings and screenshots.
+    let png = picture(&d, "shot.png", 300, 200);
+    let mut b = fs::read(&png).unwrap();
+    b.splice(33..33, [&12u32.to_be_bytes()[..], b"tEXtAuthor\0SECRE", &[0; 4]].concat().iter().copied().chain([]));
+    let len = b.len();
+    fs::write(&png, &b).unwrap();
+    let (name, b, size) = make(&png, Options { strip_metadata: true, ..Default::default() });
+    assert_eq!((name.as_str(), size, b.len()), ("shot - copy.png", (300, 200), len - 24));
+    let (name, _, size) = make(&png, Options { max_side: Some(150), ..Default::default() });
+    assert_eq!((name.as_str(), size), ("shot - 150px.png", (150, 100)));
+    assert_eq!(make(&png, Options { max_side: Some(1920), ..Default::default() }).0, "shot - copy (2).png");
+    // What is only half there isn't taken apart.
+    assert!(bare::jpeg(&old[..old.len() / 2], 1).is_none() && bare::png(&b[..b.len() - 5]).is_none());
+    for n in 0..64 {
+        let mut b = old.clone();
+        b[2 + n * 7] ^= 0xff;
+        let _ = bare::jpeg(&b, 1);
+    }
+    assert!(is_already(Path::new("a.JPEG"), "jpg") && !is_already(Path::new("a.png"), "jpg") && !is_already(Path::new("a"), "jpg"));
+}
+fn make_bare(p: &Path, d: &Dir) -> PathBuf {
+    let o = Options { quality: Quality::Best, max_side: None, strip_metadata: true };
+    quiet(|c| convert(p, "jpg", &d.0, &o, tools(), c)).unwrap().remove(0)
+}
+
 #[test]
 fn turning() {
     for name in ["a.jpg", "a.png"] {
@@ -304,6 +376,11 @@ fn sound_and_video() {
     if let Err(e) = made {
         return println!("skipped: this PC can't encode video ({e})");
     }
+    let small = one(&mp4, "mp4");
+    assert_eq!(small.file_name().unwrap(), "film - smaller.mp4");
+    let half = quiet(|c| convert(&mp4, "mp4", &d.0, &Options { max_side: Some(160), ..Default::default() }, tools(), c)).unwrap();
+    assert_eq!((half[0].file_name().unwrap().to_str().unwrap(), media::longest(&half[0])), ("film - 160px.mp4", Some(160)));
+    assert!((0.7..1.4).contains(&media::length(&small).unwrap()));
     let wmv = one(&mp4, "wmv");
     assert!((0.7..1.4).contains(&media::length(&wmv).unwrap()));
     let gif = one(&mp4, "gif");
@@ -347,7 +424,9 @@ fn stopping() {
 fn offers() {
     let all = Tools { word: true, excel: true, powerpoint: true, edge: Some("e".into()), webp: true, heic: true, ..Default::default() };
     let names = |exts: &[&str], t: &Tools| targets(exts, t).iter().map(|t| t.ext).collect::<Vec<_>>();
-    assert_eq!(names(&["JPEG"], &all), ["png", "pdf", "ico", "gif", "bmp", "tiff"]);
+    assert_eq!(names(&["JPEG"], &all), ["jpg", "png", "pdf", "ico", "gif", "bmp", "tiff"]);
+    let same = |exts: &[&str]| targets(exts, &all).iter().filter(|t| t.again && !t.common).map(|t| t.ext).collect::<Vec<_>>();
+    assert_eq!((same(&["JPEG", "jpg"]), same(&["png", "jpg"]), same(&["mp4"]), same(&["pdf"])), (vec!["jpg"], vec![], vec!["mp4"], vec![]));
     assert_eq!(names(&["docx"], &all)[..2], ["pdf", "txt"]);
     assert_eq!(names(&["docx"], &Tools::default()), ["txt", "html", "md"], "even without Word");
     assert_eq!(names(&["png", "heic"], &all)[..2], ["jpg", "png"], "a type that's already right doesn't stop the others");

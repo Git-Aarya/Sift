@@ -13,6 +13,7 @@ use windows::core::HSTRING;
 use windows::Win32::Storage::FileSystem::MoveFileW;
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 
+mod bare;
 mod canvas;
 mod data;
 mod docx;
@@ -105,6 +106,8 @@ pub struct Target {
     pub common: bool,
     /// Whether [`Options::quality`] changes anything.
     pub has_quality: bool,
+    /// What all of them are already. They only get smaller, or lose their details.
+    pub again: bool,
 }
 
 /// What this PC can convert with. Looking only reads the registry and checks a few paths.
@@ -230,6 +233,11 @@ fn ext_of(p: &Path) -> Result<String> {
     Ok(routes::normal(p.extension().and_then(|v| v.to_str()).ok_or(Error::Unsupported)?))
 }
 
+/// Whether a file is of the type with this extension, however it is spelled.
+pub fn is_already(p: &Path, ext: &str) -> bool {
+    ext_of(p).is_ok_and(|e| e == routes::normal(ext))
+}
+
 /// What files with these extensions can all become, the most useful first.
 pub fn targets(exts: &[&str], tools: &Tools) -> Vec<Target> {
     routes::targets(exts, tools)
@@ -297,7 +305,19 @@ pub fn convert(source: &Path, ext: &str, dest_dir: &Path, options: &Options, too
     let stem = if name.to_lowercase().ends_with(&format!(".{from}")) { stem } else { source.file_stem().and_then(|s| s.to_str()).ok_or_else(bad)? };
     let mut made: Vec<PathBuf> = Vec::new();
     for p in &files {
-        let name = if files.len() > 1 { format!("{stem} - {}", p.note) } else { stem.to_owned() };
+        let name = if files.len() > 1 {
+            format!("{stem} - {}", p.note)
+        } else if from == to {
+            // The name says what is different.
+            let side = |p: &Path| if to == "mp4" { media::longest(p) } else { images::longest(p) };
+            match (side(source), side(&p.path)) {
+                (Some(old), Some(new)) if new < old => format!("{stem} - {new}px"),
+                _ if options.quality == Quality::Best || to == "png" => format!("{stem} - copy"),
+                _ => format!("{stem} - smaller"),
+            }
+        } else {
+            stem.to_owned()
+        };
         match publish(&p.path, dest_dir, &name, &to) {
             Ok(at) => made.push(at),
             Err(e) => {

@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_COLOR_F;
 use windows::Win32::System::WinRT::CreateRandomAccessStreamOnFile;
 use windows::Win32::System::WinRT::Pdf::{PdfCreateRenderer, PDF_RENDER_PARAMS};
 
-use super::{bad, canvas, ext_of, page_note, pdf, svg, Control, Error, Options, Piece, Quality, Result};
+use super::{bad, bare, canvas, ext_of, page_note, pdf, svg, Control, Error, Options, Piece, Quality, Result};
 
 /// Straight blue, green, red and alpha bytes from the top left.
 pub struct Pixels {
@@ -48,6 +48,12 @@ fn decoder(p: &Path) -> Result<BitmapDecoder> {
         0x8898_2f50 | 0xc00d_5212 => Error::Missing("Windows needs an extension from the Microsoft Store to read this kind of picture.".into()),
         _ => e.into(),
     })
+}
+
+/// How many pixels the longer side has.
+pub fn longest(p: &Path) -> Option<u32> {
+    let d = decoder(p).ok()?;
+    Some(d.PixelWidth().ok()?.max(d.PixelHeight().ok()?))
 }
 
 /// The frames worth converting: all pages of a TIFF, the largest size of an icon, otherwise the
@@ -200,6 +206,10 @@ pub fn convert(src: &Path, dir: &Path, to: &str, o: &Options, c: &Control) -> Re
         return Ok(vec![out.into()]);
     }
     let all = frames(&decoder(src)?, &from)?;
+    if from == to {
+        smaller(src, all.first().ok_or_else(bad)?, &out, to, o)?;
+        return Ok(vec![out.into()]);
+    }
     let mut made = Vec::new();
     for (i, f) in all.iter().enumerate() {
         c.check()?;
@@ -208,14 +218,37 @@ pub fn convert(src: &Path, dir: &Path, to: &str, o: &Options, c: &Control) -> Re
             icon(f, dir, &out)?;
         } else {
             write(&out, to, pixels(f, o.max_side, 0, BitmapAlphaMode::Straight)?, o.quality)?;
-            if !o.strip_metadata && to == "jpg" && from == "jpg" {
-                copy_details(src, &out)?;
-            }
         }
         made.push(Piece { path: out, note: if all.len() > 1 { page_note(i, all.len()) } else { String::new() } });
         (c.progress)((i + 1) as f32 / all.len() as f32);
     }
     Ok(made)
+}
+
+/// A copy of the same type that takes up less room, or says less about where it is from. The picture
+/// is only written again when there is something to gain from it.
+fn smaller(src: &Path, f: &IBitmapFrame, out: &Path, kind: &str, o: &Options) -> Result<()> {
+    let old = fs::read(src)?;
+    let shrinks = o.max_side.is_some_and(|m| f.OrientedPixelWidth().unwrap_or(0).max(f.OrientedPixelHeight().unwrap_or(0)) > m);
+    if shrinks || kind == "jpg" && o.quality != Quality::Best {
+        write(out, kind, pixels(f, o.max_side, 0, BitmapAlphaMode::Straight)?, o.quality)?;
+        if !o.strip_metadata && kind == "jpg" {
+            copy_details(src, out)?;
+        }
+        if shrinks || fs::metadata(out)?.len() < old.len() as u64 {
+            return Ok(());
+        }
+        fs::remove_file(out)?;
+    }
+    let new = match kind {
+        _ if !o.strip_metadata => Some(old),
+        "png" => bare::png(&old),
+        _ => bare::jpeg(&old, direction(&old).map_or(1, |d| d.1)),
+    };
+    match new {
+        Some(b) => Ok(fs::write(out, b)?),
+        None => write(out, kind, pixels(f, None, 0, BitmapAlphaMode::Straight)?, Quality::Best),
+    }
 }
 
 /// Adds a picture to a PDF as a page, or several when it has several.
@@ -494,9 +527,7 @@ pub fn rotate(src: &Path, turn: u8, out: &Path, c: &Control) -> Result<()> {
             return Err(bad());
         }
         if direction(&b).is_none() {
-            // The smallest block that can say which way is up.
-            let block = b"\xff\xe1\x00\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0";
-            b.splice(2..2, block.iter().copied());
+            b.splice(2..2, bare::upright(1));
         }
         let (at, mut v) = direction(&b).ok_or_else(bad)?;
         for _ in 0..turn {

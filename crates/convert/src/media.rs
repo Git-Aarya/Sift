@@ -31,6 +31,12 @@ pub fn length(p: &Path) -> Option<f64> {
     (d > 0).then(|| d as f64 / SECOND as f64)
 }
 
+/// How many pixels the longer side of a video has.
+pub fn longest(p: &Path) -> Option<u32> {
+    let v = open(p).ok()?.Properties().ok()?.GetVideoPropertiesAsync().and_then(|v| v.join()).ok()?;
+    Some(v.Width().ok()?.max(v.Height().ok()?)).filter(|n| *n > 0)
+}
+
 fn unreadable() -> Error {
     Error::Unreadable("Windows can't read this file. Installing FFmpeg adds support for many more kinds.".into())
 }
@@ -82,7 +88,13 @@ pub fn convert(src: &Path, out: &Path, to: &str, o: &Options, c: &Control) -> Re
             Quality::Good => 0.1,
             Quality::Best => 0.18,
         };
-        video.SetBitrate((w as f64 * h as f64 * fps.clamp(10.0, 60.0) * bits).clamp(300_000.0, 100_000_000.0) as u32)?;
+        // A copy of the same type is only worth making when it gets smaller.
+        let same = src.extension().is_some_and(|e| e.eq_ignore_ascii_case(to));
+        let most = match from.Bitrate()? {
+            now if same && now > 0 => (now as f64 * 0.7).max(300_000.0),
+            _ => 100_000_000.0,
+        };
+        video.SetBitrate((w as f64 * h as f64 * fps.clamp(10.0, 60.0) * bits).max(300_000.0).min(most) as u32)?;
     }
     fs::File::create_new(out)?;
     let target = open(out)?;
