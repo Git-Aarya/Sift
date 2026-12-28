@@ -8,7 +8,7 @@ pub mod markdown;
 mod table;
 
 /// What a stretch of text is. The app decides on the colours.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum Token {
     #[default]

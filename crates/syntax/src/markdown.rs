@@ -1,7 +1,9 @@
 //! Reads Markdown into a tree, for drawing notes and previews and for making web pages.
 
+use serde::{Deserialize, Serialize};
+
 /// A part of a document.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Block {
     Heading(u8, Vec<Span>),
     Para(Vec<Span>),
@@ -16,7 +18,7 @@ pub enum Block {
     Html(String),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     /// Whether it is ticked, for a to-do.
     pub done: Option<bool>,
@@ -25,7 +27,7 @@ pub struct Item {
     pub blocks: Vec<Block>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Align {
     #[default]
     Left,
@@ -34,7 +36,8 @@ pub enum Align {
 }
 
 /// A stretch of text that looks the same throughout.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Span {
     pub text: String,
     pub bold: bool,
