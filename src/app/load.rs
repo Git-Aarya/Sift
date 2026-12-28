@@ -13,7 +13,7 @@ use super::pane::{Fix, Loaded, Spot, State};
 use super::place::{Place, Step};
 use super::remote::Catalog;
 use super::work::Tx;
-use super::{App, Focus, Tab};
+use super::{App, Focus, Grab, Tab};
 use crate::config::{Config, Mode, Opened};
 use crate::helper::{Ask, Role, Tell};
 use crate::sys::fmt::{self, Ticks};
@@ -164,6 +164,7 @@ impl App {
         p.filter.set("");
         p.query = Default::default();
         p.want.clear();
+        p.want_rename = false;
         p.want_first = false;
         p.restore = None;
         p.use_view(cfg);
@@ -583,11 +584,50 @@ impl App {
     pub fn loaded(&mut self, run: Run, got: Result<Loaded, Fault>) {
         let cfg = &self.cfg;
         let same = run.same;
+        let active = self.here().id == run.id;
         let Some(p) = self.tabs.iter_mut().flat_map(Tab::lists_mut).find(|p| p.id == run.id && p.run == run.run) else { return };
+        // What is there already stays until there is more to show than that. Otherwise the list
+        // would shrink and lose its selection each time a slow folder is read again.
+        if got.as_ref().is_ok_and(|g| g.partial && g.list.len() < p.list.len()) {
+            p.state = State::Loading;
+            return;
+        }
+        // The mouse holds on to files, wherever they are listed from now on.
+        let held: gfx::FxSet<Vec<u8>> = match &self.grab {
+            Grab::Rows { pos, .. } if active && *pos < p.len() => [p.key_of(p.row(*pos))].into_iter().collect(),
+            Grab::Marquee { keep, .. } if active => keep.iter().filter(|&&i| i < p.list.len()).map(|&i| p.key_of(i)).collect(),
+            _ => Default::default(),
+        };
+        // A rename belongs to the file, even if the next reading lists it in another row.
+        let rename = self.rename.as_ref().filter(|r| r.pane == run.id && r.row < p.list.len()).map(|r| p.key_of(r.row));
         match got {
             Ok(got) => {
                 let done = !got.partial;
+                let requested = !p.want.is_empty();
                 p.show(got, cfg, same || !p.list.is_empty());
+                match &mut self.grab {
+                    Grab::Rows { pos, .. } if active => match (0..p.len()).find(|&i| held.contains(&p.key_of(p.row(i)))) {
+                        Some(i) => *pos = i,
+                        None => (self.grab, self.ui.down) = (Grab::None, Wid::None),
+                    },
+                    Grab::Marquee { keep, .. } if active => {
+                        keep.clear();
+                        if !held.is_empty() {
+                            keep.extend((0..p.list.len()).filter(|&i| held.contains(&p.key_of(i))));
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(r) = self.rename.as_mut().filter(|r| r.pane == run.id) {
+                    if let Some(row) = rename.and_then(|k| p.order.iter().find(|&&i| p.key_of(i as usize) == k)) {
+                        r.row = *row as usize;
+                    } else {
+                        self.rename = None;
+                        if self.focus == Focus::Rename {
+                            self.focus = Focus::Files;
+                        }
+                    }
+                }
                 if done {
                     p.helper = None;
                     if let Some(y) = p.restore.take() {
@@ -603,17 +643,25 @@ impl App {
                 if p.view.mode == Mode::Details && p.cursor.is_none() && !p.order.is_empty() && done && !same {
                     p.anchor = 0;
                 }
-                if p.want_rename && p.cursor.is_some() && p.want.is_empty() {
+                if p.want_rename && p.want.is_empty() {
                     p.want_rename = false;
-                    self.start_rename();
+                    if active && requested && p.cursor.is_some() && self.focus == Focus::Files && self.dialogs.is_empty() && self.menu.is_none() {
+                        self.start_rename();
+                    }
                 }
                 if done { self.read_git(run, same); }
             }
             Err(f) => {
                 p.show(Loaded::default(), cfg, false);
+                if active && matches!(self.grab, Grab::Rows { .. } | Grab::Marquee { .. }) {
+                    (self.grab, self.ui.down) = (Grab::None, Wid::None);
+                }
                 p.state = State::Failed { title: f.title, text: f.text, fix: f.fix };
                 p.watch = None;
                 p.helper = None;
+                if rename.is_some() {
+                    self.finish_rename(false);
+                }
             }
         }
     }
@@ -725,7 +773,77 @@ pub fn size_or_unknown(n: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::stage::Stage;
     use super::*;
+
+    /// A reading of the same folder in which these files are.
+    fn again(s: &Stage, names: &[&str], partial: bool) -> Result<Loaded, Fault> {
+        let mut list = Listing::of(s.1.clone());
+        names.iter().for_each(|n| list.push(n, Meta::default()));
+        Ok(Loaded { list, partial, ..Default::default() })
+    }
+
+    #[test]
+    fn mouse_holds_the_same_files() {
+        let mut s = Stage::new("held-reload", &["a", "b"]);
+        let (more, fewer) = (again(&s, &["0", "a", "b"], false), again(&s, &["0", "a"], false));
+        let a = &mut s.0;
+        a.grab = Grab::Marquee { side: 0, from: (0.0, 0.0), keep: vec![1] };
+        a.loaded(Run::current(a.here()), more);
+        assert!(a.grab == Grab::Marquee { side: 0, from: (0.0, 0.0), keep: vec![2] });
+        let press = |pos| Grab::Rows { side: 0, pos, at: (0.0, 0.0), was_picked: false, right: false };
+        a.grab = press(1);
+        a.loaded(Run::current(a.here()), fewer);
+        assert!(a.grab == press(1));
+        let gone = again(&s, &["0"], false);
+        s.0.loaded(Run::current(s.0.here()), gone);
+        assert!(s.0.grab == Grab::None);
+    }
+
+    #[test]
+    fn list_stays_while_it_is_read_again() {
+        let mut s = Stage::new("partial-reload", &["a", "b", "c"]);
+        s.0.here_mut().pick_all();
+        let (part, all) = (again(&s, &["a"], true), again(&s, &["a", "b"], false));
+        let run = Run::current(s.0.here());
+        s.0.loaded(run, part);
+        assert_eq!((s.0.here().len(), s.0.here().picked.count), (3, 3));
+        assert!(matches!(s.0.here().state, State::Loading));
+        s.0.loaded(run, all);
+        assert_eq!((s.0.here().len(), s.0.here().picked.count), (2, 2));
+        assert!(matches!(s.0.here().state, State::Ready));
+    }
+
+    #[test]
+    fn reload_tracks_rename() {
+        let mut s = Stage::new("rename-reorder", &["b"]);
+        let got = again(&s, &["a", "b"], false);
+        let a = &mut s.0;
+        a.here_mut().pick_only(0);
+        a.start_rename();
+        a.typed('z');
+        a.loaded(Run::current(a.here()), got);
+        let r = a.rename.as_ref().unwrap();
+        assert_eq!(a.here().list.name(r.row), "b");
+        assert_eq!(r.field.text, "z");
+        a.loaded(Run::current(a.here()), Ok(Loaded::default()));
+        assert!(a.rename.is_none() && a.focus == Focus::Files);
+    }
+
+    #[test]
+    fn background_creation_keeps_focus() {
+        let mut s = Stage::new("rename-background", &["a"]);
+        let a = &mut s.0;
+        let run = Run::current(a.here());
+        a.here_mut().want_rename = true;
+        a.here_mut().want = vec!["new".into()];
+        a.add_tab(vec![Place::Folder(s.1.clone())], true);
+        s.settle();
+        s.0.here_mut().pick_only(0);
+        let got = again(&s, &["new"], false);
+        s.0.loaded(run, got);
+        assert!(s.0.rename.is_none());
+    }
 
     #[test]
     fn duplicates_are_grouped_by_what_they_waste() {
