@@ -25,6 +25,8 @@ pub struct Indexer {
     /// When the last one ended, and when the next one is due, on the app's clock.
     ended: Option<f64>,
     pub next: Option<f64>,
+    /// Why the last one didn't work.
+    pub problem: Option<String>,
     /// How much the running one has read. Above zero only while everything is read for the first
     /// time or again.
     pub seen: u64,
@@ -113,8 +115,13 @@ impl App {
         let allowed = !self.headless || std::env::var_os("SIFT_HOME").is_some();
         let own = &self.cfg.index_drives;
         let drives: Vec<PathBuf> = if own.is_empty() { self.world.drives.iter().filter(|d| d.kind == DriveKind::Fixed).map(|d| d.root.clone()).collect() } else { own.iter().map(PathBuf::from).collect() };
-        if drives.is_empty() || !allowed {
-            return self.index_done();
+        if !allowed {
+            return self.index_done(Some("Nothing is listed in here.".into()));
+        }
+        if drives.is_empty() {
+            // It takes a moment to find out which ones there are.
+            self.index.next = Some(self.ui.now + 1.0);
+            return;
         }
         self.index.busy = true;
         self.index.seen = 0;
@@ -127,16 +134,17 @@ impl App {
                     app.index.seen = p.files + p.bytes;
                     return true;
                 }
-                Tell::Done(_) | Tell::Gone => app.index_done(),
+                Tell::Done(o) => app.index_done(o.failed.into_iter().next().map(|f| f.text)),
+                Tell::Gone => app.index_done(Some("It stopped before it was done.".into())),
                 _ => return true,
             }
             false
         });
     }
 
-    fn index_done(&mut self) {
+    fn index_done(&mut self, problem: Option<String>) {
         let now = self.ui.now;
-        self.index = Indexer { ended: Some(now), next: Some(now + EVERY), ..Default::default() };
+        self.index = Indexer { ended: Some(now), next: Some(now + EVERY), problem, ..Default::default() };
         let waits = |p: &&super::pane::Pane| match p.place {
             Place::Search { .. } => matches!(p.state, super::pane::State::Loading),
             Place::Space(_) => p.space.as_ref().is_none_or(|s| s.seen.is_some()),

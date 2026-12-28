@@ -761,6 +761,9 @@ impl App {
         match n {
             0 => {
                 let id = self.here().id;
+                if matches!(self.here().place, Place::Search { .. }) {
+                    self.index.is_old();
+                }
                 self.here_mut().state = State::Loading;
                 self.reload(id);
             }

@@ -525,11 +525,21 @@ impl App {
         self.let_go(t.strips);
     }
 
-    /// Everything that has to happen before a frame, and whatever is due by the clock.
-    pub fn tick(&mut self, now: f64) {
+    /// Takes in what was finished in the background. However much there is, the window gets drawn in
+    /// between.
+    fn take_in(&mut self) {
+        let began = std::time::Instant::now();
         while let Some(f) = self.work.next() {
             f(self);
+            if began.elapsed().as_millis() > 60 {
+                return self.work.tx.wake();
+            }
         }
+    }
+
+    /// Everything that has to happen before a frame, and whatever is due by the clock.
+    pub fn tick(&mut self, now: f64) {
+        self.take_in();
         if let Some(until) = self.hold.take() {
             while self.tabs[self.tab].lists().any(|p| matches!(p.state, pane::State::Loading)) {
                 let left = until.saturating_duration_since(std::time::Instant::now());
@@ -680,9 +690,7 @@ impl App {
     /// The same before there is a window at all. Returns when to come back.
     pub fn wait_unseen(&mut self, now: f64) -> Option<f64> {
         self.ui.now = now;
-        while let Some(f) = self.work.next() {
-            f(self);
-        }
+        self.take_in();
         if self.save_at.is_some_and(|s| s <= now) {
             self.save();
         }

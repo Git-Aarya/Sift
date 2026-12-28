@@ -25,6 +25,10 @@ impl Tx {
             (self.wake)();
         }
     }
+    /// There is more to take in.
+    pub fn wake(&self) {
+        (self.wake)();
+    }
 }
 
 /// Threads start when there is work and leave again when there isn't, so an idle app has none.

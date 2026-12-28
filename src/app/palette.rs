@@ -1264,6 +1264,8 @@ impl App {
         if p.rows.is_empty() {
             let (title, text) = if p.waiting {
                 ("", String::new())
+            } else if let Some(why) = self.index.problem.as_ref().filter(|_| p.blind && !self.index.is_busy()) {
+                ("Your files couldn\u{2019}t be listed", why.clone())
             } else if p.blind {
                 ("Your files aren\u{2019}t listed yet", if self.index.seen > 0 { super::search::progress(self.index.seen) } else { "This takes about a minute, and only happens once.".into() })
             } else {

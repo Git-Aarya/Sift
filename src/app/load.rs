@@ -482,6 +482,11 @@ impl App {
             },
             move |app, got| {
                 let ready = got.is_some();
+                if !ready && fresh {
+                    // This was tried a moment ago. Trying again right away would never end.
+                    let why = app.index.problem.clone().unwrap_or_else(|| "Settings show which drives are searched.".into());
+                    return app.loaded(run, Err(Fault::new("Your files couldn\u{2019}t be listed", why, Fix::Retry)));
+                }
                 let (list, total) = got.unwrap_or_default();
                 let note = if total > list.len() { format!("The best {} of {}", fmt::count(list.len() as u64), fmt::count(total as u64)) } else { String::new() };
                 // Something may have changed since the index was last brought up to date. That takes
