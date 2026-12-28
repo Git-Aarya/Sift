@@ -248,13 +248,22 @@ config! {
     auto_view: bool = true,
     views: BTreeMap<String, View> = BTreeMap::new(),
 
+    /// What is on the start page, in order. Leaving a part out hides it.
+    home: Vec<String> = ["pins", "recent", "often", "drives", "accounts", "workspaces"].map(String::from).to_vec(),
+    /// The row above the files: names of commands, "address" and "filter", in order.
+    toolbar: Vec<String> = ["Back", "Forward", "Up", "address", "filter", "SortMenu", "ViewMenu", "Split", "TogglePreview", "NewMenu"].map(String::from).to_vec(),
+
     sidebar: bool = true,
+    sidebar_right: bool = false,
     sidebar_width: f32 = 224.0,
     /// Sidebar sections in order. Leaving one out hides it.
     sections: Vec<String> = ["pinned", "drives", "cloud", "mail", "code", "tags", "smart", "workspaces"].map(String::from).to_vec(),
     folded: Vec<String> = Vec::new(),
     preview: bool = false,
     preview_width: f32 = 300.0,
+    /// Below the files, not beside them.
+    preview_below: bool = false,
+    preview_height: f32 = 260.0,
     status: bool = true,
     action_bar: bool = true,
 
@@ -274,6 +283,8 @@ config! {
     /// The same for programs that were started from the search.
     launches: BTreeMap<String, u32> = BTreeMap::new(),
     recent: Vec<Opened> = Vec::new(),
+    /// Whether to remember what was opened and which folders are used most.
+    remember: bool = true,
     keys: BTreeMap<String, String> = BTreeMap::new(),
 
     accounts: Vec<connect::Account> = Vec::new(),
@@ -281,6 +292,8 @@ config! {
     microsoft_app: connect::AppId = connect::AppId::default(),
     github_app: connect::AppId = connect::AppId::default(),
 
+    /// Where new windows and tabs start, as in the address bar. Empty means the start page.
+    start: String = String::new(),
     restore_tabs: bool = true,
     tabs: Vec<Vec<String>> = Vec::new(),
     active_tab: usize = 0,
@@ -344,9 +357,21 @@ impl Config {
         fix(&mut self.corner, 0.0, 16.0, 10.0);
         fix(&mut self.sidebar_width, 160.0, 480.0, 224.0);
         fix(&mut self.preview_width, 220.0, 900.0, 300.0);
+        fix(&mut self.preview_height, 120.0, 900.0, 260.0);
         fix(&mut self.default_view.icon, 48.0, 256.0, 96.0);
         self.views.values_mut().for_each(|v| fix(&mut v.icon, 48.0, 256.0, 96.0));
         self.widths.values_mut().for_each(|w| fix(w, 48.0, 1200.0, 150.0));
+        // Only what is known, each once, and never without a way to see where you are.
+        let mut had = Vec::new();
+        self.toolbar.retain(|t| {
+            let known = t == "address" || t == "filter" || crate::cmd::Cmd::by_id(t).is_some();
+            let new = !had.contains(t);
+            had.push(t.clone());
+            known && new
+        });
+        if !self.toolbar.iter().any(|t| t == "address") {
+            self.toolbar.push("address".into());
+        }
         self
     }
 
@@ -391,6 +416,9 @@ impl Config {
 
     /// Notes that a file was opened, for the list of recent files.
     pub fn opened(&mut self, path: &Path) {
+        if !self.remember {
+            return;
+        }
         self.recent.retain(|r| r.path != path);
         self.recent.insert(0, Opened { path: path.into(), at: crate::sys::fmt::now() });
         self.recent.truncate(80);
@@ -398,11 +426,15 @@ impl Config {
 
     /// Notes a visit to a folder.
     pub fn visited(&mut self, key: &str) {
-        count(&mut self.visits, key);
+        if self.remember {
+            count(&mut self.visits, key);
+        }
     }
     /// Notes that a program was started.
     pub fn launched(&mut self, name: &str) {
-        count(&mut self.launches, name);
+        if self.remember {
+            count(&mut self.launches, name);
+        }
     }
 }
 
