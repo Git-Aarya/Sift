@@ -673,7 +673,8 @@ impl App {
             other if !p.filter.text.trim().is_empty() => (p.filter.text.trim().to_string(), other.folder().map(Path::to_path_buf)),
             _ => return self.toast(glyph::SEARCH, "Search for something first"),
         };
-        self.prompt("Save this search", glyph::SAVE, "Name", &capital(&text), "Save", move |app, name| {
+        let name = capital(&self.names().title(&Place::Search { text: text.clone(), within: within.clone() }).replace(['\u{201c}', '\u{201d}'], ""));
+        self.prompt("Save this search", glyph::SAVE, "Name", &name, "Save", move |app, name| {
             app.cfg.searches.retain(|s| s.name != name);
             app.cfg.searches.push(SavedSearch { name, text: text.clone(), within: within.clone() });
             app.changed();
