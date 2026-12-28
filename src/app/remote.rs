@@ -90,7 +90,8 @@ pub fn rows(entries: &[archive::Entry], file: &Path, inner: &str) -> Listing {
     let mut sizes: FxMap<&str, u64> = FxMap::default();
     for e in entries.iter().filter(|e| !e.is_dir) {
         if let Some((top, _)) = rest(&e.path, inner).and_then(|r| r.split_once('/')) {
-            *sizes.entry(top).or_default() += e.size;
+            let size = sizes.entry(top).or_default();
+            *size = size.saturating_add(e.size);
         }
     }
     for e in entries {
@@ -243,7 +244,8 @@ impl App {
         let web = service.is_none_or(|s| s.is_mail() || s == Service::GitHub);
         let source = self.source(&account);
         self.work.slow(move |tx| {
-            let mut t = Trip { tx: tx.clone(), id, cancel, base: 0, total: items.iter().filter_map(|i| i.size).sum(), files: 0, count: items.len() as u64, last: Instant::now(), failed: Vec::new(), web };
+            let total = items.iter().filter_map(|i| i.size).fold(0, u64::saturating_add);
+            let mut t = Trip { web, ..Trip::new(tx.clone(), id, cancel, total, items.len() as u64) };
             let made: Vec<PathBuf> = match source.open(&tx) {
                 Ok(p) => items.iter().filter_map(|i| t.down(&*p, i, &to)).collect(),
                 Err(e) => {
@@ -270,21 +272,34 @@ impl App {
             Inner::Zip { file, inner } => format!("{}|{:?}|{}", file.display(), self.archives.iter().find(|a| a.file == *file).map(|a| a.modified), inner.join("|")),
             Inner::Cloud { account, items } => items.iter().fold(account.clone(), |s, i| format!("{s}|{}|{}", i.id, i.modified)),
         };
-        if let Some(there) = self.opened.get(&key).filter(|v| v.iter().all(|p| p.exists())).cloned() {
-            return self.open_paths(there);
+        enum Copies {
+            Ready(Vec<PathBuf>),
+            Needed(PathBuf),
         }
-        // Each time a folder of its own, for files that have the same name.
-        let dir = open_dir().join(self.id().to_string());
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            return self.warn(fileops::Error::from(e).to_string());
-        }
-        let into = dir.clone();
-        let then: Then = Rc::new(move |app, made| {
-            seal(&into);
-            app.opened.insert(key.clone(), made.clone());
-            app.open_paths(made);
+        let cached = self.opened.get(&key).cloned();
+        let id = self.id();
+        self.work.run(move || {
+            if let Some(there) = cached.filter(|v| v.iter().all(|p| p.exists())) {
+                return Ok(Copies::Ready(there));
+            }
+            let dir = open_dir().join(id.to_string());
+            std::fs::create_dir_all(&dir).map(|_| Copies::Needed(dir))
+        }, move |app, result| {
+            let dir = match result {
+                Ok(Copies::Ready(there)) => return app.open_paths(there),
+                Ok(Copies::Needed(dir)) => dir,
+                Err(e) => return app.warn(fileops::Error::from(e).to_string()),
+            };
+            let into = dir.clone();
+            let then: Then = Rc::new(move |app, made| {
+                let (into, key) = (into.clone(), key.clone());
+                app.work.run(move || seal(&into), move |app, ()| {
+                    app.opened.insert(key, made.clone());
+                    app.open_paths(made);
+                });
+            });
+            app.fetch(inner, dir, then);
         });
-        self.fetch(inner, dir, then);
     }
 
     // Into an archive or account
@@ -320,7 +335,7 @@ impl App {
         self.work.slow(move |tx| {
             let (mut total, mut count) = (0, 0);
             paths.iter().for_each(|p| measure(p, &mut total, &mut count));
-            let mut t = Trip { tx: tx.clone(), id, cancel, base: 0, total, files: 0, count, last: Instant::now(), failed: Vec::new(), web: false };
+            let mut t = Trip::new(tx.clone(), id, cancel, total, count);
             let mut names = Vec::new();
             match source.open(&tx) {
                 Ok(p) => names.extend(paths.iter().filter_map(|f| t.up(&*p, f, &folder))),
@@ -373,15 +388,16 @@ impl App {
         let Place::Cloud { account, trail } = self.here().place.clone() else { return };
         let folder = trail.last().map(|s| s.id.clone()).unwrap_or_default();
         let pane = self.here().id;
+        let place = self.here().place.clone();
         self.prompt("New folder", glyph::NEW_FOLDER, "Name", "New folder", "Create", move |app, name| {
-            let (id, folder) = (account.clone(), folder.clone());
+            let (id, folder, place) = (account.clone(), folder.clone(), place.clone());
             app.on_account(
                 &account,
                 move |p| p.make_dir(&folder, &name, &Cancel::new()),
                 move |app, r| match r {
                     Ok(item) => {
                         app.account_changed(&id);
-                        if let Some(p) = app.pane_by_id(pane) {
+                        if let Some(p) = app.pane_by_id(pane).filter(|p| p.place == place) {
                             p.want = vec![item.name.into()];
                         }
                     }
@@ -397,13 +413,14 @@ impl App {
         // It shows at once, and the list is read again when it is done.
         p.list.rename(row, &new);
         let id = account.clone();
+        let place = p.place.clone();
         self.on_account(
             &account,
             move |p| p.rename(&item, &new, &Cancel::new()),
             move |app, r| {
                 match r {
                     Ok(item) => {
-                        if let Some(p) = app.pane_by_id(pane) {
+                        if let Some(p) = app.pane_by_id(pane).filter(|p| p.place == place) {
                             p.want = vec![item.name.into()];
                         }
                     }
@@ -435,10 +452,17 @@ struct Trip {
     count: u64,
     last: Instant,
     failed: Vec<Failure>,
+    /// Marks what comes down as coming from strangers.
     web: bool,
+    /// The folders it is in right now, the outer ones first.
+    inside: Vec<String>,
 }
 
 impl Trip {
+    fn new(tx: Tx, id: u32, cancel: Cancel, total: u64, count: u64) -> Self {
+        Self { tx, id, cancel, base: 0, total, files: 0, count, last: Instant::now(), failed: Vec::new(), web: false, inside: Vec::new() }
+    }
+
     fn fail(&mut self, path: PathBuf, e: connect::Error) {
         if e != connect::Error::Cancelled {
             self.failed.push(Failure { path, text: e.to_string(), denied: false });
@@ -456,12 +480,13 @@ impl Trip {
             seen = n;
             if last.elapsed() > Duration::from_millis(80) {
                 last = Instant::now();
-                let (p, name) = (Progress { bytes: p.bytes + n, total_bytes: p.total_bytes.max(p.bytes + n), ..p }, name.to_string());
+                let bytes = p.bytes.saturating_add(n);
+                let (p, name) = (Progress { bytes, total_bytes: p.total_bytes.max(bytes), ..p }, name.to_string());
                 tx.send(move |app| app.job_progress(id, p, name));
             }
         });
         self.last = last;
-        self.base += size.unwrap_or(seen);
+        self.base = self.base.saturating_add(size.unwrap_or(seen));
         self.files += 1;
         r
     }
@@ -485,6 +510,12 @@ impl Trip {
                 }
             };
         }
+        // A shortcut can lead back to a folder that it is in, and then this would never end.
+        let folder = connect::folder_of(&item.id).to_string();
+        if self.inside.contains(&folder) {
+            self.failed.push(Failure { path: item.name.clone().into(), text: "This shortcut leads back to a folder that it is in, so it was left out.".into(), denied: false });
+            return None;
+        }
         let mut below = Vec::new();
         let listed = p.list(&item.id, &self.cancel, &mut |b| below.extend(b));
         if let Err(e) = listed {
@@ -495,14 +526,16 @@ impl Trip {
             self.failed.push(Failure { path, text: fileops::Error::from(e).to_string(), denied: false });
             return None;
         }
-        self.total += below.iter().filter_map(|i| i.size).sum::<u64>();
+        self.total = below.iter().filter_map(|i| i.size).fold(self.total, u64::saturating_add);
         self.count += below.len() as u64;
+        self.inside.push(folder);
         for i in &below {
             if self.cancel.is_cancelled() {
                 break;
             }
             self.down(p, i, &path);
         }
+        self.inside.pop();
         Some(path)
     }
 
@@ -575,6 +608,95 @@ mod tests {
 
     fn entry(path: &str, size: u64) -> archive::Entry {
         archive::Entry { path: path.into(), is_dir: size == 0, size, ..Default::default() }
+    }
+
+    #[test]
+    fn large_transfer_progress() {
+        let tx = crate::app::work::Work::new(|| {}).tx;
+        let mut trip = Trip { base: u64::MAX - 1, last: Instant::now() - Duration::from_secs(1), ..Trip::new(tx, 0, Cancel::new(), u64::MAX, 2) };
+        trip.run("file", Some(10), |_, step| {
+            step(10, Some(10));
+            Ok(())
+        }).unwrap();
+        assert_eq!(trip.base, u64::MAX);
+    }
+    #[test]
+    fn shortcuts_that_lead_back() {
+        struct Drive;
+        impl Provider for Drive {
+            fn caps(&self) -> Caps { Caps::default() }
+            fn list(&self, id: &str, _: &Cancel, sink: connect::Sink) -> connect::Result<()> {
+                let dir = |id: &str, name: &str| Item { id: id.into(), name: name.into(), is_dir: true, ..Default::default() };
+                let file = Item { id: "f".into(), name: "f".into(), ..Default::default() };
+                sink(match id {
+                    "a" => vec![file, dir("b", "Inner")],
+                    _ => vec![file, dir("shortcut:s:a", "Back"), dir("c", "Other")],
+                });
+                Ok(())
+            }
+            fn download(&self, _: &Item, to: &Path, _: &Cancel, _: connect::Progress) -> connect::Result<()> {
+                std::fs::write(to, "x").unwrap();
+                Ok(())
+            }
+        }
+        // "Other" has the same things in it again, so it ends there too.
+        let s = super::super::stage::Stage::new("shortcut-back", &[]);
+        let mut trip = Trip::new(crate::app::work::Work::new(|| {}).tx, 0, Cancel::new(), 0, 1);
+        let top = Item { id: "a".into(), name: "Top".into(), is_dir: true, ..Default::default() };
+        assert_eq!(trip.down(&Drive, &top, &s.1), Some(s.1.join("Top")));
+        assert_eq!(s.on_disk(), ["Top\\Inner\\Other\\f = x", "Top\\Inner\\f = x", "Top\\f = x"]);
+        assert_eq!(trip.failed.len(), 3);
+        assert!(trip.failed[0].text.contains("leads back"));
+        assert!(trip.inside.is_empty());
+    }
+    #[test]
+    fn oversized_folder() {
+        let all = [entry("a", 0), entry("a/x", u64::MAX - 1), entry("a/y", 9)];
+        let l = rows(&all, Path::new("sample.zip"), "");
+        assert_eq!(l.entries[0].known_size(), None);
+    }
+
+    #[test]
+    fn late_rename() {
+        struct Drive;
+        impl Provider for Drive {
+            fn caps(&self) -> Caps { Caps::default() }
+            fn list(&self, _: &str, _: &Cancel, _: connect::Sink) -> connect::Result<()> { Ok(()) }
+            fn download(&self, _: &Item, _: &Path, _: &Cancel, _: connect::Progress) -> connect::Result<()> { Err(connect::Error::Unsupported) }
+            fn rename(&self, item: &Item, name: &str, _: &Cancel) -> connect::Result<Item> {
+                Ok(Item { name: name.into(), ..item.clone() })
+            }
+        }
+        let mut s = super::super::stage::Stage::new("remote-rename", &[]);
+        s.settle();
+        s.0.clouds.insert("test".into(), Arc::new(Drive));
+        let p = s.0.here_mut();
+        let pane = p.id;
+        p.place = Place::Cloud { account: "test".into(), trail: Vec::new() };
+        p.list = listing(&[Item { name: "old".into(), ..Default::default() }]);
+        s.0.rename_remote(pane, 0, "new".into());
+        s.0.here_mut().place = Place::Folder(s.1.clone());
+        s.0.here_mut().want = vec!["mine".into()];
+        s.0.work.wait(Duration::from_secs(5)).unwrap()(&mut s.0);
+        assert_eq!(s.0.here().want, [std::ffi::OsString::from("mine")]);
+    }
+
+    #[test]
+    fn huge_archive() {
+        let all = [entry("a", 0), entry("a/b", u64::MAX), entry("a/c", 1)];
+        assert_ne!(rows(&all, Path::new("z.zip"), "").entries[0].size, 0);
+    }
+
+    #[test]
+    fn cached_open() {
+        let mut s = super::super::stage::Stage::new("cached-open", &["file"]);
+        // Ask for confirmation so no application is launched.
+        s.0.opened.insert("test|id|0".into(), vec![s.1.join("file"); 13]);
+        let item = Item { id: "id".into(), ..Default::default() };
+        s.0.open_inner(Inner::Cloud { account: "test".into(), items: vec![item] });
+        assert!(s.0.dialogs.is_empty());
+        s.until(|app| !app.dialogs.is_empty());
+        assert!(s.0.dialogs[0].title.contains("13"));
     }
 
     #[test]
