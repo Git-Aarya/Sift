@@ -1,0 +1,9 @@
+[package]
+name = "share"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Sending files to and from a phone on the same network for Sift"
+
+[dependencies]
+windows.workspace = true
