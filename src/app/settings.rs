@@ -17,7 +17,7 @@ use crate::sys::fmt;
 use crate::ui::{glyph, Button, Scroll};
 
 /// Every topic: its number in a path, its name and its symbol.
-pub const PAGES: [(u8, &str, char); 9] = [
+pub const PAGES: [(u8, &str, char); 10] = [
     (0, "General", glyph::SETTINGS),
     (1, "Appearance", glyph::PALETTE),
     (2, "Layout", glyph::PANEL_LEFT),
@@ -25,6 +25,7 @@ pub const PAGES: [(u8, &str, char); 9] = [
     (4, "Search", glyph::SEARCH),
     (5, "Accounts", glyph::CLOUD),
     (6, "Keyboard", glyph::KEYBOARD),
+    (8, "Automation", glyph::CODE),
     (7, "Windows", glyph::DESKTOP),
     (9, "About", glyph::INFO),
 ];
@@ -136,9 +137,14 @@ impl App {
             4 => self.settings_search(),
             5 => self.settings_accounts(),
             6 => self.settings_keyboard(),
+            8 => self.settings_automation(),
             7 => self.settings_windows(),
             _ => self.settings_about(),
         }
+    }
+
+    fn settings_automation(&mut self) {
+        self.settings_scripts();
     }
 
     /// Changes a setting and saves it.
@@ -285,7 +291,7 @@ impl App {
 
     fn export_settings(&mut self, dir: &Path) {
         // Where someone has been and who they are stays here.
-        let c = Config { recent: Vec::new(), sent: Vec::new(), visits: Default::default(), launches: Default::default(), accounts: Vec::new(), tabs: Vec::new(), window: Default::default(), ..self.cfg.clone() };
+        let c = Config { scripts: Vec::new(), commands: Vec::new(), recent: Vec::new(), sent: Vec::new(), visits: Default::default(), launches: Default::default(), accounts: Vec::new(), tabs: Vec::new(), window: Default::default(), ..self.cfg.clone() };
         let to = fileops::free_name(&dir.join("Sift settings.json"));
         match c.save(&to) {
             Ok(()) => {
@@ -304,6 +310,8 @@ impl App {
         let c = Config::from_value(&v);
         let old = &self.cfg;
         let new = Config {
+            scripts: old.scripts.clone(),
+            commands: old.commands.clone(),
             recent: old.recent.clone(),
             sent: old.sent.clone(),
             visits: old.visits.clone(),
@@ -601,6 +609,8 @@ fn kept(old: &Config, new: Config) -> Config {
         notes: old.notes,
         searches: old.searches,
         workspaces: old.workspaces,
+        scripts: old.scripts,
+        commands: old.commands,
         visits: old.visits,
         launches: old.launches,
         recent: old.recent,
@@ -674,9 +684,10 @@ mod tests {
 
     #[test]
     fn a_reset_keeps_what_people_made() {
-        let old = Config { pins: vec![Pin { path: "C:\\A".into(), name: String::new() }], zoom: 1.5, ..Default::default() };
+        let old = Config { pins: vec![Pin { path: "C:\\A".into(), name: String::new() }], zoom: 1.5, scripts: vec![Default::default()], commands: vec!["echo test".into()], ..Default::default() };
         let new = kept(&old, Config::default());
         assert_eq!((new.pins.len(), new.zoom), (1, 1.0));
+        assert_eq!((new.scripts, new.commands), (old.scripts, old.commands));
     }
 
     #[test]

@@ -113,6 +113,11 @@ impl App {
         let born = self.ui.now;
         self.menu = Some(Menu { levels: vec![Level { items, from, beside: false, r: Rect::default(), picked: None, scroll: Scroll::default(), born }], owner, rest: None });
     }
+    pub fn pick_first_item(&mut self) {
+        if let Some(l) = self.menu.as_mut().and_then(|m| m.levels.last_mut()) {
+            l.picked = l.items.iter().position(Item::can_pick);
+        }
+    }
     pub fn menu_at_mouse(&mut self, items: Vec<Item>) {
         let (x, y) = self.ui.mouse.unwrap_or((40.0, 40.0));
         self.open_menu(items, Rect::new(x, y, 0.0, 0.0), Wid::None);
@@ -652,6 +657,9 @@ impl App {
         }
         out.push(self.item(Cmd::WhoUses));
         out.push(self.item(Cmd::SelectSame));
+        if p.on_disk() {
+            out.push(Item::sub("Run a script", glyph::CODE, self.script_items()));
+        }
         if chosen.len() == 1 && p.entry(chosen[0]).is_dir() {
             out.push(self.item(Cmd::Terminal).line());
             out.push(self.item(Cmd::Space));
@@ -697,10 +705,9 @@ impl App {
             out.push(Item { label: "Open folder in editor".into(), ..self.item(Cmd::EditFile) });
             out.push(self.item(if p.place.folder().is_some_and(|f| self.is_pinned(f)) { Cmd::Unpin } else { Cmd::Pin }));
             out.push(self.note_item(p.place.folder()));
-            out.push(self.item(Cmd::Tidy).line());
-            out.push(Item::new("Receive files over Wi-Fi\u{2026}", glyph::SHARE, |app| app.quick_share(true)).keys(self.keys.label(Cmd::QuickShare)));
-            out.push(self.item(Cmd::Space));
-            out.push(self.item(Cmd::Duplicates));
+            let receive = Item::new("Receive files over Wi-Fi\u{2026}", glyph::SHARE, |app| app.quick_share(true)).keys(self.keys.label(Cmd::QuickShare));
+            let tools = vec![self.item(Cmd::Tidy), self.item(Cmd::Space), self.item(Cmd::Duplicates), Item::sub("Run a script", glyph::CODE, self.script_items()).line(), receive];
+            out.push(Item::sub("Tools", glyph::WRENCH, tools).line());
             out.push(self.item(Cmd::Properties).line());
         }
         if p.place == Place::Bin {
