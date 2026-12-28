@@ -60,13 +60,14 @@ pub mod work;
 pub mod world;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use connect::{Caps, Item, Provider};
 use gfx::{Canvas, FxMap, FxSet, Rect};
 
 use crate::cmd::Keymap;
 use crate::config::{Config, Pin};
+use crate::store::{self, Saved, Store};
 use crate::sys::data::Data;
 use crate::sys::drives::Known;
 use crate::sys::{fmt, kind, reg};
@@ -202,6 +203,13 @@ pub struct App {
     pub cfg: Config,
     /// When to write the settings file, a moment after the last change.
     pub save_at: Option<f64>,
+    store: Arc<Mutex<Store>>,
+    /// How often settings were saved.
+    saves: u64,
+    /// The last try failed, which has been said.
+    save_failed: bool,
+    /// The settings file that is being read to take over what is in it.
+    pending_import: Option<u32>,
     pub keys: Keymap,
     pub world: World,
     pub work: Work,
@@ -317,6 +325,11 @@ pub fn parse_query(text: &str) -> index::Query {
     index::Query::parse(text, fmt::now() as u64, kind::numbers, |ext| kind::of(ext) as u8)
 }
 
+/// The settings file. A thread that stumbled while it had it leaves it usable.
+fn lock(s: &Mutex<Store>) -> MutexGuard<'_, Store> {
+    s.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl App {
     pub fn new(cfg: Config, wake: impl Fn() + Send + Sync + 'static, headless: bool) -> Self {
         let system_dark = reg::apps_use_dark();
@@ -329,8 +342,12 @@ impl App {
             icons: Icons::default(),
             thumbs: Default::default(),
             keys: Keymap::new(&cfg.keys),
+            store: Arc::new(Mutex::new(Store::new(Config::file(), &cfg))),
             cfg,
             save_at: None,
+            saves: 0,
+            save_failed: false,
+            pending_import: None,
             world: World::quick(),
             work: Work::new(wake),
             helpers: Default::default(),
@@ -610,18 +627,68 @@ impl App {
         false
     }
 
-    pub fn save(&mut self) {
+    /// The number of the next save, if there is anything to write to.
+    fn next_save(&mut self) -> Option<u64> {
         self.save_at = None;
         // Without a window, the settings are only a stand-in.
         if self.gone || self.headless && std::env::var_os("SIFT_HOME").is_none() {
-            return;
+            return None;
         }
         // Before there is a window, there are no tabs either.
         if !self.tabs.is_empty() {
             self.remember_tabs();
         }
-        if self.cfg.save(&Config::file()).is_ok() {
-            self.acts.push(Act::Saved);
+        self.saves += 1;
+        Some(self.saves)
+    }
+
+    /// Writes down what was changed. Disks can take their time, so nobody waits for it.
+    pub fn save(&mut self) {
+        let Some(n) = self.next_save() else { return };
+        let (store, cfg) = (self.store.clone(), self.cfg.clone());
+        self.work.run(move || (lock(&store).save(&cfg, n), cfg), |app, (done, sent)| app.saved(done, Some(sent)));
+    }
+
+    /// The same when there is no later, because the window is about to go.
+    pub fn save_now(&mut self) {
+        if let Some(n) = self.next_save() {
+            let done = lock(&self.store).save(&self.cfg, n);
+            self.saved(done, None);
+        }
+    }
+
+    /// Settings were written, or not. More may have been changed since they were `sent`.
+    fn saved(&mut self, done: std::io::Result<Saved>, sent: Option<Config>) {
+        match done {
+            Ok(s) => {
+                self.save_failed = false;
+                if s.wrote {
+                    self.acts.push(Act::Saved);
+                }
+                if let Some(new) = s.news {
+                    self.take_settings(match sent {
+                        Some(sent) if sent != self.cfg => store::rebase(&sent, &self.cfg, &new),
+                        _ => new,
+                    });
+                }
+            }
+            Err(e) => {
+                // It may work again in a moment. Until then, saying it once is enough.
+                self.save_at = self.save_at.or(Some(self.ui.now + 10.0));
+                if !std::mem::replace(&mut self.save_failed, true) {
+                    self.warn(format!("Your settings can\u{2019}t be saved at the moment. {}", fileops::Error::from(e)));
+                }
+            }
+        }
+    }
+
+    /// Says where the settings come from, and what their owner should know about that.
+    pub fn use_store(&mut self, store: Store, problem: Option<String>) {
+        let file = store.path().to_path_buf();
+        *lock(&self.store) = store;
+        match problem {
+            Some(p) => self.warn(p),
+            None => self.work.maybe(move || { store::back_up(&file); None::<()> }, |_, _| {}),
         }
     }
 
@@ -658,7 +725,9 @@ impl App {
     /// Catches up with what happened while no window was open.
     pub fn wake(&mut self, now: f64) {
         self.ui.now = now;
-        self.cfg = Config::load(&Config::file());
+        let (store, cfg, problem) = Store::open(Config::file());
+        self.cfg = cfg;
+        self.use_store(store, problem);
         self.system_dark = reg::apps_use_dark();
         self.keys = Keymap::new(&self.cfg.keys);
         self.first_pins();
