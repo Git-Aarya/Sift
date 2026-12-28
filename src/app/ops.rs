@@ -428,9 +428,6 @@ impl App {
     /// Puts the selection into a new folder.
     pub fn folder_from(&mut self) {
         let files = self.chosen_on_disk();
-        if files.is_empty() {
-            return self.run(Cmd::NewFolder);
-        }
         self.make_folder(move |app, to| {
             // Undone in one go: the files go back, and then the folder.
             app.transfer(files, to, true);
@@ -701,7 +698,7 @@ impl App {
     }
 
     pub fn terminal(&mut self) {
-        let Some(dir) = self.folders_or_here().into_iter().next() else { return };
+        let Some(dir) = self.one_folder() else { return };
         let (program, args) = terminal(&self.cfg.terminal, &dir);
         self.launch(&program, &args, Some(dir), |app, o| {
             if !o.failed.is_empty() {

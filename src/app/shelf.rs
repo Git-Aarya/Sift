@@ -103,7 +103,9 @@ impl App {
     pub fn empty_shelf(&mut self) {
         let old = std::mem::take(&mut self.cfg.shelf);
         self.changed();
-        if !old.is_empty() {
+        if old.is_empty() {
+            self.toast(glyph::SHELF, "There is nothing on the shelf");
+        } else {
             self.toast_with(glyph::SHELF, "The shelf is empty. The files are still where they were.", "Undo", move |app| app.put_on_shelf(old.clone()));
         }
     }

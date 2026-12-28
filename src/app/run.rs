@@ -10,6 +10,7 @@ use super::side::What;
 use super::{Act, App, Focus, Rename, Tab};
 use crate::cmd::{Cmd, Key};
 use crate::config::{Column, Density, Mode, Pin, ThemeMode, View};
+use crate::sys::drives::Known;
 use crate::ui::theme::{presets, TAGS};
 use crate::ui::{glyph, Field, Wid};
 
@@ -36,7 +37,40 @@ impl App {
         self.open_menu(items, from, id);
     }
 
+    /// Why a command can't do anything here, for people.
+    pub fn missing(&self, c: Cmd) -> Option<&'static str> {
+        use Cmd::*;
+        let p = self.here();
+        if p.picked.count == 0 {
+            // These can be about the open folder too.
+            let here = match c {
+                CopyPath => p.place.folder().is_some() || matches!(p.place, Place::Archive { .. }),
+                Extract | ExtractTo => return (!matches!(p.place, Place::Archive { .. })).then_some("Select an archive first"),
+                Properties | WhoUses | EditFile | Pin | Unpin | TagMenu | FolderColor | WindowsMenu => p.place.folder().is_some(),
+                // What the keyboard is on needn't be selected.
+                Open | Rename => return p.cursor.is_none().then_some("Select a file first"),
+                OpenBeside => true,
+                c => !super::palette::needs_files(c),
+            };
+            return (!here).then_some("Select a file or folder first");
+        }
+        let disk = p.on_disk() || matches!(p.place, Place::Net(_));
+        match c {
+            Restore if p.place != Place::Bin => Some("Only things in the Recycle Bin can be restored"),
+            Rename | BulkRename if !disk && !p.caps.rename => Some("Names can\u{2019}t be changed here"),
+            CopyPath if matches!(p.place, Place::Archive { .. }) => None,
+            OpenWith | OpenAdmin | EditFile | Reveal | CopyPath | Duplicate | FolderFrom | Properties | WhoUses | Compress | CompressAs | ToPdf | ToGif | Wallpaper | Pin | Unpin | FolderColor | WindowsMenu if !disk => {
+                Some(if p.place == Place::Bin { "Restore it first" } else { "Only for files on this PC. Copy it to a folder first." })
+            }
+            _ => None,
+        }
+    }
+
     pub fn run(&mut self, c: Cmd) {
+        if let Some(why) = self.missing(c) {
+            // The key for opening things is pressed for many reasons.
+            return if c != Cmd::Open { self.toast(c.icon(), why) };
+        }
         match c {
             Cmd::Back => self.go_back(false),
             Cmd::Forward => self.go_back(true),
@@ -116,7 +150,12 @@ impl App {
             Cmd::Paste => self.paste(),
             Cmd::PasteLink => self.paste_links(),
             Cmd::CopyPath => {
-                let paths = self.paths_or_here();
+                let p = self.here();
+                let paths = match &p.place {
+                    Place::Archive { .. } if p.picked.count > 0 => p.chosen_paths(),
+                    Place::Archive { file, inner } => vec![Place::path_in(file, inner)],
+                    _ => self.paths_or_here(),
+                };
                 if !paths.is_empty() {
                     let what = if paths.len() == 1 { "the path" } else { "the paths" };
                     self.copy_said(&paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\r\n"), what);
@@ -174,10 +213,13 @@ impl App {
             }
 
             Cmd::Pin | Cmd::Unpin => {
-                for p in self.folders_or_here() {
-                    if c == Cmd::Unpin || !self.is_pinned(&p) {
-                        self.set_pinned(&p, c == Cmd::Pin);
-                    }
+                let mut dirs = self.folders_or_here();
+                dirs.retain(|p| self.is_pinned(p) == (c == Cmd::Unpin));
+                if dirs.is_empty() {
+                    return self.toast(c.icon(), if c == Cmd::Pin { "This is in the sidebar already" } else { "This isn\u{2019}t pinned to the sidebar" });
+                }
+                for p in dirs {
+                    self.set_pinned(&p, c == Cmd::Pin);
                 }
             }
             Cmd::TagMenu => {
@@ -186,7 +228,7 @@ impl App {
             }
             Cmd::FolderColor => self.color_menu(),
             Cmd::Duplicates | Cmd::Space => {
-                if let Some(p) = self.folders_or_here().into_iter().next() {
+                if let Some(p) = self.one_folder() {
                     self.go(if c == Cmd::Space { Place::Space(p) } else { Place::Twins(p) });
                 }
             }
@@ -303,6 +345,17 @@ impl App {
         } else {
             picked
         }
+    }
+
+    /// The folder to do something with. A page without one, such as Home, stands for everything of
+    /// the user's.
+    pub fn one_folder(&self) -> Option<PathBuf> {
+        self.folders_or_here().into_iter().next().or_else(|| match &self.here().place {
+            Place::Archive { file, .. } => file.parent().map(Path::to_path_buf),
+            Place::Search { within: Some(p), .. } => Some(p.clone()),
+            Place::Compare { left, .. } => left.parent().map(Path::to_path_buf),
+            _ => Known::Home.path(),
+        })
     }
 
     pub fn set_pinned(&mut self, p: &Path, on: bool) {
@@ -501,6 +554,7 @@ impl App {
     fn edit_path(&mut self) {
         let text = match &self.here().place {
             Place::Folder(p) => p.to_string_lossy().into_owned(),
+            Place::Archive { file, inner } => Place::path_in(file, inner).to_string_lossy().into_owned(),
             Place::Search { text, .. } => text.clone(),
             _ => String::new(),
         };
@@ -578,13 +632,17 @@ impl App {
         let q = p.clone();
         let pane = self.here().id;
         let origin = self.here().place.clone();
+        let enter = text.ends_with(['\\', '/']) || matches!(&origin, Place::Archive { file, .. } if *file == p);
         self.work.run(
-            move || std::fs::metadata(&q).map(|m| m.is_dir()).ok(),
-            move |app, found| match found {
+            move || match std::fs::metadata(&q) {
+                Ok(m) if m.is_dir() => (true, Some(Place::Folder(q))),
+                found => (found.is_ok(), Place::into_archive(&q, enter)),
+            },
+            move |app, (there, place)| match place {
                 _ if app.here().id != pane || app.here().place != origin || app.path.field.text.trim() != text || app.focus != Focus::Files => {}
-                Some(true) if tab => app.add_tab(vec![Place::Folder(p)], true),
-                Some(true) => app.go(Place::Folder(p)),
-                Some(false) => app.reveal(&p),
+                Some(place) if tab => app.add_tab(vec![place], true),
+                Some(place) => app.go(place),
+                None if there => app.reveal(&p),
                 None if text.contains(['\\', '/', ':']) => app.go(Place::Folder(p)),
                 None => app.run_program(&text, here),
             },
@@ -860,6 +918,67 @@ mod tests {
         a.path_changed();
         a.key(Key::new(0x09));
         assert_eq!(a.path.field.text, new);
+    }
+
+    #[test]
+    fn commands_say_why_not() {
+        let mut s = super::super::stage::Stage::new("why-not", &["one.txt"]);
+        let said = |s: &mut super::super::stage::Stage, c: Cmd| {
+            s.0.toasts.clear();
+            s.0.run(c);
+            s.0.toasts.last().map(|t| t.text().to_string()).unwrap_or_default()
+        };
+        assert_eq!(said(&mut s, Cmd::Copy), "Select a file or folder first");
+        assert_eq!(said(&mut s, Cmd::Extract), "Select an archive first");
+        s.0.run(Cmd::TagMenu);
+        assert!(s.0.menu.take().is_some(), "the open folder can have tags");
+        s.0.here_mut().pick_only(0);
+        assert_eq!(said(&mut s, Cmd::Restore), "Only things in the Recycle Bin can be restored");
+        assert_eq!(said(&mut s, Cmd::Copy), "");
+        s.0.go(Place::Home);
+        s.settle();
+        for c in [Cmd::CopyPath, Cmd::Properties, Cmd::Pin, Cmd::TagMenu] {
+            assert_eq!(said(&mut s, c), "Select a file or folder first");
+        }
+        // What is about a folder takes everything of the user's there.
+        assert_eq!(s.0.one_folder(), Known::Home.path());
+    }
+
+    #[test]
+    fn addresses_lead_into_archives() {
+        let mut s = super::super::stage::Stage::new("into-archive", &["Sub/four.txt", "one.txt"]);
+        let zip = s.1.join("x.zip");
+        archive::create(&zip, &[s.1.join("Sub"), s.1.join("one.txt")], archive::Format::Zip, archive::Level::Normal, None, &archive::Control { cancel: &Default::default(), progress: &|_, _, _| {} }).unwrap();
+        let shown = |a: &App| (a.here().place.clone(), a.here().chosen().iter().map(|&c| a.here().name_at(c).into_string().unwrap()).collect::<Vec<_>>());
+        let go = |s: &mut super::super::stage::Stage, text: String| {
+            s.0.edit_path();
+            s.0.path.field.set(&text);
+            s.0.path_enter(Key::new(0x0d));
+            s.settle();
+        };
+        let inside = |inner: &str| Place::Archive { file: zip.clone(), inner: inner.into() };
+        go(&mut s, format!("{}\\sub", zip.display()));
+        assert_eq!(shown(&s.0), (inside("Sub"), vec![]));
+        // The address says where that is, and leads back there.
+        s.0.edit_path();
+        let text = s.0.path.field.text.clone();
+        assert_eq!(text, format!("{}\\Sub", zip.display()));
+        s.0.path_enter(Key::new(0x0d));
+        s.settle();
+        assert_eq!(shown(&s.0).0, inside("Sub"));
+        go(&mut s, format!("{}\\Sub\\four.txt", zip.display()));
+        assert_eq!(shown(&s.0), (inside("Sub"), vec!["four.txt".to_string()]));
+        s.0.run(Cmd::CopyPath);
+        assert_eq!(s.0.clip_text().unwrap(), format!("{}\\Sub\\four.txt", zip.display()));
+        go(&mut s, format!("{}\\nothing", zip.display()));
+        assert!(matches!(&s.0.here().state, State::Failed { title, .. } if title.contains("isn\u{2019}t there")));
+        // Without anything behind it, an archive is a file like any other.
+        s.0.go(Place::Home);
+        s.settle();
+        go(&mut s, zip.display().to_string());
+        assert_eq!(shown(&s.0), (Place::Folder(s.1.clone()), vec!["x.zip".to_string()]));
+        go(&mut s, format!("{}\\", zip.display()));
+        assert_eq!(shown(&s.0).0, inside(""));
     }
 
     #[test]

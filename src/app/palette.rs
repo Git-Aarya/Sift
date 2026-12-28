@@ -861,12 +861,13 @@ impl App {
                 if matches!(c, Cmd::Search | Cmd::NewMenu | Cmd::SortMenu | Cmd::ViewMenu | Cmd::MoreMenu | Cmd::ContextMenu) {
                     continue;
                 }
-                let usable = !needs_files(c) || self.here().picked.count > 0;
+                let why = self.missing(c);
+                let usable = why.is_none();
                 if !usable && !commands {
                     continue;
                 }
                 let mut r = Row::new(What::Run(c), c.title(), c.icon(), "Commands");
-                r.keys = if usable { self.keys.label(c) } else { "Select a file first".into() };
+                r.keys = why.map_or_else(|| self.keys.label(c), |w| w.split(". ").next().unwrap_or_default().into());
                 orders.extend(good(r, c.words()));
             }
             for (i, script) in self.cfg.scripts.iter().enumerate() {
@@ -1036,7 +1037,6 @@ impl App {
         self.close_palette();
         let to = |app: &mut App, p: Place| if m.shift { app.add_tab(vec![p], true) } else { app.go(p) };
         match what {
-            What::Run(c) if needs_files(c) && self.here().picked.count == 0 => self.toast(c.icon(), "Select a file first"),
             What::Run(c) => self.run(c),
             What::Script(i) => self.run_saved_script(i),
             What::Program(p) => {

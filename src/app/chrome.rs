@@ -253,8 +253,7 @@ impl App {
             Cmd::FullScreen => (true, self.full),
             Cmd::AsDetails | Cmd::AsTiles | Cmd::AsGrid => (!page, !page && p.view.mode.icon() == c.icon()),
             Cmd::SortMenu | Cmd::ViewMenu | Cmd::SelectAll | Cmd::Paste => (!page, false),
-            c if super::palette::needs_files(c) => (p.picked.count > 0, false),
-            _ => (true, false),
+            c => (self.missing(c).is_none(), false),
         }
     }
 
