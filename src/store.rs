@@ -30,6 +30,11 @@ pub struct Store {
     base: Vec<u8>,
     /// Which save was the last one.
     last: u64,
+    /// The last save that brought news from other windows, and what this window had then. Until it
+    /// has `heard` of them, that is what its settings have to be compared with.
+    told: u64,
+    sent: Vec<u8>,
+    pub heard: u64,
 }
 
 /// What came out of saving.
@@ -74,14 +79,27 @@ pub fn write(path: &Path, v: &impl Serialize) -> io::Result<()> {
         std::fs::create_dir_all(d)?;
     }
     let text = serde_json::to_vec_pretty(v)?;
-    // Nobody else may write to the same one.
-    let new = path.with_extension(format!("{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    let written = std::fs::File::create(&new).and_then(|mut f| {
-        f.write_all(&text)?;
-        // Otherwise a power cut could leave a file full of zeros under the right name.
-        f.sync_all()
-    });
-    let mut done = written.and_then(|()| std::fs::rename(&new, path));
+    if text.len() as u64 > MOST {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "The settings are too large to save."));
+    }
+    // Nobody else may write to the same one. A crash can have left some of them.
+    let (new, mut f) = loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let new = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+        match std::fs::File::create_new(&new) {
+            Ok(f) => break (new, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n % 100 != 99 => {}
+            Err(e) => return Err(e),
+        }
+    };
+    // Otherwise a power cut could leave a file full of zeros under the right name.
+    let written = f.write_all(&text).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&new);
+        return Err(e);
+    }
+    let mut done = std::fs::rename(&new, path);
     for _ in 0..TRIES {
         if done.is_ok() || !new.exists() {
             break;
@@ -160,8 +178,8 @@ fn together(base: &Value, mine: &Value, raw: &Value) -> Value {
             k if OWN.contains(&k) => Some(v.clone()),
             // An older version leaves the mark of a newer one alone.
             "version" => Some(raw.get(k).and_then(Value::as_u64).unwrap_or(0).max(VERSION as u64).into()),
-            // The names of tags belong to numbers, so they can't be put together one by one.
-            "tag_names" if base.get(k) != Some(v) => Some(v.clone()),
+            "tag_names" if base.get(k) != Some(v) => Some(tag_names(&base[k], v, &theirs[k])),
+            "accounts" if base.get(k) != Some(v) => Some(accounts(&base[k], v, &theirs[k], &raw[k])),
             _ => merge(base.get(k), Some(v), theirs.get(k), raw.get(k)),
         };
         match new {
@@ -170,6 +188,43 @@ fn together(base: &Value, mine: &Value, raw: &Value) -> Value {
         };
     }
     Value::Object(all)
+}
+
+/// Each position is a colour. A missing name means the usual one.
+fn tag_names(base: &Value, mine: &Value, theirs: &Value) -> Value {
+    let name = |v: &Value, i: usize| v[i].as_str().unwrap_or_default().to_string();
+    let len = |v: &Value| v.as_array().map_or(0, Vec::len);
+    let mut names = Vec::new();
+    for i in 0..len(mine).max(len(theirs)) {
+        let m = name(mine, i);
+        names.push(if m == name(base, i) { name(theirs, i) } else { m });
+    }
+    if names.iter().all(String::is_empty) {
+        names.clear();
+    }
+    json!(names)
+}
+
+/// A new name and new permissions can belong to the same account.
+fn accounts(base: &Value, mine: &Value, theirs: &Value, raw: &Value) -> Value {
+    fn rows(v: &Value) -> &[Value] {
+        v.as_array().map_or(&[], Vec::as_slice)
+    }
+    fn find<'a>(v: &'a Value, id: &Value) -> Option<&'a Value> {
+        rows(v).iter().find(|a| a.get("id") == Some(id))
+    }
+    let same_order = rows(mine).iter().map(|a| &a["id"]).eq(rows(base).iter().map(|a| &a["id"]));
+    let (first, second) = if same_order { (theirs, mine) } else { (mine, theirs) };
+    let mut all = Vec::new();
+    for a in rows(first).iter().chain(rows(second).iter().filter(|a| find(first, &a["id"]).is_none())) {
+        let id = &a["id"];
+        let (b, m, t) = (find(base, id), find(mine, id), find(theirs, id));
+        if b.is_some() && (m.is_none() || t.is_none()) {
+            continue;
+        }
+        all.extend(merge(b, m, t, find(raw, id)));
+    }
+    Value::Array(all)
 }
 
 /// One value: `theirs` is the part of `raw` that this version understands.
@@ -200,7 +255,7 @@ fn merge(base: Option<&Value>, mine: Option<&Value>, theirs: Option<&Value>, raw
 impl Store {
     /// For settings that didn't come from the file.
     pub fn new(path: PathBuf, cfg: &Config) -> Self {
-        Self { path, base: serde_json::to_vec(&value(cfg)).unwrap_or_default(), last: 0 }
+        Self { path, base: serde_json::to_vec(&value(cfg)).unwrap_or_default(), last: 0, told: 0, sent: Vec::new(), heard: 0 }
     }
 
     /// Reads the settings. The text is something their owner should know about them.
@@ -228,7 +283,7 @@ impl Store {
             }
         };
         let cfg = Config::from_value(&found);
-        (Self { base: serde_json::to_vec(&normal(&found)).unwrap_or_default(), path, last: 0 }, cfg, problem)
+        (Self { base: serde_json::to_vec(&normal(&found)).unwrap_or_default(), ..Self::new(path, &Config::default()) }, cfg, problem)
     }
 
     pub fn path(&self) -> &Path {
@@ -237,6 +292,13 @@ impl Store {
 
     fn known(&self) -> Value {
         serde_json::from_slice(&self.base).unwrap_or_default()
+    }
+    /// What the settings of this window were like before its latest changes.
+    fn before(&self) -> Value {
+        if self.told > self.heard {
+            return serde_json::from_slice(&self.sent).unwrap_or_default();
+        }
+        self.known()
     }
 
     /// Adds what was changed in this window to the file. `n` goes up with every save, so one that
@@ -257,20 +319,24 @@ impl Store {
                 (self.known(), false)
             }
         };
-        let all = together(&self.known(), &value(mine), &raw);
+        let all = together(&self.before(), &value(mine), &raw);
         let wrote = !there || all != raw;
         if wrote {
             write(&self.path, &all)?;
         }
         self.base = serde_json::to_vec(&normal(&all))?;
         let all = Config::from_value(&all);
-        Ok(Saved { wrote, news: (all != *mine).then_some(all) })
+        let news = (all != *mine).then_some(all);
+        (self.told, self.sent) = if news.is_some() { (n, serde_json::to_vec(mine)?) } else { (0, Vec::new()) };
+        Ok(Saved { wrote, news })
     }
 
     /// All settings after another window changed some, together with what was only changed here.
+    /// The window has to take them at once.
     pub fn again(&mut self, mine: &Config) -> Option<Config> {
         let Found::Good(raw) = read(&self.path) else { return None };
-        let all = Config::from_value(&together(&self.known(), &value(mine), &raw));
+        let all = Config::from_value(&together(&self.before(), &value(mine), &raw));
+        (self.told, self.sent) = (0, Vec::new());
         self.base = serde_json::to_vec(&normal(&raw)).unwrap_or_default();
         (all != *mine).then_some(all)
     }
@@ -314,6 +380,75 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
+    #[test]
+    fn one_account_in_two_windows() {
+        let base = Config::from_value(&json!({"accounts":[{"id":"a","service":"googledrive","label":"me","client_id":"client","host":"","write":false}]}));
+        let (mut a, mut b) = (base.clone(), base.clone());
+        a.accounts[0].name = "Work".into();
+        b.accounts[0].write = true;
+        let c = rebase(&base, &a, &b);
+        assert_eq!(c.accounts.len(), 1);
+        assert!(c.accounts[0].write);
+        assert_eq!(c.accounts[0].name, "Work");
+    }
+    #[test]
+    fn changes_before_the_news_arrive() {
+        let file = home("news", "");
+        let ((mut a, mut ca, _), (mut b, mut cb, _)) = (Store::open(file.clone()), Store::open(file.clone()));
+        cb.zoom = 1.5;
+        cb.pins.push(Pin { name: "b".into(), path: "C:\\b".into() });
+        b.save(&cb, 1).unwrap();
+        ca.show_hidden = true;
+        let first = a.save(&ca, 1).unwrap().news.unwrap();
+        // The disk was slow, so this was changed before the window heard of it.
+        let sent = ca.clone();
+        ca.show_ext = !ca.show_ext;
+        let second = a.save(&ca, 2).unwrap().news.unwrap();
+        let mut now = rebase(&sent, &ca, &first);
+        now = rebase(&ca, &now, &second);
+        a.heard = 2;
+        assert!(a.save(&now, 3).unwrap().news.is_none());
+        let c = Store::open(file.clone()).1;
+        assert_eq!((c.zoom, c.show_hidden, c.show_ext, c.pins.len()), (1.5, true, ca.show_ext, 1));
+        assert!(c == now);
+        end(&file);
+    }
+    #[test]
+    fn independent_tag_names() {
+        let file = home("tags", "");
+        let ((mut a, mut ca, _), (mut b, mut cb, _)) = (Store::open(file.clone()), Store::open(file.clone()));
+        ca.tag_names = vec!["Work".into(), String::new()];
+        cb.tag_names = vec![String::new(), "Home".into()];
+        a.save(&ca, 1).unwrap();
+        b.save(&cb, 1).unwrap();
+        assert_eq!(Store::open(file.clone()).1.tag_names, ["Work", "Home"]);
+        end(&file);
+    }
+    #[test]
+    fn settings_never_publish_a_failed_write() {
+        let file = home("failed-write", "{}");
+        // A leftover file that can be renamed but not written.
+        let mut held = Vec::new();
+        for i in 0..128 {
+            let tmp = file.with_extension(format!("{}-{i}.tmp", std::process::id()));
+            std::fs::write(&tmp, "unfinished").unwrap();
+            held.push(std::fs::File::options().read(true).share_mode(5).open(tmp).unwrap());
+        }
+        let _ = write(&file, &json!({"zoom":1.5}));
+        drop(held);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_ne!(text, "unfinished");
+        end(&file);
+    }
+    #[test]
+    fn oversized_save_keeps_last_good_file() {
+        let file = home("large", "{}");
+        let (mut s, mut c, _) = Store::open(file.clone());
+        note(&mut c, "big", &"a".repeat(MOST as usize));
+        assert!(s.save(&c, 1).is_err());
+        assert_eq!(json(&file), json!({}));
+        end(&file);
+    }
     #[test]
     fn saves_and_loads() {
         let file = home("whole", "");
