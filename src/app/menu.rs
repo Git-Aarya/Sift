@@ -714,7 +714,7 @@ impl App {
             out.push(self.item(Cmd::Paste).off(!self.can_paste()));
             out.push(self.item(Cmd::PasteLink).off(!self.can_paste()));
             if let Some(what) = self.undo_label() {
-                out.push(Item { label: format!("Undo {what}"), ..self.item(Cmd::Undo) });
+                out.push(Item::new(format!("Undo {what}"), glyph::UNDO, App::undo).keys(self.keys.label(Cmd::Undo)));
             }
             out.push(self.item(Cmd::Terminal).line());
             out.push(Item { label: "Open folder in editor".into(), ..self.item(Cmd::EditFile) });

@@ -133,7 +133,7 @@ impl App {
             Cmd::Duplicate => self.duplicate(),
             Cmd::Rename => self.start_rename(),
             Cmd::Delete | Cmd::Erase => self.delete(c == Cmd::Erase),
-            Cmd::Undo => self.undo(),
+            Cmd::Undo => self.undo_last(),
             Cmd::Redo => self.redo(),
             Cmd::NewFolder => self.make_folder(|_, _| {}),
             Cmd::NewFile => self.make_file("New text file.txt"),

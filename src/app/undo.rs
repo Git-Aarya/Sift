@@ -183,12 +183,29 @@ impl App {
         Past { what, change, id, made: Vec::new(), at: fileops::now(), marks: Vec::new() }
     }
 
+    /// Takes back what was done last. That can also be something only a notice knows the way back
+    /// from, such as other settings.
+    pub fn undo_last(&mut self) {
+        match self.undo_of_notice() {
+            Some(id) => self.toast_action(id),
+            None => self.undo(),
+        }
+    }
+
+    /// The notice that offers to undo something newer than the last change of files.
+    fn undo_of_notice(&self) -> Option<u32> {
+        let last = self.undo.last().map_or(0, |p| p.id);
+        self.toasts.iter().rfind(|t| t.is_undo()).map(|t| t.id).filter(|&id| id > last)
+    }
+
     pub fn undo_label(&self) -> Option<String> {
         self.undo.last().map(|p| p.what.clone())
     }
 
+    /// Takes back the last change of files.
     pub fn undo(&mut self) {
-        self.toasts.retain(|t| !t.is_undo());
+        let last = self.undo.last().map_or(0, |p| p.id);
+        self.toasts.retain(|t| !t.is_undo() || t.id < last);
         match self.undo.pop() {
             Some(p) => self.revert(p, false),
             None => self.toast(glyph::UNDO, "Nothing to undo"),
@@ -422,10 +439,12 @@ fn rekey<V>(map: &mut std::collections::BTreeMap<String, V>, new: &dyn Fn(&str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::stage::Stage;
+    use crate::cmd::Cmd;
 
     #[test]
     fn swapped_notes() {
-        let mut s = super::super::stage::Stage::new("swap-notes", &["a/x", "b/x"]);
+        let mut s = Stage::new("swap-notes", &["a/x", "b/x"]);
         let (a, b) = (s.1.join("a"), s.1.join("b"));
         s.0.set_note(&a.join("x"), "first");
         s.0.set_note(&b.join("x"), "second");
@@ -443,8 +462,32 @@ mod tests {
     }
 
     #[test]
+    fn a_notice_can_be_what_was_done_last() {
+        let mut s = Stage::new("undo-notice", &["a.txt"]);
+        let (a, b) = (s.1.join("a.txt"), s.1.join("b.txt"));
+        std::fs::rename(&a, &b).unwrap();
+        s.0.did("renaming \u{201c}a.txt\u{201d}", Change::Renamed(vec![(a.clone(), b.clone())]));
+        s.0.cfg.zoom = 1.5;
+        s.0.toast_with(glyph::SETTINGS, "Other settings", "Undo", |app| app.cfg.zoom = 1.0);
+        s.0.run(Cmd::Undo);
+        s.settle();
+        assert_eq!((s.0.cfg.zoom, b.is_file(), s.0.toasts.is_empty()), (1.0, true, true), "first the settings");
+        s.0.run(Cmd::Undo);
+        s.until(|_| a.is_file());
+        // The other way round, the older notice waits.
+        s.settle();
+        s.0.cfg.zoom = 1.5;
+        s.0.toast_with(glyph::SETTINGS, "Other settings", "Undo", |app| app.cfg.zoom = 1.0);
+        std::fs::rename(&a, &b).unwrap();
+        s.0.did("renaming \u{201c}a.txt\u{201d}", Change::Renamed(vec![(a.clone(), b.clone())]));
+        s.0.run(Cmd::Undo);
+        s.until(|_| a.is_file());
+        assert_eq!(s.0.cfg.zoom, 1.5);
+    }
+
+    #[test]
     fn failed_rename_undo() {
-        let mut s = super::super::stage::Stage::new("undo-blocked", &["old"]);
+        let mut s = Stage::new("undo-blocked", &["old"]);
         let (a, b) = (s.1.join("old"), s.1.join("new"));
         s.0.set_note(&a, "original");
         std::fs::rename(&a, &b).unwrap();

@@ -51,7 +51,7 @@ enum Ctl {
 }
 
 pub struct Toast {
-    id: u32,
+    pub id: u32,
     text: String,
     glyph: char,
     tint: Option<Color>,
