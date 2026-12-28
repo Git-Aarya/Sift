@@ -13,6 +13,7 @@ pub mod jobs;
 pub mod load;
 pub mod menu;
 pub mod ops;
+pub mod palette;
 pub mod pane;
 pub mod place;
 pub mod remote;
@@ -78,6 +79,8 @@ pub enum Focus {
     Rename,
     /// The controls of a dialog or page.
     Form,
+    /// The box that finds everything.
+    Palette,
 }
 
 /// The address bar while it is being typed in.
@@ -162,6 +165,9 @@ pub struct App {
     pub giving: bool,
     pub focus: Focus,
     pub menu: Option<Menu>,
+    pub palette: Option<Box<palette::Palette>>,
+    /// What the search can start.
+    programs: palette::Programs,
     /// The controls of whatever is on top: a page, or the dialog above it.
     pub form: Form,
     /// The page's controls while a dialog is above them, and what a dialog said when it closed.
@@ -250,6 +256,8 @@ impl App {
             giving: false,
             focus: Focus::Files,
             menu: None,
+            palette: None,
+            programs: Default::default(),
             form: Form::default(),
             page_form: Form::default(),
             form_said: Form::default(),
@@ -435,7 +443,8 @@ impl App {
             self.close_when_done = false;
             self.acts.push(Act::Close);
         }
-        self.rest_at = self.rest_helpers(now);
+        let index = self.index.open.rest().map(|left| now + left);
+        self.rest_at = self.rest_helpers(now).into_iter().chain(index).min_by(f64::total_cmp);
     }
 
     /// Whether the window may close right away. Otherwise asks what should become of the work that
@@ -544,6 +553,7 @@ impl App {
         self.draw_drop();
         self.draw_cards();
         self.draw_dialogs();
+        self.draw_palette();
         self.draw_menu();
     }
 }
