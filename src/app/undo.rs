@@ -47,6 +47,18 @@ impl Change {
             Change::Moved(v) | Change::Renamed(v) => v.iter().map(|p| p.1.clone()).collect(),
         }
     }
+    /// Folders in which something came or went.
+    fn dirs(&self) -> Vec<PathBuf> {
+        let all: Vec<&PathBuf> = match self {
+            Change::New(v) => v.iter().collect(),
+            Change::Gone(v) => v.iter().map(|b| &b.original).collect(),
+            Change::Moved(v) | Change::Renamed(v) => v.iter().flat_map(|p| [&p.0, &p.1]).collect(),
+        };
+        let mut dirs: Vec<PathBuf> = all.into_iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
+        dirs.sort();
+        dirs.dedup();
+        dirs
+    }
     /// The same change with only some of its files.
     fn only(&self, keep: impl Fn(usize) -> bool) -> Change {
         fn some<T: Clone>(v: &[T], keep: impl Fn(usize) -> bool) -> Vec<T> {
@@ -164,6 +176,7 @@ impl App {
         if change.len() == 0 {
             return;
         }
+        self.touch(&change.dirs());
         self.want_paths(&change.files());
         self.toast(if redo { glyph::REDO } else { glyph::UNDO }, format!("{} {what}", if redo { "Did again:" } else { "Undid" }));
         let past = self.past(what, change);

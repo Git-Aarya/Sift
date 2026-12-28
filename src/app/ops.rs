@@ -253,6 +253,7 @@ impl App {
             }
             let hit = match &p.place {
                 Place::Folder(f) => keys.contains(&path_key(f)),
+                Place::Compare { left, right } => dirs.iter().any(|d| [left, right].iter().any(|s| d.starts_with(s) || s.parent() == Some(d))),
                 Place::Bin | Place::Search { .. } | Place::Tag(_) | Place::Twins(_) => true,
                 _ => false,
             };
