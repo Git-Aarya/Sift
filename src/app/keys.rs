@@ -32,8 +32,9 @@ pub fn groups() -> Vec<(&'static str, char, &'static [Cmd])> {
 
 /// A shortcut that is being changed.
 pub struct Recorder {
-    cmd: Cmd,
-    keys: Vec<Key>,
+    /// Nothing for the keys that open Sift itself, wherever someone is.
+    pub cmd: Option<Cmd>,
+    pub keys: Vec<Key>,
 }
 
 /// Every shortcut of a command, in the words of the settings file.
@@ -167,12 +168,12 @@ impl App {
     /// Asks for the keys that should run a command.
     pub fn record_key(&mut self, c: Cmd) {
         let keys = written(&self.cfg.keys, c).split_whitespace().filter_map(Key::parse).collect();
-        self.recording = Some(Recorder { cmd: c, keys });
+        self.recording = Some(Recorder { cmd: Some(c), keys });
         let d = Dialog::new(c.title().trim_end_matches('\u{2026}'), c.icon(), |app| app.draw_recorder())
             .wide(420.0)
             .ok("Save", move |app| {
                 if let Some(r) = app.recording.take() {
-                    assign(&mut app.cfg.keys, r.cmd, &r.keys);
+                    assign(&mut app.cfg.keys, c, &r.keys);
                     app.keys_changed();
                 }
             })
@@ -185,7 +186,7 @@ impl App {
         self.open_dialog(d);
     }
 
-    fn draw_recorder(&mut self) {
+    pub fn draw_recorder(&mut self) {
         let Some(r) = &self.recording else { return };
         let (cmd, keys) = (r.cmd, r.keys.clone());
         self.f_note("Press the keys you want for this.");
@@ -217,10 +218,17 @@ impl App {
             x = b.right() + 8.0;
         }
         self.f_gap(10.0);
-        let taken: Vec<String> = keys.iter().filter_map(|k| self.keys.find(*k).filter(|&o| o != cmd).map(|o| format!("{} is \u{201c}{}\u{201d} right now. Saving takes it away from there.", k.label(), o.title()))).collect();
+        let used = keys.iter().filter(|_| cmd.is_some());
+        let taken: Vec<String> = used.filter_map(|k| self.keys.find(*k).filter(|&o| Some(o) != cmd).map(|o| format!("{} is \u{201c}{}\u{201d} right now. Saving takes it away from there.", k.label(), o.title()))).collect();
         let (small, warn) = (self.ui.f.small, self.ui.t.warn);
         let r = self.form.take(40.0);
-        let (text, ink): (String, Color) = if taken.is_empty() { ("More than one is fine. Enter saves, Esc goes back.".into(), c3) } else { (taken.join(" "), warn) };
+        let (text, ink): (String, Color) = if cmd.is_none() {
+            ("Windows wants two of Ctrl, Alt and Shift with them. Without any keys, none are set.".into(), c3)
+        } else if taken.is_empty() {
+            ("More than one is fine. Enter saves, Esc goes back.".into(), c3)
+        } else {
+            (taken.join(" "), warn)
+        };
         self.ui.para(&text, r, small, 17.0, 2, Align::Left, ink);
     }
 
@@ -233,6 +241,12 @@ impl App {
             return false;
         }
         if Key::parse(&k.text()) != Some(k) {
+            return true;
+        }
+        if r.cmd.is_none() {
+            if super::desktop::works_anywhere(k) {
+                r.keys = vec![k];
+            }
             return true;
         }
         if !r.keys.contains(&k) {
