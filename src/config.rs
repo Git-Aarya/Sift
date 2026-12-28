@@ -295,6 +295,11 @@ config! {
     /// The same for programs that were started from the search.
     launches: BTreeMap<String, u32> = BTreeMap::new(),
     recent: Vec<Opened> = Vec::new(),
+    /// Files that were collected to do something with all of them.
+    shelf: Vec<PathBuf> = Vec::new(),
+    show_shelf: bool = false,
+    /// Offers a place to collect files on while some are dragged.
+    shelf_hint: bool = true,
     /// The folders that things were moved or copied to last.
     sent: Vec<PathBuf> = Vec::new(),
     /// Whether to remember what was opened and which folders are used most.
