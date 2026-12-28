@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use super::App;
+use crate::sys::errors::careful;
 
 pub type Then = Box<dyn FnOnce(&mut App) + Send>;
 type Job = Box<dyn FnOnce() + Send>;
@@ -57,20 +58,16 @@ impl Work {
 
     /// Runs `job` on a worker and then `then` on the UI thread with what it returned.
     pub fn run<T: Send + 'static>(&self, job: impl FnOnce() -> T + Send + 'static, then: impl FnOnce(&mut App, T) + Send + 'static) {
-        let tx = self.tx.clone();
-        self.start(Box::new(move || {
-            let v = job();
-            tx.send(move |app| then(app, v));
-        }));
+        self.maybe(move || Some(job()), then);
     }
 
     /// The same for work that usually finds nothing, and then doesn't wake anybody.
     pub fn maybe<T: Send + 'static>(&self, job: impl FnOnce() -> Option<T> + Send + 'static, then: impl FnOnce(&mut App, T) + Send + 'static) {
         let tx = self.tx.clone();
-        self.start(Box::new(move || {
-            if let Some(v) = job() {
-                tx.send(move |app| then(app, v));
-            }
+        self.start(Box::new(move || match careful(job) {
+            Some(Some(v)) => tx.send(move |app| then(app, v)),
+            Some(None) => {}
+            None => tx.send(App::tell_mistake),
         }));
     }
 
@@ -90,7 +87,11 @@ impl Work {
     /// it can't use up the pool.
     pub fn slow(&self, job: impl FnOnce(Tx) + Send + 'static) {
         let tx = self.tx.clone();
-        spawn("slow", move || job(tx));
+        spawn("slow", move || {
+            if careful(|| job(tx.clone())).is_none() {
+                tx.send(App::tell_mistake);
+            }
+        });
     }
 
     pub fn next(&self) -> Option<Then> {
