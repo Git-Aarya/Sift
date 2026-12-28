@@ -9,6 +9,7 @@ use gfx::{hash_of, Align, Color, Corners, FxSet, Rect};
 use super::flow::{Flow, Make};
 use super::pane::{Fix, Pane, State};
 use super::place::{known_glyph, Place, PUBLIC_GITHUB};
+use super::thumbs::{self, Thumbs, Want};
 use super::world::World;
 use super::{App, Focus, Grab, Rename};
 use crate::cmd::Cmd;
@@ -97,6 +98,7 @@ struct Pen<'a> {
     cfg: &'a Config,
     world: &'a World,
     cut: &'a FxSet<PathBuf>,
+    thumbs: &'a mut Thumbs,
     rename: Option<&'a mut Rename>,
     today: Ticks,
     /// The pane has the keyboard.
@@ -105,12 +107,63 @@ struct Pen<'a> {
 }
 
 impl Pen<'_> {
+    /// Hidden files are paler, and so are those that wait to be moved.
+    fn alpha(&self, p: &Pane, i: usize) -> f32 {
+        let a = if p.list.entries[i].is_hidden() { 0.55 } else { 1.0 };
+        if !self.cut.is_empty() && self.cut.contains(&p.list.path(i)) { a * 0.45 } else { a }
+    }
+
+    /// What a file looks like, as large as fits into `r`, or else its icon at size `s`.
+    fn art(&mut self, p: &Pane, i: usize, r: Rect, s: f32, large: bool) {
+        let e = &p.list.entries[i];
+        let Some(want) = thumbs::want(e.kind, p.list.ext(i), large, self.cfg.system_icons).filter(|w| *w != Want::TypeIcon || !p.extra.colors.contains_key(&(i as u32))) else {
+            return self.icon(p, i, r, s);
+        };
+        let k = self.ui.c.scale;
+        let room = if want == Want::Thumb { (r.w, r.h) } else { (s, s) };
+        let Some((art, shown)) = self.thumbs.get(p, i, want, room.0.min(room.1) * k, self.ui.now) else {
+            return self.icon(p, i, r, s);
+        };
+        if shown < 1.0 {
+            self.ui.moving = true;
+            // Fading both at once would let the background shine through in between.
+            if shown < 0.5 {
+                self.icon(p, i, r, s);
+            }
+        }
+        let (w, h) = art.img.fit(room.0 * k, room.1 * k);
+        // On whole pixels, or a picture of the right size would be blurred for nothing.
+        let b = r.center((w.round() / k).max(1.0), (h.round() / k).max(1.0));
+        let alpha = self.alpha(p, i) * shown;
+        let round = if want == Want::Thumb && art.solid { 5.0f32.min(b.w * 0.2).min(b.h * 0.2) } else { 0.0 };
+        self.ui.c.image(&art.img, b, round, alpha);
+        if want == Want::Thumb && art.solid {
+            let edge = self.ui.t.text.a(0.14 * alpha);
+            self.ui.c.stroke(b, round, edge);
+            if e.kind == Kind::Video && b.w > 40.0 {
+                let d = (b.w.min(b.h) * 0.22).clamp(16.0, 30.0);
+                let play = Rect::new(b.x + 6.0, b.bottom() - d - 6.0, d, d);
+                self.ui.c.round(play, d * 0.5, Color::BLACK.a(0.62 * alpha));
+                self.ui.c.icon(glyph::PLAY, play, d * 0.5, Color::WHITE.a(alpha));
+            }
+        }
+        if e.link || e.kind == Kind::Shortcut {
+            self.arrow(b);
+        }
+    }
+
+    /// Links get the small arrow everyone knows.
+    fn arrow(&mut self, b: Rect) {
+        let d = (b.w.min(b.h) * 0.42).clamp(9.0, 22.0);
+        let a = Rect::new(b.x, b.bottom() - d, d, d);
+        let (fill, ink) = (self.ui.t.surface, self.ui.t.link);
+        self.ui.c.round(a, d * 0.25, fill);
+        self.ui.c.icon(glyph::SHARE, a, d * 0.72, ink);
+    }
+
     fn icon(&mut self, p: &Pane, i: usize, r: Rect, s: f32) {
         let e = &p.list.entries[i];
-        let mut alpha = if e.is_hidden() { 0.55 } else { 1.0 };
-        if !self.cut.is_empty() && self.cut.contains(&p.list.path(i)) {
-            alpha *= 0.45;
-        }
+        let alpha = self.alpha(p, i);
         let b = r.center(s, s);
         if e.is_dir() {
             let color = p.extra.colors.get(&(i as u32)).map(|&c| TAGS[c as usize % 8].1).unwrap_or(self.ui.t.folder);
@@ -122,13 +175,8 @@ impl Pen<'_> {
         } else {
             self.icons.file(self.ui, b, s, e.kind, p.list.ext(i), alpha);
         }
-        // Links get the small arrow everyone knows.
         if e.link || e.kind == Kind::Shortcut {
-            let d = (s * 0.42).clamp(9.0, 22.0);
-            let a = Rect::new(b.x, b.bottom() - d, d, d);
-            let (fill, ink) = (self.ui.t.surface, self.ui.t.link);
-            self.ui.c.round(a, d * 0.25, fill);
-            self.ui.c.icon(glyph::SHARE, a, d * 0.72, ink);
+            self.arrow(b);
         }
     }
 
@@ -204,7 +252,7 @@ impl Pen<'_> {
         }
         let s = self.cfg.density.icon();
         let icon = b.cut_left(s);
-        self.icon(p, i, icon, s);
+        self.art(p, i, icon, s, false);
         b.cut_left(10.0);
         let right = cols.first().map(|c| r.x + c.x - 8.0).unwrap_or(b.right());
         b.w = (right - b.x).max(20.0);
@@ -270,7 +318,7 @@ impl Pen<'_> {
         self.back(p, pos, r, 8.0);
         let mut b = r.inset(8.0, 0.0);
         let icon = b.cut_left(42.0);
-        self.icon(p, i, icon, 38.0);
+        self.art(p, i, icon.center(42.0, 42.0), 38.0, true);
         b.cut_left(8.0);
         let (body, small) = (self.ui.f.body, self.ui.f.small);
         let (text, text3) = (self.ui.t.text, self.ui.t.text3);
@@ -297,7 +345,7 @@ impl Pen<'_> {
         let s = p.view.icon;
         let art = Rect::new(r.x, r.y + 9.0, r.w, s);
         let e = p.list.entries[i];
-        self.icon(p, i, art, (s * 0.82).min(140.0));
+        self.art(p, i, art.inset(8.0, 0.0), (s * 0.82).min(140.0), true);
         let (body, text) = (self.ui.f.body, self.ui.t.text);
         let label = Rect::new(r.x + 7.0, art.bottom() + 7.0, r.w - 14.0, 34.0);
         if self.rename.as_ref().is_some_and(|re| re.pane == p.id && re.row == i) {
@@ -403,7 +451,7 @@ impl App {
     }
 
     fn draw_list(&mut self, side: u8, mut r: Rect) {
-        let App { ui, icons, tabs, tab, cfg, world, cut, rename, focus, grab, index, .. } = self;
+        let App { ui, icons, thumbs, tabs, tab, cfg, world, cut, rename, focus, grab, index, .. } = self;
         let t = &mut tabs[*tab];
         let active = t.active == side as usize;
         let p = &mut t.panes[side as usize];
@@ -462,7 +510,7 @@ impl App {
         let top = p.scroll.at;
         ui.c.push_clip(r);
         let rename = rename.as_mut().filter(|re| re.pane == p.id && *focus == Focus::Rename);
-        let mut pen = Pen { ui, icons, cfg, world, cut, rename, today, active: active && ui_has_files(*focus), side };
+        let mut pen = Pen { ui, icons, thumbs, cfg, world, cut, rename, today, active: active && ui_has_files(*focus), side };
         for pos in p.flow.range(top, top + r.h) {
             let q = p.flow.rect(pos).offset(r.x, r.y - top);
             match p.flow.mode {
