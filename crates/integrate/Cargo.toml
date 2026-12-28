@@ -1,0 +1,11 @@
+[package]
+name = "integrate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "How Windows gets to know Sift"
+
+[dependencies]
+serde.workspace = true
+windows.workspace = true
