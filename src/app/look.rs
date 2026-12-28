@@ -393,8 +393,10 @@ impl App {
                 Place::Cloud { .. } => remote.map(|r| r.who.clone()).unwrap_or_default(),
                 _ => dir.map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
             };
+            // Two accounts may call different things the same.
+            let whose = if let Place::Cloud { account, .. } = &p.place { account.as_str() } else { "" };
             return Subject {
-                key: hash_of(&(dir.map(|d| d.as_os_str().as_encoded_bytes()), p.list.name_bytes(i), remote.map(|r| r.id.as_str()))),
+                key: hash_of(&(dir.map(|d| d.as_os_str().as_encoded_bytes()), p.list.name_bytes(i), remote.map(|r| (whose, r.id.as_str())))),
                 stamp: hash_of(&(e.modified, e.size, e.attrs)),
                 name: p.list.name(i).into_owned(),
                 kind: e.kind,

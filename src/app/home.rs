@@ -427,7 +427,8 @@ impl App {
                 let id = app.on_place(Place::Cloud { account: acc.id.clone(), trail: Vec::new() });
                 app.tile(id, r, None);
                 app.badge(service_glyph(acc.service), Rect::new(r.x + 11.0, r.y, 34.0, r.h), link);
-                app.two_lines(&acc.label, service_name(acc.service), text);
+                let what = service_name(acc.service);
+                app.two_lines(acc.title(), &if acc.name.is_empty() { what.to_string() } else { format!("{what}, {}", acc.label) }, text);
             } else if i < b {
                 let s = &synced[i - a];
                 let id = app.on_place(Place::Folder(s.path.clone()));

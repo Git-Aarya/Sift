@@ -476,7 +476,7 @@ impl Names<'_> {
         if let Some(owner) = id.strip_prefix(PUBLIC_GITHUB) {
             return owner.into();
         }
-        self.cfg.accounts.iter().find(|a| a.id == id).map(|a| a.label.clone()).unwrap_or_else(|| "Account".into())
+        self.cfg.accounts.iter().find(|a| a.id == id).map(|a| a.title().to_string()).unwrap_or_else(|| "Account".into())
     }
 
     pub fn glyph(&self, p: &Place) -> char {

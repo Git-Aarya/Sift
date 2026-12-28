@@ -803,8 +803,9 @@ impl App {
                 let mut r = Row::new(what, s.title.clone(), s.glyph, "Places");
                 r.tint = s.tint;
                 r.keys = if s.used.is_some() { s.note.clone() } else { String::new() };
-                let more = if s.title == "Recycle Bin" { "trash deleted" } else { "" };
-                places.extend(good(r, more));
+                r.note = s.tip.clone();
+                let more = if s.title == "Recycle Bin" { "trash deleted".into() } else { s.tip.to_lowercase() };
+                places.extend(good(r, &more));
             }
             // Folders that are open are where things go most often.
             for (i, t) in self.tabs.iter().enumerate() {
@@ -957,7 +958,7 @@ impl App {
                     let Some(p) = app.palette.as_mut().filter(|p| p.run == run) else { return };
                     let q = super::parse_query(&text);
                     p.clouds.extend(all.into_iter().map(|i| {
-                        let mut r = Row::new(What::Remote(a.id.clone(), Box::new(i.clone())), i.name.clone(), service_glyph(a.service), &a.label);
+                        let mut r = Row::new(What::Remote(a.id.clone(), Box::new(i.clone())), i.name.clone(), service_glyph(a.service), a.title());
                         (r.marks, r.note, r.keys) = (q.marks(&i.name), i.note.clone(), fmt::friendly_date(fmt::from_unix(i.modified), fmt::today()));
                         r
                     }));
