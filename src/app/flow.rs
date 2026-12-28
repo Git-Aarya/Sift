@@ -38,12 +38,12 @@ impl Flow {
     pub fn new(m: Make) -> Self {
         let w = m.width.max(1.0);
         let (pad, gap, want, h) = match m.mode {
-            Mode::Details => (6.0, 0.0, w, m.row),
+            Mode::Details | Mode::Columns => (6.0, 0.0, w, m.row),
             Mode::Tiles => (8.0, 4.0, 236.0, 58.0),
             Mode::Grid => (8.0, 4.0, m.icon + 28.0, m.icon + 58.0),
         };
         let room = (w - pad * 2.0).max(1.0);
-        let cols = if m.mode == Mode::Details { 1 } else { (((room + gap) / (want + gap)) as usize).max(1) };
+        let cols = if matches!(m.mode, Mode::Details | Mode::Columns) { 1 } else { (((room + gap) / (want + gap)) as usize).max(1) };
         // Spread what is left over the columns, so the right edge lines up.
         let cw = (room - gap * (cols - 1) as f32) / cols as f32;
         let head = if m.groups.is_empty() { 0.0 } else { 36.0 };

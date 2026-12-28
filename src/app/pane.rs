@@ -8,6 +8,7 @@ use fileops::bin::Binned;
 use gfx::{FxMap, FxSet, Rect};
 
 use super::arrange::{arrange, mostly_pictures, Extra, Rules, Section};
+use super::columns::Across;
 use super::flow::Flow;
 use super::place::Place;
 use crate::config::{Column, Config, Group, Mode, View};
@@ -85,6 +86,15 @@ fn usual_view(place: &Place, cfg: &Config) -> View {
     }
 }
 
+/// Whether folders can be shown beside each other there.
+fn has_columns(place: &Place, cfg: &Config) -> bool {
+    match place {
+        Place::Folder(_) | Place::Archive { .. } => true,
+        Place::Cloud { account, .. } => !cfg.accounts.iter().any(|a| a.id == *account && a.service.is_mail()),
+        _ => false,
+    }
+}
+
 /// A place in the history, and how it looked when it was left.
 #[derive(Clone)]
 pub struct Spot {
@@ -152,7 +162,17 @@ pub struct Pane {
     /// Names to select once they show up, and whether to start renaming the first.
     pub want: Vec<OsString>,
     pub want_rename: bool,
+    /// Select the first item as soon as there is one.
+    pub want_first: bool,
     pub restore: Option<f32>,
+    /// Scroll to the cursor with the next frame. At once, when true.
+    pub see: Option<bool>,
+    /// Folders are shown beside each other, wherever that is possible.
+    pub columns: bool,
+    pub across: Across,
+    /// The list this one stands beside, when it is a column, and which column it is.
+    pub owner: u32,
+    pub column: u8,
 }
 
 impl Pane {
@@ -191,7 +211,13 @@ impl Pane {
             stale: None,
             want: Vec::new(),
             want_rename: false,
+            want_first: false,
             restore: None,
+            see: None,
+            columns: cfg.in_columns,
+            across: Across::default(),
+            owner: 0,
+            column: 0,
         };
         p.use_view(cfg);
         p
@@ -201,6 +227,86 @@ impl Pane {
         let key = self.place.key();
         self.own_view = cfg.views.contains_key(&key);
         self.view = cfg.views.get(&key).cloned().unwrap_or_else(|| usual_view(&self.place, cfg));
+        if self.columns && has_columns(&self.place, cfg) {
+            self.view.mode = Mode::Columns;
+        }
+    }
+
+    /// Keeps how it is shown now for this place. When it only stopped showing columns, that is not
+    /// a choice about this place, so nothing is kept unless there is something special about it.
+    pub fn keep_view(&mut self, cfg: &mut Config, left_columns: bool) {
+        let (key, usual) = (self.place.key(), usual_view(&self.place, cfg));
+        let mut v = self.view.clone();
+        if v.mode == Mode::Columns {
+            v.mode = cfg.views.get(&key).unwrap_or(&usual).mode;
+        }
+        self.own_view = !left_columns || v != usual;
+        if self.own_view {
+            cfg.views.insert(key, v);
+        } else {
+            cfg.views.remove(&key);
+        }
+    }
+
+    /// Swaps what two panes show, with everything that is known about it. Each keeps its own
+    /// history and whatever is typed in it.
+    pub fn trade(&mut self, o: &mut Pane) {
+        use std::mem::swap;
+        swap(&mut self.place, &mut o.place);
+        swap(&mut self.list, &mut o.list);
+        swap(&mut self.sets, &mut o.sets);
+        swap(&mut self.extra, &mut o.extra);
+        swap(&mut self.bin, &mut o.bin);
+        swap(&mut self.caps, &mut o.caps);
+        swap(&mut self.note, &mut o.note);
+        swap(&mut self.view, &mut o.view);
+        swap(&mut self.own_view, &mut o.own_view);
+        swap(&mut self.order, &mut o.order);
+        swap(&mut self.groups, &mut o.groups);
+        swap(&mut self.flow, &mut o.flow);
+        swap(&mut self.area, &mut o.area);
+        swap(&mut self.scroll, &mut o.scroll);
+        swap(&mut self.picked, &mut o.picked);
+        swap(&mut self.cursor, &mut o.cursor);
+        swap(&mut self.anchor, &mut o.anchor);
+        swap(&mut self.state, &mut o.state);
+        swap(&mut self.watch, &mut o.watch);
+        swap(&mut self.stale, &mut o.stale);
+        // Whatever is still being read was meant for the other one.
+        for p in [self, o] {
+            p.run += 1;
+            p.cancel.cancel();
+            p.cancel = Cancel::new();
+        }
+    }
+
+    /// The place an item leads to, when it is a folder.
+    pub fn inside(&self, pos: usize) -> Option<Place> {
+        if pos >= self.len() || !self.entry(pos).is_dir() {
+            return None;
+        }
+        match &self.place {
+            Place::Archive { file, inner } => {
+                let name = self.list.name(self.row(pos));
+                Some(Place::Archive { file: file.clone(), inner: if inner.is_empty() { name.into() } else { format!("{inner}/{name}") } })
+            }
+            Place::Cloud { account, trail } => {
+                let item = self.list.remote.get(self.row(pos))?;
+                let mut trail = trail.clone();
+                trail.push(super::place::Step { id: item.id.clone(), name: item.name.clone() });
+                Some(Place::Cloud { account: account.clone(), trail })
+            }
+            Place::Bin => None,
+            _ => Some(Place::Folder(self.path(pos))),
+        }
+    }
+
+    /// The position of the only selected item.
+    pub fn only(&self) -> Option<usize> {
+        if self.picked.count != 1 {
+            return None;
+        }
+        self.cursor.filter(|&c| c < self.len() && self.is_picked(c)).or_else(|| self.chosen().first().copied())
     }
 
     pub fn len(&self) -> usize {
@@ -250,7 +356,7 @@ impl Pane {
                 }
             }
         }
-        if !same && !self.own_view && cfg.auto_view && matches!(self.place, Place::Folder(_)) && mostly_pictures(&self.list) {
+        if !same && !self.own_view && cfg.auto_view && self.view.mode != Mode::Columns && matches!(self.place, Place::Folder(_)) && mostly_pictures(&self.list) {
             self.view.mode = Mode::Grid;
         }
         self.mark(cfg);
@@ -267,7 +373,9 @@ impl Pane {
             // The file is gone: stay about where it was.
             same.or_else(|| (!self.order.is_empty()).then(|| old.min(self.len() - 1)))
         });
-        self.find_wanted();
+        if self.find_wanted() {
+            self.see = Some(!same);
+        }
     }
 
     /// Identifies a row across two readings of the same place.

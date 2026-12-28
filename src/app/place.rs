@@ -1,5 +1,6 @@
 //! Where a pane can be: a folder on this PC, or one of the other lists and pages the app offers.
 
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use connect::Service;
@@ -176,6 +177,18 @@ impl Place {
             Place::Twins(p) => Some(Place::Folder(p.clone())),
             Place::Search { within: Some(p), .. } => Some(Place::Folder(p.clone())),
             _ => Some(Place::Home),
+        }
+    }
+
+    /// What it is called in the place it is in.
+    pub fn leaf(&self) -> Option<OsString> {
+        match self {
+            Place::Archive { file, inner } => match inner.rsplit('/').next() {
+                Some(n) if !n.is_empty() => Some(n.into()),
+                _ => file.file_name().map(|n| n.to_os_string()),
+            },
+            Place::Cloud { trail, .. } => trail.last().map(|s| s.name.clone().into()),
+            p => p.folder().and_then(Path::file_name).map(|n| n.to_os_string()),
         }
     }
 
