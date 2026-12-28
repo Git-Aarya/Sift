@@ -235,10 +235,36 @@ fn exchange(client: &Client, url: &str, fields: &[(&str, &str)], c: &Cancel) -> 
         Ok(t)
     }
 }
+/// What the page of the service is told about the account. Most browsers are signed in already, and
+/// if it wasn't told anything, it would connect that account again when someone wants another one.
+fn which(google: bool, who: &str) -> Vec<(&'static str, &str)> {
+    let mut out = Vec::new();
+    if google {
+        // Only with both of these does Google always hand out something that lasts.
+        out.push(("access_type", "offline"));
+        out.push((
+            "prompt",
+            if who.is_empty() {
+                "select_account consent"
+            } else {
+                "consent"
+            },
+        ));
+    } else if who.is_empty() {
+        out.push(("prompt", "select_account"));
+    }
+    if !who.is_empty() {
+        out.push(("login_hint", who));
+    }
+    out
+}
+/// Signs in on the page of the service. `who` is the address to do it with, if it has to be a
+/// certain one; otherwise the page asks.
 pub fn sign_in(
     service: Service,
     app: &AppId,
     write: bool,
+    who: &str,
     open_browser: &dyn Fn(&str),
     cancel: &Cancel,
 ) -> Result<(Account, Secret)> {
@@ -257,21 +283,18 @@ pub fn sign_in(
     let mut random_bytes = random::<32>()?;
     let mut verifier = base64url(&random_bytes);
     wipe(&mut random_bytes);
-    let query = form(&[
+    let challenge = challenge(&verifier)?;
+    let mut query = vec![
         ("response_type", "code"),
         ("client_id", client_id),
         ("scope", cfg.scope),
         ("redirect_uri", &redirect),
         ("state", &state),
         ("code_challenge_method", "S256"),
-        ("code_challenge", &challenge(&verifier)?),
-    ]);
-    let extra = if cfg.google {
-        "&access_type=offline&prompt=consent"
-    } else {
-        ""
-    };
-    open_browser(&format!("{}?{query}{extra}", cfg.auth));
+        ("code_challenge", &challenge),
+    ];
+    query.extend(which(cfg.google, who));
+    open_browser(&format!("{}?{}", cfg.auth, form(&query)));
     let mut code = listen(listener, &state, cancel).inspect_err(|_| clear(&mut verifier))?;
     let client = Client::new();
     let mut fields = vec![
@@ -303,6 +326,7 @@ pub fn sign_in(
             id: id()?,
             service,
             label: label.into(),
+            name: String::new(),
             client_id: client_id.into(),
             host: String::new(),
         },
@@ -469,6 +493,20 @@ mod tests {
         .is_ok());
     }
     #[test]
+    fn the_page_asks_which_account() {
+        let said = |google, who| form(&which(google, who));
+        assert_eq!(
+            said(true, ""),
+            "access_type=offline&prompt=select_account%20consent"
+        );
+        assert_eq!(said(false, ""), "prompt=select_account");
+        assert_eq!(
+            said(true, "a+b@example.com"),
+            "access_type=offline&prompt=consent&login_hint=a%2Bb%40example.com"
+        );
+        assert_eq!(said(false, "me@example.com"), "login_hint=me%40example.com");
+    }
+    #[test]
     fn unfinished_callback() {
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let mut s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
@@ -513,6 +551,7 @@ mod tests {
             service: Service::OneDrive,
             client_id: "test".into(),
             label: String::new(),
+            name: String::new(),
             host: String::new(),
             write: false,
         };
