@@ -245,7 +245,7 @@ impl App {
             }
             Cmd::BulkRename => self.not_ready(c),
             Cmd::Compare => self.not_ready(c),
-            Cmd::Note => self.not_ready(c),
+            Cmd::Note => self.note_here(),
             Cmd::QuickShare => self.not_ready(c),
             Cmd::Scripts => self.not_ready(c),
             Cmd::Shelve => self.not_ready(c),
@@ -660,7 +660,7 @@ impl App {
         }
         self.remark();
     }
-    fn remark(&mut self) {
+    pub fn remark(&mut self) {
         let App { tabs, cfg, .. } = self;
         for p in tabs.iter_mut().flat_map(Tab::lists_mut) {
             p.mark(cfg);

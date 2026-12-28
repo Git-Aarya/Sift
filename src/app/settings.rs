@@ -398,7 +398,7 @@ impl App {
         });
 
         self.f_head("Start page");
-        if !self.f_skip(&["home parts order quick access recent files drives accounts"]) {
+        if !self.f_skip(&["home parts order quick access to do recent files drives accounts"]) {
             let all = super::home::PARTS.iter().map(|p| (p.0.to_string(), p.1, p.2)).collect();
             self.f_parts(all, |c| &mut c.home);
         }
@@ -414,6 +414,7 @@ impl App {
         self.flag("Protected system files", "Windows needs these, so they are best left alone", |c| &mut c.show_system, App::rearrange);
         self.flag("File extensions", "The part after the dot, such as .txt", |c| &mut c.show_ext, |_| {});
         self.flag("Sizes of folders", "", |c| &mut c.folder_sizes, App::reload_all);
+        self.flag("Notes on folders", "Above the files of a folder that has one", |c| &mut c.show_notes, |_| {});
         self.flag("Friendly dates", "\u{201c}Yesterday 14:05\u{201d} in place of the date", |c| &mut c.friendly_dates, |_| {});
 
         self.f_head("Columns");

@@ -557,6 +557,9 @@ impl App {
             }
             let tags = self.tag_state();
             out.push(Item { swatches: Some((tags, Rc::new(|app, c| app.toggle_tag(c)))), line: true, ..Default::default() });
+            if one {
+                out.push(self.note_item(Some(&p.path(first))));
+            }
             if all(&|e| e.is_dir()) {
                 out.push(Item::sub("Folder colour", glyph::PALETTE, vec![Item { swatches: Some((vec![false; TAGS.len() + 1], Rc::new(|app, c| app.color_folders(c)))), ..Default::default() }]));
                 if one {
@@ -669,6 +672,7 @@ impl App {
             out.push(self.item(Cmd::Terminal).line());
             out.push(Item { label: "Open folder in editor".into(), ..self.item(Cmd::EditFile) });
             out.push(self.item(if p.place.folder().is_some_and(|f| self.is_pinned(f)) { Cmd::Unpin } else { Cmd::Pin }));
+            out.push(self.note_item(p.place.folder()));
             out.push(self.item(Cmd::Tidy).line());
             out.push(self.item(Cmd::Space));
             out.push(self.item(Cmd::Duplicates));
