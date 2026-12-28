@@ -518,7 +518,7 @@ impl App {
             app.touch(&change.dirs());
             app.want_paths(&made);
             app.did_making("tidying up", change, made);
-            app.toast_with(glyph::BROOM, format!("Tidied up {n}"), "Undo", App::undo);
+            app.offer_undo(glyph::BROOM, format!("Tidied up {n}"));
         });
     }
 

@@ -939,7 +939,7 @@ impl App {
             }
             match wrong {
                 Some((e, pairs)) => app.rename_failed(e, pairs),
-                None => app.toast_with(glyph::RENAME, format!("Renamed {items}"), "Undo", App::undo),
+                None => app.offer_undo(glyph::RENAME, format!("Renamed {items}")),
             }
         });
     }

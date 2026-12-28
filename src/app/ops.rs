@@ -235,17 +235,18 @@ impl App {
         self.want_paths(&made);
         self.touch(std::slice::from_ref(&to));
         let n = o.done.len() + o.merged.len();
-        if n > 0 && o.stopped {
-            let text = if o.files > 0 { format!("Stopped after {}", crate::sys::fmt::plural(o.files, "file", "files")) } else { "Stopped halfway".into() };
-            self.toast_with(if moving { glyph::MOVE } else { glyph::COPY }, text, "Undo", |app| app.undo());
-        } else if n > 0 && !self.is_open(&to) {
+        let ch = if moving { glyph::MOVE } else { glyph::COPY };
+        if n > 0 && !o.stopped && !self.is_open(&to) {
             // Where it can be seen, it doesn't need saying.
             let text = format!("{} to {}", capital(&what.replacen("moving", "moved", 1).replacen("copying", "copied", 1)), self.names().title(&Place::Folder(to.clone())));
             let show = made.first().cloned().unwrap_or(to);
-            self.toast_with(if moving { glyph::MOVE } else { glyph::COPY }, text, "Show", move |app| app.reveal(&show));
+            self.toast_with(ch, text, "Show", move |app| app.reveal(&show));
         }
         let all: Vec<(PathBuf, PathBuf)> = o.done.into_iter().chain(o.merged).collect();
         self.did(what, if moving { Change::Moved(all) } else { Change::New(all.into_iter().map(|p| p.1).collect()) });
+        if n > 0 && o.stopped {
+            self.offer_undo(ch, if o.files > 0 { format!("Stopped after {}", crate::sys::fmt::plural(o.files, "file", "files")) } else { "Stopped halfway".into() });
+        }
     }
 
     /// Whether a folder is on screen right now.
@@ -352,8 +353,8 @@ impl App {
             app.touch(&dirs);
             if !o.binned.is_empty() {
                 let n = if o.failed.is_empty() && !o.stopped { what.clone() } else { crate::sys::fmt::plural(o.binned.len() as u64, "item", "items") };
-                app.toast_with(glyph::DELETE, format!("Deleted {n}"), "Undo", |app| app.undo());
                 app.did(format!("deleting {n}"), Change::Gone(std::mem::take(&mut o.binned)));
+                app.offer_undo(glyph::DELETE, format!("Deleted {n}"));
             }
             // Drives without a bin, and things too large for it.
             let text = fileops::Error::NoBin.to_string();

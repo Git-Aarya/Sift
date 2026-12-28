@@ -5,6 +5,8 @@
 //! Hours can pass before somebody undoes something. So every file is looked at first: one that was
 //! worked on since isn't put away without asking, and one that only has the same name is left alone.
 
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use fileops::bin::Binned;
@@ -102,6 +104,8 @@ pub struct Past {
     /// only for so many files.
     at: u64,
     marks: Vec<Option<Mark>>,
+    /// The same for what came into a ZIP file, which changes with everything else in it.
+    print: Option<u64>,
 }
 
 /// What became of the files of a change since then, by their position in it.
@@ -117,6 +121,19 @@ const MOST: usize = 60;
 /// Looking at more files than this again isn't worth the time and memory.
 const MOST_MARKS: usize = 20_000;
 
+/// One number for everything in a ZIP file that is at or below these paths.
+fn print_of(zip: &Path, paths: &[String]) -> Option<u64> {
+    let ctl = archive::Control { cancel: &Default::default(), progress: &|_, _, _| {} };
+    let top: HashSet<&str> = paths.iter().map(String::as_str).collect();
+    let below = |p: &str| top.contains(p) || p.match_indices('/').any(|(i, _)| top.contains(&p[..i]));
+    let all = archive::list(zip, &ctl).ok()?;
+    Some(all.iter().filter(|e| below(&e.path)).fold(0, |n: u64, e| {
+        let mut h = DefaultHasher::new();
+        (&e.path, e.is_dir, e.size, e.modified).hash(&mut h);
+        n.wrapping_add(h.finish())
+    }))
+}
+
 fn since(p: &Past) -> Since {
     let mut out = Since::default();
     let new = matches!(p.change, Change::New(_));
@@ -125,6 +142,8 @@ fn since(p: &Past) -> Since {
         match (was, is) {
             (_, Err(fileops::Error::NotFound)) => out.strange.push(i),
             (Some(a), Ok(b)) if !a.is_same(&b) => out.strange.push(i),
+            // Taking a folder out of a ZIP file also takes out what came into it since.
+            _ if matches!(&p.change, Change::Added(_, paths) if p.print.is_none() || print_of(f, paths) != p.print) => out.changed.push((i, f.clone())),
             // Moving something back doesn't hurt what is in it.
             _ if !new => {}
             (Some(a), Ok(b)) if !f.is_dir() => {
@@ -174,17 +193,18 @@ impl App {
         }
         let (id, mut files) = (self.id(), change.files());
         files.truncate(MOST_MARKS);
+        let added = if let Change::Added(zip, paths) = &change { Some((zip.clone(), paths.clone())) } else { None };
         if !files.is_empty() {
             self.work.maybe(
-                move || Some(files.iter().map(|f| Mark::of(f).ok()).collect::<Vec<_>>()),
-                move |app, marks| {
+                move || Some((files.iter().map(|f| Mark::of(f).ok()).collect::<Vec<_>>(), added.and_then(|(zip, paths)| print_of(&zip, &paths)))),
+                move |app, (marks, print)| {
                     if let Some(p) = app.undo.iter_mut().chain(&mut app.redo).find(|p| p.id == id) {
-                        p.marks = marks;
+                        (p.marks, p.print) = (marks, print);
                     }
                 },
             );
         }
-        Past { what, change, id, made: Vec::new(), at: fileops::now(), marks: Vec::new() }
+        Past { what, change, id, made: Vec::new(), at: fileops::now(), marks: Vec::new(), print: None }
     }
 
     /// Takes back what was done last. That can also be something only a notice knows the way back
@@ -200,6 +220,20 @@ impl App {
     fn undo_of_notice(&self) -> Option<u32> {
         let last = self.undo.last().map_or(0, |p| p.id);
         self.toasts.iter().rfind(|t| t.is_undo()).map(|t| t.id).filter(|&id| id > last)
+    }
+
+    /// Says what was just done, with a way back. That is only about this one change, even if others
+    /// came after it while the notice was still there.
+    pub fn offer_undo(&mut self, ch: char, text: impl Into<String>) {
+        let Some(id) = self.undo.last().map(|p| p.id) else { return };
+        self.toast_with(ch, text, "Undo", move |app| match app.undo.iter().position(|p| p.id == id) {
+            Some(i) if i + 1 < app.undo.len() => {
+                let p = app.undo.remove(i);
+                app.revert(p, false);
+            }
+            Some(_) => app.undo(),
+            None => app.toast(glyph::UNDO, "That was undone already"),
+        });
     }
 
     pub fn undo_label(&self) -> Option<String> {
@@ -291,6 +325,15 @@ impl App {
         };
         let place = files.get(*first).cloned().unwrap_or_default();
         let name = if *inside == place { format!("\u{201c}{}\u{201d}", name_of(&place)) } else { format!("\u{201c}{}\u{201d} in \u{201c}{}\u{201d}", name_of(inside), name_of(&place)) };
+        if matches!(p.change, Change::Added(..)) {
+            let text = format!("What was added to {name} has changed since then. Undoing takes it out for good, with everything that came into its folders.");
+            let keep = p.clone();
+            let d = Dialog::new(format!("Undo {}?", p.what), glyph::UNDO, move |app| app.f_note(&text))
+                .dismissed(move |app| app.put_back(keep.clone(), redo))
+                .ok("Remove for good", move |app| app.revert_now(p.clone(), redo))
+                .danger();
+            return self.queue_dialog(d);
+        }
         let text = match s.changed.len() {
             1 => format!("{name} was changed or added since then. Undoing moves it to the Recycle Bin, with everything that was done to it."),
             n => format!("{n} of these were changed since then, for example {name}. Undoing moves them to the Recycle Bin, with everything that was done to them."),
@@ -519,7 +562,7 @@ mod tests {
         }
         let all: Vec<PathBuf> = ["same.txt", "edited.txt", "replaced.txt", "deleted.txt", "a", "b", "c"].iter().map(|n| f(n)).collect();
         let marks: Vec<Option<Mark>> = all.iter().map(|p| Mark::of(p).ok()).collect();
-        let mut p = Past { what: "copying".into(), change: Change::New(all.clone()), id: 1, at: fileops::now(), marks, made: Vec::new() };
+        let mut p = Past { what: "copying".into(), change: Change::New(all.clone()), id: 1, at: fileops::now(), marks, made: Vec::new(), print: None };
         assert_eq!(since(&p), Since::default());
 
         std::thread::sleep(std::time::Duration::from_millis(40));
