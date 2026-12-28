@@ -207,6 +207,8 @@ pub struct App {
     store: Arc<Mutex<Store>>,
     /// How often settings were saved.
     saves: u64,
+    /// The last save whose outcome is known here.
+    heard: u64,
     /// The last try failed, which has been said.
     save_failed: bool,
     /// The settings file that is being read to take over what is in it.
@@ -352,6 +354,7 @@ impl App {
             cfg,
             save_at: None,
             saves: 0,
+            heard: 0,
             save_failed: false,
             pending_import: None,
             world: World::quick(),
@@ -654,20 +657,30 @@ impl App {
     /// Writes down what was changed. Disks can take their time, so nobody waits for it.
     pub fn save(&mut self) {
         let Some(n) = self.next_save() else { return };
-        let (store, cfg) = (self.store.clone(), self.cfg.clone());
-        self.work.run(move || (lock(&store).save(&cfg, n), cfg), |app, (done, sent)| app.saved(done, Some(sent)));
+        let (store, cfg, heard) = (self.store.clone(), self.cfg.clone(), self.heard);
+        self.work.run(move || {
+            let mut s = lock(&store);
+            s.heard = heard;
+            let done = s.save(&cfg, n);
+            drop(s);
+            (done, cfg)
+        }, move |app, (done, sent)| app.saved(n, done, Some(sent)));
     }
 
     /// The same when there is no later, because the window is about to go.
     pub fn save_now(&mut self) {
         if let Some(n) = self.next_save() {
-            let done = lock(&self.store).save(&self.cfg, n);
-            self.saved(done, None);
+            let mut s = lock(&self.store);
+            s.heard = self.heard;
+            let done = s.save(&self.cfg, n);
+            drop(s);
+            self.saved(n, done, None);
         }
     }
 
     /// Settings were written, or not. More may have been changed since they were `sent`.
-    fn saved(&mut self, done: std::io::Result<Saved>, sent: Option<Config>) {
+    fn saved(&mut self, n: u64, done: std::io::Result<Saved>, sent: Option<Config>) {
+        self.heard = self.heard.max(n);
         match done {
             Ok(s) => {
                 self.save_failed = false;

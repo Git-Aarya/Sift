@@ -332,21 +332,21 @@ mod tests {
         let done = lock(&b.0.store).save(&sent, 1);
         // Something else is changed while that is on its way to the disk.
         b.0.cfg.zoom = 1.25;
-        b.0.saved(done, Some(sent));
+        b.0.saved(1, done, Some(sent));
         assert!(b.0.acts.contains(&Act::Saved) && b.0.cfg.zoom == 1.25);
         a.0.cfg.accent = "#ff0000".into();
         a.0.read_settings();
         assert_eq!((a.0.cfg.notes.len(), a.0.cfg.show_hidden, a.0.cfg.zoom, &*a.0.cfg.accent), (1, true, 1.0, "#ff0000"));
         let done = lock(&a.0.store).save(&a.0.cfg, 1);
-        a.0.saved(done, None);
+        a.0.saved(1, done, None);
         let sent = b.0.cfg.clone();
         let done = lock(&b.0.store).save(&sent, 2);
         b.0.cfg.notes.insert("later".into(), "w".into());
-        b.0.saved(done, Some(sent));
+        b.0.saved(2, done, Some(sent));
         assert_eq!((b.0.cfg.notes.len(), b.0.cfg.zoom, &*b.0.cfg.accent), (2, 1.25, "#ff0000"));
         // What can't be written is said once and tried again.
         for _ in 0..2 {
-            b.0.saved(Err(std::io::Error::from_raw_os_error(5)), None);
+            b.0.saved(3, Err(std::io::Error::from_raw_os_error(5)), None);
         }
         assert_eq!(b.0.toasts.iter().filter(|t| t.text().starts_with("Your settings can")).count(), 1);
         assert!(b.0.save_at.is_some());
