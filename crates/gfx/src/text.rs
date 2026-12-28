@@ -36,6 +36,19 @@ impl Style {
     pub const fn new(family: Family, size: f32, weight: u16) -> Self {
         Self { family, size, weight }
     }
+    pub const fn slanted(self) -> Self {
+        Self { weight: self.weight % SLANTED + SLANTED, ..self }
+    }
+    pub const fn weighing(self, weight: u16) -> Self {
+        Self { weight, ..self }
+    }
+}
+
+/// Added to the weight of slanted text, so both travel in one number.
+const SLANTED: u16 = 1000;
+
+fn cut_of(weight: u16) -> (DWRITE_FONT_WEIGHT, DWRITE_FONT_STYLE) {
+    (DWRITE_FONT_WEIGHT((weight % SLANTED) as i32), if weight >= SLANTED { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL })
 }
 
 /// A glyph placed relative to the start of its text, in pixels.
@@ -170,7 +183,8 @@ impl Fonts {
         }
         let com = self.wanted[style.family as usize].iter().find_map(|n| self.find(n, style.weight)).or_else(|| unsafe {
             // A machine without any of the usual fonts still has something.
-            self.system.GetFontFamily(0).ok()?.GetFirstMatchingFont(DWRITE_FONT_WEIGHT(style.weight as i32), DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL).ok()?.CreateFontFace().ok()
+            let (weight, slant) = cut_of(style.weight);
+            self.system.GetFontFamily(0).ok()?.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, slant).ok()?.CreateFontFace().ok()
         });
         let id = match com {
             Some(com) => self.add(com),
@@ -187,7 +201,8 @@ impl Fonts {
             if !ok.as_bool() {
                 return None;
             }
-            self.system.GetFontFamily(at).ok()?.GetFirstMatchingFont(DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL).ok()?.CreateFontFace().ok()
+            let (weight, slant) = cut_of(weight);
+            self.system.GetFontFamily(at).ok()?.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, slant).ok()?.CreateFontFace().ok()
         }
     }
 
@@ -289,7 +304,8 @@ impl Fonts {
     fn shape_new(&mut self, s: &str, style: Style, size: f32, max: f32) -> Result<(Vec<Placed>, f32)> {
         unsafe {
             let family = self.wanted[style.family as usize].iter().find(|n| self.find(n, style.weight).is_some()).cloned().unwrap_or_default();
-            let fmt = self.dw.CreateTextFormat(&HSTRING::from(family), None, DWRITE_FONT_WEIGHT(style.weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, PCWSTR(windows::core::w!("").as_ptr()))?;
+            let (weight, slant) = cut_of(style.weight);
+            let fmt = self.dw.CreateTextFormat(&HSTRING::from(family), None, weight, slant, DWRITE_FONT_STRETCH_NORMAL, size, PCWSTR(windows::core::w!("").as_ptr()))?;
             fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             let dots = self.dw.CreateEllipsisTrimmingSign(&fmt)?;
             fmt.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &dots)?;
