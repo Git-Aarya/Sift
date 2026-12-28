@@ -55,6 +55,7 @@ impl App {
                 ref p if p.is_page() => self.open_palette(),
                 _ => {
                     self.focus = Focus::Filter;
+                    self.on_rows = false;
                     self.here_mut().filter.select_all();
                 }
             },

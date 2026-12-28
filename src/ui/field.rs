@@ -56,6 +56,11 @@ impl Field {
         self.selection().map(|(a, b)| &self.text[a..b]).unwrap_or("")
     }
 
+    /// Whether there is nothing behind the caret, and nothing marked.
+    pub fn at_end(&self) -> bool {
+        self.caret == self.text.len() && self.selection().is_none()
+    }
+
     fn remember(&mut self) {
         if self.undo.last().is_none_or(|(t, _)| *t != self.text) {
             self.undo.push((self.text.clone(), self.caret));

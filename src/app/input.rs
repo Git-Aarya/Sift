@@ -10,6 +10,7 @@ use super::side::{pin_gap, What};
 use super::{Act, App, Focus, Grab};
 use crate::cmd::{Cmd, Key};
 use crate::config::{Mode, Typing};
+use crate::sys::data::Data;
 use crate::sys::drag::Held;
 use crate::ui::field::Move;
 use crate::ui::wid::Bar;
@@ -269,6 +270,8 @@ impl App {
             if !filter {
                 self.leave_fields();
             }
+            // Typing still goes to the filter, but shortcuts are for the files now.
+            self.on_rows = true;
         }
         if b == Mouse::Right {
             match id {
@@ -353,7 +356,10 @@ impl App {
             Wid::Grip(list, row) => self.grip(list, row),
             Wid::SearchBox | Wid::PathField | Wid::RenameField | Wid::PaletteField | Wid::Field(_) => {
                 match id {
-                    Wid::SearchBox => self.focus = Focus::Filter,
+                    Wid::SearchBox => {
+                        self.focus = Focus::Filter;
+                        self.on_rows = false;
+                    }
                     Wid::Field(_) => {
                         self.focus = Focus::Form;
                         self.ui.focus = id;
@@ -614,6 +620,8 @@ impl App {
             Wid::PageButton(side, n) => self.page_button(side, n),
             Wid::Menu(..) | Wid::Swatch(..) => self.menu_click(id),
             Wid::PaletteRow(i) => self.palette_open(i as usize, m),
+            Wid::PaletteInto(i) => self.palette_into(i as usize),
+            Wid::PaletteUp => self.palette_up(),
             Wid::PaletteChip(i) => self.palette_chip(i as usize),
             Wid::Scrim if self.palette.is_some() => self.close_palette(),
             Wid::Act(_) => match self.place_of(id).filter(|_| m.ctrl).cloned() {
@@ -682,7 +690,9 @@ impl App {
             self.drop_grab();
             return true;
         }
-        if let Some(id) = self.typing_in() {
+        let files = self.for_files(k);
+        self.on_rows |= files;
+        if let Some(id) = self.typing_in().filter(|_| !files) {
             if self.field_key(id, k) {
                 return true;
             }
@@ -698,7 +708,7 @@ impl App {
         }
         if let Some(c) = self.keys.find(k) {
             // Plain keys belong to the text while something is being typed.
-            if self.typing_in().is_none() || k.ctrl || k.alt || (0x70..=0x87).contains(&k.code) {
+            if files || self.typing_in().is_none() || k.ctrl || k.alt || (0x70..=0x87).contains(&k.code) {
                 self.run(c);
                 return true;
             }
@@ -707,6 +717,33 @@ impl App {
             return self.list_key(k);
         }
         false
+    }
+
+    /// Whether a key is meant for the files, although the text that narrows them down has the
+    /// keyboard. Once a file was clicked or reached with the arrow keys it always is, until more is
+    /// typed. Before that, the files get what the text has no use for.
+    fn for_files(&self, k: Key) -> bool {
+        if self.typing_in() != Some(Wid::SearchBox) {
+            return false;
+        }
+        let p = self.here();
+        let (f, on) = (&p.filter, self.on_rows);
+        let marked = !f.selected().is_empty();
+        let ctrl = k.ctrl && !k.alt && !k.shift;
+        match k.code {
+            // Copy and cut.
+            0x43 | 0x58 if ctrl => on || !marked,
+            // All of them, once all of the text is marked.
+            0x41 if ctrl => on || f.selected() == f.text,
+            0x5a if ctrl => on,
+            // A text can only be pasted there, and files only in the folder.
+            0x56 if ctrl => !matches!(self.clip(), Data::Text(_)),
+            0x2e if !k.ctrl && !k.alt => on || f.at_end(),
+            0x20 | 0x23 | 0x24 if !k.ctrl && !k.alt => on,
+            // Sideways there is only something in a grid.
+            0x25 | 0x27 if !k.ctrl && !k.alt => on && p.flow.cols > 1,
+            _ => false,
+        }
     }
 
     fn escape(&mut self) -> bool {
@@ -773,6 +810,7 @@ impl App {
         p.reveal();
         self.ui.show_focus = k.ctrl;
         self.picked_at = self.ui.now;
+        self.on_rows = true;
         true
     }
 
@@ -838,6 +876,8 @@ impl App {
             (true, 0x56) => Some(self.clip_text().unwrap_or_default()),
             _ => None,
         };
+        // Whatever changes in the text, shortcuts are for it again.
+        let on_rows = std::mem::take(&mut self.on_rows);
         let Some((f, _)) = self.field_of(id) else { return false };
         f.touched = now;
         let before = f.text.clone();
@@ -858,7 +898,10 @@ impl App {
             }
             _ => match clip {
                 Some(s) => f.insert(&s),
-                None => return false,
+                None => {
+                    self.on_rows = on_rows;
+                    return false;
+                }
             },
         }
         if self.field_of(id).is_some_and(|(f, _)| f.text != before) {
@@ -871,7 +914,12 @@ impl App {
         match id {
             Wid::SearchBox => {
                 let App { tabs, tab, cfg, .. } = self;
-                tabs[*tab].pane_mut().set_filter(cfg);
+                let p = tabs[*tab].pane_mut();
+                p.set_filter(cfg);
+                // So that Enter, Delete and the like always have something to work on.
+                if p.picked.count == 0 && !p.order.is_empty() {
+                    p.pick_only(0);
+                }
                 if self.here().filter.text.is_empty() {
                     self.focus = Focus::Files;
                 }
@@ -895,6 +943,7 @@ impl App {
         }
         let now = self.ui.now;
         if let Some(id) = self.typing_in() {
+            self.on_rows = false;
             if let Some((f, _)) = self.field_of(id) {
                 f.insert(ch.encode_utf8(&mut [0; 4]));
                 f.touched = now;
@@ -922,6 +971,7 @@ impl App {
         match self.cfg.typing {
             Typing::Filter => {
                 self.focus = Focus::Filter;
+                self.on_rows = false;
                 let App { tabs, tab, cfg, .. } = self;
                 let p = tabs[*tab].pane_mut();
                 p.filter.set("");

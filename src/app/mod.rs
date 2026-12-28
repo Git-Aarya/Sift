@@ -245,6 +245,8 @@ pub struct App {
     pub picked_at: f64,
     /// Letters typed in quick succession, and when.
     pub jump: (String, f64),
+    /// The filter has the keyboard, but the files were touched after it.
+    pub on_rows: bool,
     next_id: u32,
 }
 
@@ -323,6 +325,7 @@ impl App {
             asked: Vec::new(),
             picked_at: 0.0,
             jump: (String::new(), 0.0),
+            on_rows: false,
             next_id: 1,
         };
         app.first_pins();
