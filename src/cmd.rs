@@ -127,6 +127,8 @@ commands! {
     ViewMenu, "View", g::GRID, "", "layout";
     NewMenu, "New", g::ADD, "", "create";
     MoreMenu, "More", g::MORE, "", "";
+    ContextMenu, "Show the menu", g::MORE, "Menu Shift+F10", "context right click";
+    WindowsMenu, "More from Windows\u{2026}", g::APPS, "", "context menu classic other programs extensions";
     ColumnMenu, "Choose columns", g::COLUMNS, "", "";
     ToggleHidden, "Show hidden files", g::EYE, "Ctrl+H", "dotfiles invisible";
     ToggleExt, "Show file extensions", g::TEXT, "", "suffix";
@@ -172,6 +174,7 @@ const NAMES: &[(&str, u16)] = &[
     ("Down", 0x28),
     ("Insert", 0x2d),
     ("Delete", 0x2e),
+    ("Menu", 0x5d),
     ("Plus", 0x6b),
     ("Equals", 0xbb),
     ("Comma", 0xbc),
