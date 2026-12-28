@@ -18,6 +18,7 @@ use crate::helper::{Ask, Role, Tell};
 use crate::sys::fmt::{self, Ticks};
 use crate::sys::list::{self, Listing, Meta, Trouble, DIRECTORY, UNKNOWN};
 use crate::sys::watch::Watch;
+use crate::ui::Wid;
 
 /// Why a place couldn't be shown.
 pub struct Fault {
@@ -65,6 +66,10 @@ pub struct Run {
 }
 
 impl Run {
+    /// Whether the pane still waits for this one.
+    pub fn is_of(self, p: &super::pane::Pane) -> bool {
+        p.id == self.id && p.run == self.run
+    }
     pub fn send(self, tx: &Tx, got: Result<Loaded, Fault>) {
         tx.send(move |app| app.loaded(self, got));
     }
@@ -141,10 +146,17 @@ impl App {
         }
         self.focus = Focus::Files;
         self.rename = None;
+        if self.dialogs.is_empty() && self.here().id == id {
+            // The next page has controls of its own.
+            self.ui.focus = Wid::None;
+            self.form.fields.clear();
+            self.form.seek.clear();
+        }
         let cfg = &self.cfg;
         let Some(p) = self.tabs.iter_mut().flat_map(|t| &mut t.panes).find(|p| p.id == id) else { return };
         p.place = place;
         p.watch = None;
+        p.space = None;
         p.filter.set("");
         p.query = Default::default();
         p.want.clear();
@@ -182,7 +194,8 @@ impl App {
         p.since = now;
         let old = p.helper.take();
         if p.place.is_page() {
-            p.state = State::Ready;
+            // The start page would fill in a moment after it appears the first time.
+            p.state = if p.place == Place::Home && !self.home.is_ready() { State::Loading } else { State::Ready };
         } else if !same || p.list.is_empty() {
             p.state = State::Loading;
         }
@@ -190,15 +203,20 @@ impl App {
         if let Some(h) = old {
             self.tell_helper(Role::Work, h, &Ask::Stop);
         }
+        self.hold = Some(Instant::now() + PATIENCE);
         if place.is_page() {
+            match place {
+                Place::Home => self.read_home(),
+                Place::Space(dir) => self.load_space(run, dir, cancel),
+                _ => {}
+            }
             return;
         }
-        self.hold = Some(Instant::now() + PATIENCE);
         match place {
             Place::Folder(dir) => self.load_folder(run, dir, cancel),
             Place::Recent => {
                 let own = self.cfg.recent.clone();
-                self.work.run(move || recent(own), move |app, got| app.loaded(run, Ok(got)));
+                self.work.run(move || recent(own, 150), move |app, got| app.loaded(run, Ok(got)));
             }
             Place::Bin => self.work.run(
                 || {
@@ -566,13 +584,13 @@ pub fn index_dir() -> PathBuf {
 }
 
 /// Files opened from here, together with the ones Windows remembers for other programs.
-fn recent(own: Vec<Opened>) -> Loaded {
+pub fn recent(own: Vec<Opened>, most: usize) -> Loaded {
     let mut all: Vec<(Ticks, PathBuf)> = own.into_iter().map(|o| (o.at, o.path)).collect();
     if let Some(dir) = std::env::var_os("APPDATA").map(|a| Path::new(&a).join("Microsoft\\Windows\\Recent")) {
         let l = list::read(&dir, &mut |_| true).unwrap_or_default();
         let mut links: Vec<(Ticks, PathBuf)> = (0..l.len()).filter(|&i| l.ext(i).eq_ignore_ascii_case(b"lnk")).map(|i| (l.entries[i].modified, l.path(i))).collect();
         links.sort_by_key(|l| std::cmp::Reverse(l.0));
-        all.extend(links.into_iter().take(150).filter_map(|(t, p)| Some((t, crate::sys::lnk::target(&p)?))));
+        all.extend(links.into_iter().take(most).filter_map(|(t, p)| Some((t, crate::sys::lnk::target(&p)?))));
     }
     all.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut out = Listing::default();
