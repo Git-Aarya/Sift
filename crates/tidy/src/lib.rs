@@ -14,7 +14,7 @@ pub struct File {
     pub modified: i64,
     /// Local time in seconds since 1970.
     pub added: i64,
-    /// Kind supplied by the listing, or an empty string when unknown.
+    /// One of [`KINDS`], or an empty string when unknown.
     pub kind: String,
 }
 
@@ -78,7 +78,7 @@ pub const TOKENS: &[(&str, &str)] = &[
     ("{name}", "Name without the extension"),
     ("{size}", "Small, Medium or Large"),
 ];
-const MONTHS: [&str; 12] = [
+pub const MONTHS: [&str; 12] = [
     "January",
     "February",
     "March",
@@ -103,17 +103,26 @@ fn date(seconds: i64) -> (i64, usize, i64) {
     let month = if m < 10 { m + 3 } else { m - 9 };
     (400 * era + y + i64::from(month <= 2), month as usize, day - (153 * m + 2) / 5 + 1)
 }
+/// What a file can be, and the folder that `{kind}` puts it in.
+pub const KINDS: &[(&str, &str)] = &[
+    ("image", "Images"),
+    ("document", "Documents"),
+    ("audio", "Music"),
+    ("video", "Videos"),
+    ("archive", "Archives"),
+    ("program", "Programs"),
+    ("code", "Code"),
+    ("web", "Web pages"),
+    ("book", "Books"),
+    ("mail", "Mail"),
+    ("font", "Fonts"),
+    ("model", "3D models"),
+    ("disk", "Disk images"),
+    ("data", "Data"),
+    ("shortcut", "Shortcuts"),
+];
 fn kind(s: &str) -> &'static str {
-    match s {
-        "image" => "Images",
-        "document" => "Documents",
-        "video" => "Videos",
-        "audio" => "Music",
-        "archive" => "Archives",
-        "code" => "Code",
-        "installer" => "Installers",
-        _ => "Other",
-    }
+    KINDS.iter().find(|k| k.0 == s).map_or("Other", |k| k.1)
 }
 fn split(f: &File) -> (&str, &str) {
     if !f.dir {
@@ -348,6 +357,10 @@ impl Prepared {
         }
     }
 }
+/// What is wrong with a condition, such as an expression that isn't complete yet.
+pub fn problem(test: &Test) -> Option<String> {
+    Prepared::new(test).err()
+}
 /// Report invalid rules before applying them to a listing.
 pub fn check(r: &Rule) -> Vec<String> {
     let mut errors = Vec::new();
@@ -399,29 +412,32 @@ pub fn plan(files: &[File], rules: &[Rule], now: i64) -> Vec<Step> {
     steps
 }
 
-/// Screenshots come before other images so the more specific rule wins.
+/// The special ones come before the general ones, so that they get their files.
 pub fn examples() -> Vec<Rule> {
-    let example = |to: &str, when: Vec<Test>| Rule {
-        name: to.into(),
+    let example = |name: &str, to: &str, when: Vec<Test>| Rule {
+        name: name.into(),
         to: to.into(),
         on: false,
         when,
         ..Rule::default()
     };
-    let mut shots = example(
-        "Screenshots",
-        ["screenshot*", "bildschirmfoto*", "screen shot*"]
-            .iter()
-            .map(|s| Test::NameHas((*s).into()))
-            .collect(),
-    );
-    shots.any = true;
-    let mut rules = vec![shots];
-    for k in ["image", "document", "audio", "video", "archive"] {
-        rules.push(example(kind(k), vec![Test::Kind(vec![k.into()])]))
-    }
-    rules.push(example("Old installers", vec![Test::Kind(vec!["installer".into()]), Test::OlderThan(30)]));
-    rules.push(example("Older/{year}", vec![Test::OlderThan(90)]));
+    let named = |name: &str, to: &str, words: &[&str]| Rule {
+        any: true,
+        ..example(name, to, words.iter().map(|w| Test::NameHas((*w).into())).collect())
+    };
+    let of = |k: &str| Test::Kind(vec![k.into()]);
+    let mut rules = vec![
+        named("Screenshots", "Screenshots", &["screenshot*", "screen shot*", "bildschirmfoto*"]),
+        named(
+            "Invoices and receipts",
+            r"Invoices\{year}",
+            &["invoice", "receipt", "rechnung", "quittung", "facture"],
+        ),
+        example("Old installers", "Old installers", vec![of("program"), Test::OlderThan(30)]),
+        example("Large files", "Large files", vec![Test::LargerThan(500 << 20)]),
+    ];
+    rules.extend(KINDS[..6].iter().map(|k| example(k.1, k.1, vec![of(k.0)])));
+    rules.push(example("Old files", r"Older\{year}", vec![Test::OlderThan(90)]));
     rules
 }
 
@@ -467,6 +483,7 @@ mod tests {
         assert_eq!(run(f.clone(), r.clone()).len(), 1);
         r.when = vec![Test::Matches("[".into())];
         assert!(!check(&r).is_empty());
+        assert!(problem(&r.when[0]).is_some() && problem(&Test::LargerThan(1)).is_none());
         assert!(run(f.clone(), r.clone()).is_empty());
         r.when.clear();
         r.any = false;
@@ -512,6 +529,7 @@ mod tests {
             assert_eq!(token("{size}", &f), label)
         }
         assert_eq!(kind("audio"), "Music");
+        assert_eq!(kind("program"), "Programs");
         assert_eq!(kind(""), "Other");
         assert_eq!(date(-1), (1969, 12, 31));
         assert_eq!(date(0), (1970, 1, 1));
@@ -564,7 +582,7 @@ mod tests {
         }
         assert_eq!(run(file(&"x".repeat(255)), rule("a")).len(), 1);
         let rules = examples();
-        assert_eq!(rules.len(), 8);
+        assert_eq!(rules.len(), 11);
         assert!(rules.iter().all(|r| !r.on && check(r).is_empty()))
     }
     #[test]
