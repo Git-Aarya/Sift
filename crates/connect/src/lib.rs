@@ -73,6 +73,10 @@ impl Cancel {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
+    /// The flag itself, for work that takes one of its own kind.
+    pub fn flag(&self) -> &AtomicBool {
+        &self.0
+    }
     /// `cancel.check()?` between steps.
     pub fn check(&self) -> Result<()> {
         if self.is_cancelled() {
