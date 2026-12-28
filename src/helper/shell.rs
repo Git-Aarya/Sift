@@ -1,0 +1,628 @@
+//! The helper that talks to Windows' shell. Icons, previews, menus and "open" all run code that
+//! other programs installed, so none of it runs inside the window.
+
+use std::collections::VecDeque;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use windows::core::{w, Interface, BOOL, HSTRING, PCSTR, PCWSTR, PSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::PropertiesSystem::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use super::{read, Ask, Classic, Failure, Handler, Out, Outcome, Tell};
+
+type Res<T> = windows::core::Result<T>;
+
+/// Blue, green, red and alpha from the top left, multiplied by alpha.
+struct Pixels {
+    w: u32,
+    h: u32,
+    px: Vec<u8>,
+}
+
+/// Pictures wait here. The newest request is served first, since it is what is on screen now.
+#[derive(Default)]
+struct Queue {
+    list: Mutex<VecDeque<(u32, Ask)>>,
+    ready: Condvar,
+}
+
+/// More would only fight over the disk. Fewer makes one slow video hold everything up.
+const PAINTERS: usize = 4;
+
+pub fn run() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        allow_dark_menus();
+    }
+    let out = Arc::new(Out::new());
+    let queue: Arc<Queue> = Arc::default();
+    let open = Arc::new(AtomicUsize::new(0));
+    let mut painters = 0;
+    let mut input = io::stdin().lock();
+    while let Ok((id, ask, _)) = read::<Ask>(&mut input) {
+        match ask {
+            Ask::Stop => queue.list.lock().unwrap().retain(|q| q.0 != id),
+            // On a thread of its own, so it never waits behind a folder full of thumbnails.
+            Ask::Look { path, w, h, page } => {
+                let out = out.clone();
+                std::thread::spawn(move || {
+                    let made = std::panic::catch_unwind(|| convert::look(&path, w, h, page));
+                    match made {
+                        Ok(Ok(l)) => out.say_with(id, &Tell::Picture { w: l.w, h: l.h, pages: l.pages }, &l.px),
+                        // Some other program may know how to show this one.
+                        _ => {
+                            let _com = Com::new();
+                            show(&out, id, picture(&path, w.max(h).min(1024), false));
+                        }
+                    }
+                });
+            }
+            Ask::Icon { .. } | Ask::Thumb { .. } | Ask::Facts { .. } => {
+                let mut q = queue.list.lock().unwrap();
+                q.push_back((id, ask));
+                let waiting = q.len();
+                drop(q);
+                queue.ready.notify_one();
+                if painters < PAINTERS && waiting > painters {
+                    painters += 1;
+                    let (queue, out) = (queue.clone(), out.clone());
+                    std::thread::spawn(move || paint(&queue, &out));
+                }
+            }
+            ask => {
+                let (out, open) = (out.clone(), open.clone());
+                open.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let _com = Com::new();
+                    let tell = act(ask);
+                    out.say(id, &tell);
+                    // A dialog this opened lives on this thread.
+                    stay_for_windows();
+                    open.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        }
+    }
+    // The window is done with us. Dialogs that are still open keep us around, nothing else does.
+    while open.load(Ordering::SeqCst) > 0 && has_windows() {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    super::leave()
+}
+
+/// COM for one thread.
+struct Com;
+impl Com {
+    fn new() -> Self {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        Com
+    }
+}
+impl Drop for Com {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() }
+    }
+}
+
+/// Lets Windows draw its menus dark when apps are dark. Not documented, but stable since 2018, and
+/// harmless where it is missing.
+unsafe fn allow_dark_menus() {
+    let Ok(ux) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+    if let Some(f) = GetProcAddress(ux, PCSTR(135 as *const u8)) {
+        let f: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+        f(1);
+    }
+}
+
+fn paint(q: &Queue, out: &Out) {
+    let _com = Com::new();
+    loop {
+        let next = {
+            let mut l = q.list.lock().unwrap();
+            loop {
+                if let Some(v) = l.pop_back() {
+                    break v;
+                }
+                l = q.ready.wait(l).unwrap();
+            }
+        };
+        let (id, ask) = next;
+        if let Ask::Facts { path } = &ask {
+            out.say(id, &Tell::Facts(facts(path)));
+            continue;
+        }
+        // One broken file must not cost the others their pictures.
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &ask {
+            Ask::Icon { path, size, .. } => picture(path, *size, true),
+            Ask::Thumb { path, size } => picture(path, *size, false).or_else(|| own(path, *size)),
+            _ => None,
+        }));
+        show(out, id, made.unwrap_or(None));
+    }
+}
+
+fn show(out: &Out, id: u32, p: Option<Pixels>) {
+    match p {
+        Some(p) => out.say_with(id, &Tell::Picture { w: p.w, h: p.h, pages: 1 }, &p.px),
+        None => out.say(id, &Tell::Picture { w: 0, h: 0, pages: 0 }),
+    }
+}
+
+/// Thumbnails Windows doesn't make by itself, but could.
+fn own(path: &Path, size: u32) -> Option<Pixels> {
+    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    if !matches!(ext.as_str(), "pdf" | "svg") {
+        return None;
+    }
+    let l = convert::look(path, size, size, 0).ok()?;
+    Some(Pixels { w: l.w, h: l.h, px: l.px })
+}
+
+/// An icon or a thumbnail, as Windows would show it.
+fn picture(path: &Path, size: u32, icon: bool) -> Option<Pixels> {
+    unsafe {
+        let f: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+        let flags = if icon { SIIGBF_ICONONLY } else { SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK };
+        let h = f.GetImage(SIZE { cx: size as i32, cy: size as i32 }, flags).ok()?;
+        let p = pixels(h);
+        let _ = DeleteObject(h.into());
+        p.map(|p| p.within(size))
+    }
+}
+
+impl Pixels {
+    /// Averages it down to at most `size` pixels on its longer side. Providers can hand back
+    /// something far larger than they were asked for.
+    fn within(self, size: u32) -> Self {
+        let long = self.w.max(self.h);
+        if long <= size {
+            return self;
+        }
+        let (w, h) = ((self.w * size / long).max(1), (self.h * size / long).max(1));
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            let (y0, y1) = (y * self.h / h, ((y + 1) * self.h / h).max(y * self.h / h + 1));
+            for x in 0..w {
+                let (x0, x1) = (x * self.w / w, ((x + 1) * self.w / w).max(x * self.w / w + 1));
+                let mut sum = [0u32; 4];
+                for sy in y0..y1 {
+                    let row = &self.px[((sy * self.w + x0) * 4) as usize..((sy * self.w + x1) * 4) as usize];
+                    for p in row.chunks_exact(4) {
+                        (0..4).for_each(|i| sum[i] += p[i] as u32);
+                    }
+                }
+                let n = (y1 - y0) * (x1 - x0);
+                px.extend(sum.map(|s| ((s + n / 2) / n) as u8));
+            }
+        }
+        Self { w, h, px }
+    }
+}
+
+/// Reads a bitmap as premultiplied BGRA from top to bottom.
+unsafe fn pixels(h: HBITMAP) -> Option<Pixels> {
+    let mut b = BITMAP::default();
+    if GetObjectW(h.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut b as *mut _ as *mut _)) == 0 || b.bmWidth <= 0 || b.bmHeight == 0 {
+        return None;
+    }
+    let (w, h_px) = (b.bmWidth as u32, b.bmHeight.unsigned_abs());
+    let mut info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(h_px as i32), biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+    let mut px = vec![0u8; w as usize * h_px as usize * 4];
+    let dc = CreateCompatibleDC(None);
+    let n = GetDIBits(dc, h, 0, h_px, Some(px.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+    let _ = DeleteDC(dc);
+    if n == 0 {
+        return None;
+    }
+    if px.chunks_exact(4).all(|p| p[3] == 0) {
+        // No transparency was recorded at all, which means there is none.
+        px.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+    } else {
+        // Some handlers forget to multiply. A colour can't be brighter than its own opacity.
+        px.chunks_exact_mut(4).for_each(|p| (0..3).for_each(|i| p[i] = p[i].min(p[3])));
+    }
+    Some(Pixels { w, h: h_px, px })
+}
+
+const FACTS: &[(&str, PROPERTYKEY)] = &[
+    ("Title", key(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9, 2)),
+    ("Subject", key(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9, 3)),
+    ("Author", key(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9, 4)),
+    ("Pages", key(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9, 14)),
+    ("Artist", key(0x56a3372e_ce9c_11d2_9f0e_006097c686f6, 2)),
+    ("Album", key(0x56a3372e_ce9c_11d2_9f0e_006097c686f6, 4)),
+    ("Year", key(0x56a3372e_ce9c_11d2_9f0e_006097c686f6, 5)),
+    ("Track", key(0x56a3372e_ce9c_11d2_9f0e_006097c686f6, 7)),
+    ("Genre", key(0x56a3372e_ce9c_11d2_9f0e_006097c686f6, 11)),
+    ("Length", key(0x64440490_4c8b_11d1_8b70_080036b11a03, 3)),
+    ("Audio bit rate", key(0x64440490_4c8b_11d1_8b70_080036b11a03, 4)),
+    ("Sample rate", key(0x64440490_4c8b_11d1_8b70_080036b11a03, 5)),
+    ("Width", key(0x6444048f_4c8b_11d1_8b70_080036b11a03, 3)),
+    ("Height", key(0x6444048f_4c8b_11d1_8b70_080036b11a03, 4)),
+    ("Frame width", key(0x64440491_4c8b_11d1_8b70_080036b11a03, 3)),
+    ("Frame height", key(0x64440491_4c8b_11d1_8b70_080036b11a03, 4)),
+    ("Frame rate", key(0x64440491_4c8b_11d1_8b70_080036b11a03, 6)),
+    ("Video bit rate", key(0x64440491_4c8b_11d1_8b70_080036b11a03, 8)),
+    ("Date taken", key(0x14b81da1_0135_4d31_96d9_6cbfc9671a99, 36867)),
+    ("Camera maker", key(0x14b81da1_0135_4d31_96d9_6cbfc9671a99, 271)),
+    ("Camera", key(0x14b81da1_0135_4d31_96d9_6cbfc9671a99, 272)),
+    ("Aperture", key(0x14b81da1_0135_4d31_96d9_6cbfc9671a99, 33437)),
+    ("Exposure", key(0x14b81da1_0135_4d31_96d9_6cbfc9671a99, 33434)),
+    ("ISO", key(0x14b81da1_0135_4d31_96d9_6cbfc9671a99, 34855)),
+    ("Focal length", key(0x14b81da1_0135_4d31_96d9_6cbfc9671a99, 37386)),
+    ("Description", key(0x0cef7d53_fa64_11d1_a203_0000f81fedee, 3)),
+    ("Version", key(0x0cef7d53_fa64_11d1_a203_0000f81fedee, 4)),
+    ("Company", key(0xd5cdd502_2e9c_101b_9397_08002b2cf9ae, 15)),
+];
+
+const fn key(fmt: u128, pid: u32) -> PROPERTYKEY {
+    PROPERTYKEY { fmtid: windows::core::GUID::from_u128(fmt), pid }
+}
+
+/// What a file says about itself: dimensions, length, camera and so on.
+fn facts(path: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(store) = SHGetPropertyStoreFromParsingName::<_, _, IPropertyStore>(&HSTRING::from(path.as_os_str()), None, GPS_DEFAULT) else { return out };
+        for (name, k) in FACTS {
+            let Ok(v) = store.GetValue(k) else { continue };
+            if let Ok(s) = PSFormatForDisplayAlloc(k, &v, PDFF_DEFAULT) {
+                let text = s.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(s.0 as *const _));
+                // Windows puts marks for writing direction around dates.
+                let text: String = text.chars().filter(|c| !matches!(c, '\u{200e}' | '\u{200f}')).collect();
+                if !text.trim().is_empty() {
+                    out.push((name.to_string(), text.trim().to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Requests that open something.
+fn act(ask: Ask) -> Tell {
+    let done = |r: Res<()>, path: PathBuf| {
+        let failed = match r {
+            // Saying no to the administrator prompt isn't a failure.
+            Err(e) if e.code() != ERROR_CANCELLED.to_hresult() => vec![Failure { path, text: plain(&e), denied: e.code() == E_ACCESSDENIED }],
+            _ => Vec::new(),
+        };
+        Tell::Done(Outcome { failed, ..Default::default() })
+    };
+    unsafe {
+        match ask {
+            Ask::Open { paths, verb, args, dir } => {
+                let mut last = Ok(());
+                let mut at = PathBuf::new();
+                for p in paths {
+                    if let Err(e) = execute(&p, &verb, &args, dir.as_deref()) {
+                        last = Err(e);
+                        at = p;
+                    }
+                }
+                done(last, at)
+            }
+            Ask::OpenWith(p) => {
+                let f = HSTRING::from(p.as_os_str());
+                let info = OPENASINFO { pcszFile: PCWSTR(f.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT | OAIF_EXEC };
+                done(SHOpenWithDialog(None, &info), p)
+            }
+            Ask::Handlers(p) => Tell::Handlers(handlers(&p).into_iter().map(|h| Handler { id: h.0, name: h.1 }).collect()),
+            Ask::OpenBy { paths, handler } => {
+                let first = paths.first().cloned().unwrap_or_default();
+                done(open_by(&paths, &handler), first)
+            }
+            Ask::Menu { paths, x, y, more } => match menu(&paths, x, y, more) {
+                Ok(v) => Tell::Verb(v),
+                Err(e) => Tell::Done(Outcome { failed: vec![Failure { path: paths.into_iter().next().unwrap_or_default(), text: plain(&e), denied: false }], ..Default::default() }),
+            },
+            Ask::Properties(paths) => {
+                let r = if let [one] = &paths[..] {
+                    SHObjectProperties(None, SHOP_FILEPATH, &HSTRING::from(one.as_os_str()), None).ok()
+                } else {
+                    items(&paths).and_then(|a| a.BindToHandler::<_, IDataObject>(None, &BHID_DataObject)).and_then(|d| SHMultiFileProperties(&d, 0))
+                };
+                done(r, paths.into_iter().next().unwrap_or_default())
+            }
+            Ask::Classic { op, pairs } => classic(op, pairs),
+            Ask::Link { target, at } => done(link(&target, &at), at),
+            Ask::Resolve(p) => match resolve(&p) {
+                Ok(t) => Tell::Done(Outcome { done: vec![(p, t)], ..Default::default() }),
+                Err(e) => done(Err(e), p),
+            },
+            Ask::Wallpaper(p) => {
+                let r = CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL).and_then(|d| d.SetWallpaper(None, &HSTRING::from(p.as_os_str())));
+                done(r, p)
+            }
+            Ask::Eject(p) => done(verb(std::slice::from_ref(&p), "eject"), p),
+            _ => Tell::Done(Outcome::default()),
+        }
+    }
+}
+
+/// An error without the code Windows adds to it.
+fn plain(e: &windows::core::Error) -> String {
+    let m = e.message();
+    let m = m.trim().trim_end_matches('.');
+    if m.is_empty() {
+        format!("Windows couldn't do this ({:#010x}).", e.code().0)
+    } else {
+        format!("{m}.")
+    }
+}
+
+unsafe fn execute(p: &Path, verb: &str, args: &str, dir: Option<&Path>) -> Res<()> {
+    let file = HSTRING::from(p.as_os_str());
+    let (verb, args) = (HSTRING::from(verb), HSTRING::from(args));
+    let dir = HSTRING::from(dir.or(p.parent()).unwrap_or(p).as_os_str());
+    let text = |h: &HSTRING| if h.is_empty() { PCWSTR::null() } else { PCWSTR(h.as_ptr()) };
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        // Without this flag Windows may still need this thread after the call returns.
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: text(&verb),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: text(&args),
+        lpDirectory: text(&dir),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    ShellExecuteExW(&mut info)
+}
+
+/// Programs that say they can open this type, as (path, name).
+unsafe fn handlers(p: &Path) -> Vec<(String, String)> {
+    let ext = format!(".{}", p.extension().map(|e| e.to_string_lossy()).unwrap_or_default());
+    let mut out = Vec::new();
+    for h in all_handlers(&ext) {
+        let take = |s: Res<PWSTR>| {
+            s.ok().map(|s| {
+                let t = s.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(s.0 as *const _));
+                t
+            })
+        };
+        if let (Some(id), Some(name)) = (take(h.GetName()), take(h.GetUIName())) {
+            if !out.iter().any(|(_, n): &(String, String)| *n == name) {
+                out.push((id, name));
+            }
+        }
+    }
+    out
+}
+unsafe fn all_handlers(ext: &str) -> Vec<IAssocHandler> {
+    let mut out = Vec::new();
+    if let Ok(all) = SHAssocEnumHandlers(&HSTRING::from(ext), ASSOC_FILTER_RECOMMENDED) {
+        loop {
+            let mut one = [None];
+            let mut n = 0;
+            if all.Next(&mut one, Some(&mut n)).is_err() || n == 0 {
+                break;
+            }
+            out.extend(one[0].take());
+            if out.len() > 30 {
+                break;
+            }
+        }
+    }
+    out
+}
+unsafe fn open_by(paths: &[PathBuf], id: &str) -> Res<()> {
+    let ext = format!(".{}", paths.first().and_then(|p| p.extension()).map(|e| e.to_string_lossy()).unwrap_or_default());
+    let data: IDataObject = items(paths)?.BindToHandler(None, &BHID_DataObject)?;
+    for h in all_handlers(&ext) {
+        let name = h.GetName()?;
+        let same = name.to_string().unwrap_or_default() == id;
+        CoTaskMemFree(Some(name.0 as *const _));
+        if same {
+            return h.Invoke(&data);
+        }
+    }
+    Err(E_FAIL.into())
+}
+
+/// Files as the shell refers to them.
+unsafe fn items(paths: &[PathBuf]) -> Res<IShellItemArray> {
+    let mut ids: Vec<*mut ITEMIDLIST> = Vec::new();
+    let mut bad = None;
+    for p in paths {
+        let mut id = std::ptr::null_mut();
+        match SHParseDisplayName(&HSTRING::from(p.as_os_str()), None, &mut id, 0, None) {
+            Ok(()) => ids.push(id),
+            Err(e) => bad = Some(e),
+        }
+    }
+    let r = match bad {
+        Some(e) if ids.is_empty() => Err(e),
+        _ => SHCreateShellItemArrayFromIDLists(&ids.iter().map(|i| *i as *const _).collect::<Vec<_>>()),
+    };
+    ids.into_iter().for_each(|i| ILFree(Some(i)));
+    r
+}
+
+/// Runs a command from the menu Windows has for these files, without showing the menu.
+unsafe fn verb(paths: &[PathBuf], name: &str) -> Res<()> {
+    let cm: IContextMenu = items(paths)?.BindToHandler(None, &BHID_SFUIObject)?;
+    let m = CreatePopupMenu()?;
+    cm.QueryContextMenu(m, 0, 1, 0x7fff, CMF_NORMAL).ok()?;
+    let name = std::ffi::CString::new(name).unwrap_or_default();
+    let info = CMINVOKECOMMANDINFO { cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32, lpVerb: PCSTR(name.as_ptr() as *const u8), nShow: SW_SHOWNORMAL.0, ..Default::default() };
+    let r = cm.InvokeCommand(&info);
+    let _ = DestroyMenu(m);
+    r
+}
+
+thread_local! {
+    /// The menu that is open, which wants to hear about some of our window's messages.
+    static OPEN: std::cell::RefCell<Option<IContextMenu>> = const { std::cell::RefCell::new(None) };
+}
+
+unsafe extern "system" fn menu_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if matches!(m, WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR) {
+        let cm = OPEN.with(|c| c.borrow().clone());
+        if let Some(cm) = cm {
+            if let Ok(c3) = cm.cast::<IContextMenu3>() {
+                let mut r = LRESULT(0);
+                if c3.HandleMenuMsg2(m, wp, lp, Some(&mut r)).is_ok() {
+                    return r;
+                }
+            } else if let Ok(c2) = cm.cast::<IContextMenu2>() {
+                if c2.HandleMenuMsg(m, wp, lp).is_ok() {
+                    return LRESULT(if m == WM_INITMENUPOPUP { 0 } else { 1 });
+                }
+            }
+        }
+    }
+    DefWindowProcW(h, m, wp, lp)
+}
+
+/// A window nobody sees, for things that need an owner.
+unsafe fn owner(proc: WNDPROC) -> Res<HWND> {
+    let module = GetModuleHandleW(None)?;
+    let class = WNDCLASSW { lpfnWndProc: proc, hInstance: module.into(), lpszClassName: w!("SiftMenuOwner"), ..Default::default() };
+    RegisterClassW(&class);
+    CreateWindowExW(WS_EX_TOOLWINDOW, w!("SiftMenuOwner"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(module.into()), None)
+}
+
+/// Shows Windows' own menu for some files. Returns the command when it is one only the window can
+/// carry out, such as renaming in place.
+unsafe fn menu(paths: &[PathBuf], x: i32, y: i32, more: bool) -> Res<String> {
+    let cm: IContextMenu = items(paths)?.BindToHandler(None, &BHID_SFUIObject)?;
+    let m = CreatePopupMenu()?;
+    cm.QueryContextMenu(m, 0, 1, 0x7fff, CMF_NORMAL | CMF_CANRENAME | CMF_ITEMMENU | if more { CMF_EXTENDEDVERBS } else { 0 }).ok()?;
+    let h = owner(Some(menu_proc))?;
+    OPEN.with(|c| *c.borrow_mut() = Some(cm.clone()));
+    let _ = SetForegroundWindow(h);
+    let pick = TrackPopupMenuEx(m, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, x, y, h, None).0;
+    let mut said = String::new();
+    let mut r = Ok(());
+    if pick > 0 {
+        let mut name = [0u16; 128];
+        let known = cm.GetCommandString(pick as usize - 1, GCS_VERBW, None, PSTR(name.as_mut_ptr() as *mut u8), name.len() as u32).is_ok();
+        let name = if known { String::from_utf16_lossy(&name[..name.iter().position(|c| *c == 0).unwrap_or(0)]).to_lowercase() } else { String::new() };
+        // These act on the list of files, which is ours.
+        if matches!(name.as_str(), "rename" | "cut" | "copy" | "delete" | "paste") {
+            said = name;
+        } else {
+            let info = CMINVOKECOMMANDINFO { cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32, hwnd: h, lpVerb: PCSTR((pick as usize - 1) as *const u8), nShow: SW_SHOWNORMAL.0, ..Default::default() };
+            r = cm.InvokeCommand(&info);
+        }
+    }
+    OPEN.with(|c| c.borrow_mut().take());
+    let _ = DestroyMenu(m);
+    let _ = DestroyWindow(h);
+    // Choosing "Cancel" in a command's own dialog comes back as an error too.
+    match r {
+        Err(e) if e.code() != ERROR_CANCELLED.to_hresult() && e.code() != E_ABORT => Err(e),
+        _ => Ok(said),
+    }
+}
+
+/// Copies, moves or deletes the way Explorer does, with its window and its request for
+/// administrator rights.
+unsafe fn classic(op: Classic, pairs: Vec<(PathBuf, PathBuf)>) -> Tell {
+    let first = pairs.first().map(|p| p.0.clone()).unwrap_or_default();
+    let run = || -> Res<bool> {
+        let f: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        let mut flags = FOFX_SHOWELEVATIONPROMPT | FOF_NOCONFIRMMKDIR | FOF_ALLOWUNDO;
+        if op == Classic::Delete {
+            flags |= FOFX_RECYCLEONDELETE;
+        }
+        f.SetOperationFlags(flags)?;
+        let item = |p: &Path| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(p.as_os_str()), None);
+        for (from, to) in &pairs {
+            let name = HSTRING::from(to.file_name().unwrap_or_default());
+            let folder = || item(to.parent().unwrap_or(to));
+            match op {
+                Classic::Copy => f.CopyItem(&item(from)?, &folder()?, &name, None)?,
+                Classic::Move => f.MoveItem(&item(from)?, &folder()?, &name, None)?,
+                Classic::Rename => f.RenameItem(&item(from)?, &name, None)?,
+                Classic::Delete => f.DeleteItem(&item(from)?, None)?,
+                Classic::NewFolder => f.NewItem(&folder()?, 0x10, &name, None, None)?,
+            }
+        }
+        f.PerformOperations()?;
+        Ok(f.GetAnyOperationsAborted()?.as_bool())
+    };
+    match run() {
+        Ok(stopped) => Tell::Done(Outcome { done: if stopped { Vec::new() } else { pairs }, stopped, ..Default::default() }),
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() || e.code() == COPYENGINE_E_USER_CANCELLED => Tell::Done(Outcome { stopped: true, ..Default::default() }),
+        Err(e) => Tell::Done(Outcome { failed: vec![Failure { path: first, text: plain(&e), denied: false }], ..Default::default() }),
+    }
+}
+
+unsafe fn link(target: &Path, at: &Path) -> Res<()> {
+    let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+    l.SetPath(&HSTRING::from(target.as_os_str()))?;
+    if let Some(d) = target.parent() {
+        l.SetWorkingDirectory(&HSTRING::from(d.as_os_str()))?;
+    }
+    l.cast::<IPersistFile>()?.Save(&HSTRING::from(at.as_os_str()), true)
+}
+unsafe fn resolve(p: &Path) -> Res<PathBuf> {
+    let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+    l.cast::<IPersistFile>()?.Load(&HSTRING::from(p.as_os_str()), STGM_READ)?;
+    let mut buf = [0u16; 1024];
+    l.GetPath(&mut buf, std::ptr::null_mut(), 0)?;
+    let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
+    if n == 0 {
+        return Err(E_FAIL.into());
+    }
+    Ok(PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+}
+
+/// Whether this process has any window that can be seen.
+fn has_windows() -> bool {
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == GetCurrentProcessId() && IsWindowVisible(h).as_bool() {
+            *(l.0 as *mut bool) = true;
+            return false.into();
+        }
+        true.into()
+    }
+    let mut found = false;
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut _ as isize));
+    }
+    found
+}
+
+/// Keeps handling messages while a dialog is open. Gives one a moment to appear first.
+fn stay_for_windows() {
+    let start = Instant::now();
+    let mut seen = Instant::now();
+    unsafe {
+        let mut m = MSG::default();
+        loop {
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            if has_windows() {
+                seen = Instant::now();
+            }
+            if seen.elapsed() > Duration::from_millis(700) && start.elapsed() > Duration::from_secs(2) {
+                return;
+            }
+            MsgWaitForMultipleObjectsEx(None, 120, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        }
+    }
+}
+
