@@ -106,7 +106,7 @@ pub fn make(cfg: &Config, names: Names) -> Vec<Row> {
         match id {
             "pinned" => {
                 for (i, pin) in cfg.pins.iter().enumerate() {
-                    let mut r = go(Place::Folder(pin.path.clone()), id, i);
+                    let mut r = go(Place::at(pin.path.clone()), id, i);
                     if !pin.name.is_empty() {
                         r.title = pin.name.clone();
                     }
@@ -117,15 +117,16 @@ pub fn make(cfg: &Config, names: Names) -> Vec<Row> {
             "drives" => {
                 for (i, d) in world.drives.iter().enumerate() {
                     let mut r = Row::new(What::Go(Place::Folder(d.root.clone())), d.title(), drive_glyph(d.kind), id, i);
-                    if d.total > 0 {
+                    if let Some(free) = d.room() {
                         r.used = Some(d.used_part());
-                        r.note = format!("{} free", fmt::size(d.free));
+                        r.note = format!("{} free", fmt::size(free));
                     }
                     rows.push(r);
                 }
                 for (i, (name, path)) in world.linux.iter().enumerate() {
                     rows.push(Row::new(What::Go(Place::Folder(path.clone())), name.clone(), glyph::LINUX, id, 100 + i));
                 }
+                rows.push(go(Place::Net(String::new()), id, 200));
             }
             "cloud" => {
                 for (i, s) in world.synced.iter().enumerate() {

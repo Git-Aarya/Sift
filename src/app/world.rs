@@ -32,7 +32,7 @@ impl World {
     }
     /// On a drive that people unplug.
     pub fn is_removable(&self, p: &Path) -> bool {
-        self.drive_of(p).is_some_and(|d| d.kind == DriveKind::Removable)
+        self.drive_of(p).is_some_and(|d| d.kind == DriveKind::Removable || d.outside)
     }
     /// Somewhere that can disappear or be slow, so nothing should wait for it.
     pub fn is_slow(&self, p: &Path) -> bool {

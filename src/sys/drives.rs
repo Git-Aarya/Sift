@@ -3,7 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Ioctl::*;
+use windows::Win32::System::IO::DeviceIoControl;
 
 use super::reg;
 use super::wide::{until_null, Wide};
@@ -24,6 +27,8 @@ pub struct Drive {
     pub total: u64,
     pub free: u64,
     pub format: String,
+    /// A disk that is plugged in from outside. Windows calls the big ones "fixed" all the same.
+    pub outside: bool,
 }
 
 impl Drive {
@@ -39,6 +44,10 @@ impl Drive {
             (l, _) => l,
         };
         format!("{name} ({}:)", self.letter())
+    }
+    /// What still fits on it, where anything can be added at all.
+    pub fn room(&self) -> Option<u64> {
+        (self.total > 0 && self.kind != DriveKind::Optical).then_some(self.free)
     }
     pub fn used_part(&self) -> f32 {
         if self.total == 0 {
@@ -71,7 +80,40 @@ fn drive(root: &str) -> Option<Drive> {
         return None;
     }
     let (total, free) = space(Path::new(root)).unwrap_or((0, 0));
-    Some(Drive { root: root.into(), label: until_null(&label), kind, total, free, format: until_null(&format) })
+    let outside = kind == DriveKind::Fixed && from_outside(root);
+    Some(Drive { root: root.into(), label: until_null(&label), kind, total, free, format: until_null(&format), outside })
+}
+
+fn from_outside(root: &str) -> bool {
+    let name = root.trim_end_matches('\\');
+    if std::env::var("SystemDrive").is_ok_and(|s| s.eq_ignore_ascii_case(name)) {
+        return false;
+    }
+    let q = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceProperty, QueryType: PropertyStandardQuery, ..Default::default() };
+    let mut d = STORAGE_DEVICE_DESCRIPTOR::default();
+    unsafe {
+        // Asking what it is needs no right to read it.
+        let Ok(h) = CreateFileW(Wide::new(format!("\\\\.\\{name}")).ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) else { return false };
+        let ok = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, Some(&q as *const _ as _), size_of_val(&q) as u32, Some(&mut d as *mut _ as _), size_of_val(&d) as u32, None, None).is_ok();
+        let _ = CloseHandle(h);
+        ok && matches!(d.BusType, BusTypeUsb | BusType1394)
+    }
+}
+
+/// Whether a path is on a disk that nobody takes away. Only there may something hold on to it.
+pub fn stays(p: &Path) -> bool {
+    let b = p.as_os_str().as_encoded_bytes();
+    if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+        return false;
+    }
+    let root = format!("{}:\\", b[0] as char);
+    matches!(unsafe { GetDriveTypeW(Wide::new(&root).ptr()) }, 3 | 6) && !from_outside(&root)
+}
+
+/// Whether a drive has a letter right now, without asking the drive itself.
+pub fn is_there(root: &Path) -> bool {
+    let letter = root.as_os_str().as_encoded_bytes().first().map(u8::to_ascii_uppercase).filter(u8::is_ascii_uppercase);
+    letter.is_some_and(|l| unsafe { GetLogicalDrives() } >> (l - b'A') & 1 == 1 && unsafe { GetDriveTypeW(Wide::new(format!("{}:\\", l as char)).ptr()) } > 1)
 }
 
 /// Total and free bytes on the drive that holds `path`.
@@ -200,5 +242,9 @@ mod tests {
         for s in synced(&all) {
             assert!(s.path.is_dir());
         }
+        for d in &all {
+            assert!(is_there(&d.root) && stays(&d.root.join("x")) == (d.kind == DriveKind::Fixed && !d.outside), "{d:?}");
+        }
+        assert!(stays(&Known::Home.path().unwrap()) && !stays(Path::new("\\\\nas\\a")) && !stays(Path::new("x")));
     }
 }

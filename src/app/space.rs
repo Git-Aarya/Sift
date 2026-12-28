@@ -461,8 +461,8 @@ impl App {
             if s.online > 0 {
                 note += &format!(", and {} that are only online", fmt::size(s.online));
             }
-            if let Some(d) = &drive {
-                note += &format!(". {} free of {}.", fmt::size(d.free), fmt::size(d.total));
+            if let Some((d, free)) = drive.as_ref().and_then(|d| Some((d, d.room()?))) {
+                note += &format!(". {} free of {}.", fmt::size(free), fmt::size(d.total));
             }
         }
         let f = self.ui.f.body;

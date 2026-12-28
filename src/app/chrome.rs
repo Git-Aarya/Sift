@@ -462,8 +462,8 @@ impl App {
             draw_slider(ui, Wid::Zoom, b, (p.view.icon - 48.0) / (256.0 - 48.0));
         }
         r.cut_right(16.0);
-        if let Some(d) = p.place.folder().and_then(|f| world.drive_of(f)).filter(|d| d.total > 0 && r.w > 460.0) {
-            let s = format!("{} free", fmt::size(d.free));
+        if let Some(free) = p.place.folder().and_then(|f| world.drive_of(f)?.room()).filter(|_| r.w > 460.0) {
+            let s = format!("{} free", fmt::size(free));
             let f = ui.f.small;
             let w = ui.c.measure(&s, f);
             let b = r.cut_right(w + 2.0);

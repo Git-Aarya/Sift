@@ -383,9 +383,13 @@ impl App {
             app.tile(id, r, None);
             let link = app.ui.t.link;
             app.badge(drive_glyph(d.kind), Rect::new(r.x + 12.0, r.y + 11.0, 34.0, 34.0), link);
-            let note = if d.total > 0 { format!("{} free of {}", fmt::size(d.free), fmt::size(d.total)) } else { "Nothing inside".into() };
+            let note = match d.room() {
+                Some(free) => format!("{} free of {}", fmt::size(free), fmt::size(d.total)),
+                None if d.total > 0 => fmt::size(d.total),
+                None => "Nothing inside".into(),
+            };
             app.two_lines(&d.title(), &note, Rect::new(r.x + 57.0, r.y + 10.0, r.w - 100.0, 36.0));
-            if d.total == 0 {
+            if d.room().is_none() {
                 return;
             }
             let used = d.used_part();
