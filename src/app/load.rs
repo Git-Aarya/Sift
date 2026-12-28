@@ -246,6 +246,7 @@ impl App {
             }
             Place::Archive { file, inner } => self.load_archive(run, file, inner, cancel),
             Place::Cloud { account, trail } => self.load_cloud(run, account, trail, cancel),
+            Place::Net(host) => self.load_network(run, host),
             Place::Search { text, within } => self.load_search(run, text, within, cancel),
             Place::Twins(dir) => self.load_twins(run, dir),
             _ => self.loaded(run, Ok(Loaded::default())),
@@ -279,7 +280,7 @@ impl App {
                 }
             }
             let ok = r.is_ok();
-            app.loaded(run, r.map(|list| Loaded { list, ..Default::default() }).map_err(Into::into));
+            app.loaded(run, r.map(|list| Loaded { list, ..Default::default() }).map_err(|t| super::network::fault(t, &dir)));
             if ok && app.cfg.folder_sizes {
                 app.measure(run, dir);
             }
@@ -576,6 +577,13 @@ impl App {
                 p.helper = None;
             }
         }
+    }
+
+    /// Reads the folders on screen again that can't be watched, such as those on a USB stick.
+    pub fn read_unwatched(&mut self) {
+        let on_screen = &self.tabs[self.tab].panes;
+        let ids: Vec<u32> = on_screen.iter().filter(|p| matches!(p.place, Place::Folder(_)) && p.watch.is_none() && matches!(p.state, State::Ready)).map(|p| p.id).collect();
+        ids.into_iter().for_each(|id| self.reload(id));
     }
 
     /// Asks every watched folder whether it changed.

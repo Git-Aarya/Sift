@@ -19,6 +19,7 @@ use super::undo::Change;
 use super::App;
 use crate::config::{Config, PutAway};
 use crate::helper::Ask;
+use crate::sys::drives;
 use crate::sys::fmt::{self, Ticks, SECOND};
 use crate::sys::list::{Entry, CLOUD_ONLY};
 use crate::sys::watch::Watch;
@@ -29,6 +30,8 @@ use crate::ui::{glyph, Button};
 pub const KEPT: usize = 60;
 /// How often to look without being told about a change, in seconds.
 const EVERY: f64 = 1800.0;
+/// The same where nothing tells about changes.
+const OFTEN: f64 = 300.0;
 
 /// Held by the window that does the work.
 struct Turn(HANDLE);
@@ -192,7 +195,8 @@ impl App {
                 f.asked = true;
                 let at = dir.clone();
                 self.work.run(
-                    move || Watch::new(&at),
+                    // A drive that is being watched can't be ejected.
+                    move || drives::stays(&at).then(|| Watch::new(&at)).flatten(),
                     move |app, w| {
                         let now = app.ui.now;
                         if let Some(f) = app.keeper.folder(&dir) {
@@ -231,7 +235,7 @@ impl App {
             f.due = now + f.wait;
             f.wait = (f.wait * 1.6).min(60.0);
         } else {
-            (f.due, f.wait) = (now + EVERY, 2.0);
+            (f.due, f.wait) = (now + if f.watch.is_some() { EVERY } else { OFTEN }, 2.0);
         }
         // Rules can have changed in the meantime, or somebody is just looking at them.
         let still_on = self.cfg.tidy.iter().any(|t| t.auto && path_key(&t.path) == path_key(&dir)) && self.tidying.is_none();

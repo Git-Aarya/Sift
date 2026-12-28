@@ -22,6 +22,7 @@ pub mod load;
 pub mod look;
 pub mod looks;
 pub mod menu;
+pub mod network;
 pub mod notes;
 pub mod ops;
 pub mod palette;
@@ -775,6 +776,7 @@ impl App {
             self.check_copies();
             self.look_at_shelf();
             self.check_comparisons();
+            self.read_unwatched();
         } else {
             self.menu = None;
             self.letters = None;
