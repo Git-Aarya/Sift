@@ -151,7 +151,7 @@ pub fn make(cfg: &Config, names: Names) -> Vec<Row> {
                     rows.push(Row::new(What::Go(Place::Search { text: (*text).into(), within: None }), *name, *glyph, id, i));
                 }
                 for (i, s) in cfg.searches.iter().enumerate() {
-                    rows.push(Row::new(What::Go(Place::Search { text: s.text.clone(), within: None }), s.name.clone(), glyph::SEARCH, id, 100 + i));
+                    rows.push(Row::new(What::Go(Place::Search { text: s.text.clone(), within: s.within.clone() }), s.name.clone(), glyph::SEARCH, id, 100 + i));
                 }
             }
             _ => rows.extend(cfg.workspaces.iter().enumerate().map(|(i, w)| Row::new(What::Workspace(i), w.name.clone(), glyph::TILES, id, i))),
