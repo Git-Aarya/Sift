@@ -216,11 +216,21 @@ fn parent(p: &Path) -> &Path {
 struct Piece {
     path: PathBuf,
     note: String,
+    /// See [`Made`].
+    links: usize,
 }
 impl From<PathBuf> for Piece {
     fn from(path: PathBuf) -> Self {
-        Self { path, note: String::new() }
+        Self { path, note: String::new(), links: 0 }
     }
+}
+
+/// What came out of a conversion.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Made {
+    pub files: Vec<PathBuf>,
+    /// How many links from an archive are missing in the new one.
+    pub links: usize,
 }
 
 /// The type a file has by its name, in the spelling used here.
@@ -253,17 +263,18 @@ fn archive_error(e: archive::Error) -> Error {
     }
 }
 
-fn repack(src: &Path, dir: &Path, out: &Path, to: &str, c: &Control) -> Result<()> {
+fn repack(src: &Path, dir: &Path, out: &Path, to: &str, c: &Control) -> Result<usize> {
     let quiet = archive::Control { cancel: c.cancel, progress: &|_, _, _| {} };
     let unpacked = dir.join("unpacked");
     fs::create_dir_all(&unpacked)?;
-    let files = archive::extract(src, &[], &unpacked, archive::Conflict::KeepBoth, None, &quiet).map_err(archive_error)?.paths;
+    let files = archive::extract(src, &[], &unpacked, archive::Conflict::KeepBoth, None, &quiet).map_err(archive_error)?;
     let format = archive::Format::ALL.into_iter().find(|f| f.ext() == to).ok_or(Error::Unsupported)?;
-    archive::create(out, &files, format, archive::Level::Normal, None, &quiet).map(|_| ()).map_err(archive_error)
+    let new = archive::create(out, &files.paths, format, archive::Level::Normal, None, &quiet).map_err(archive_error)?;
+    Ok(files.links + new.links)
 }
 
 /// Converts a file and returns what was made. Never touches the source or replaces anything.
-pub fn convert(source: &Path, ext: &str, dest_dir: &Path, options: &Options, tools: &Tools, c: &Control) -> Result<Vec<PathBuf>> {
+pub fn convert(source: &Path, ext: &str, dest_dir: &Path, options: &Options, tools: &Tools, c: &Control) -> Result<Made> {
     c.check()?;
     let from = ext_of(source)?;
     let to = routes::normal(ext);
@@ -290,6 +301,7 @@ pub fn convert(source: &Path, ext: &str, dest_dir: &Path, options: &Options, too
                 if m.note.is_empty() {
                     m.note = piece.note.clone();
                 }
+                m.links += piece.links;
             }
             next.extend(made);
         }
@@ -301,9 +313,12 @@ pub fn convert(source: &Path, ext: &str, dest_dir: &Path, options: &Options, too
         return Err(bad());
     }
     let name = source.file_name().and_then(|s| s.to_str()).ok_or_else(bad)?;
-    let stem = &name[..name.len().saturating_sub(from.len() + 1)];
     // The name may spell the type differently from us, as in "jpeg" for "jpg".
-    let stem = if name.to_lowercase().ends_with(&format!(".{from}")) { stem } else { source.file_stem().and_then(|s| s.to_str()).ok_or_else(bad)? };
+    let stem = if name.to_ascii_lowercase().ends_with(&format!(".{from}")) {
+        &name[..name.len() - from.len() - 1]
+    } else {
+        source.file_stem().and_then(|s| s.to_str()).ok_or_else(bad)?
+    };
     let mut made: Vec<PathBuf> = Vec::new();
     for p in &files {
         let name = if files.len() > 1 {
@@ -330,7 +345,7 @@ pub fn convert(source: &Path, ext: &str, dest_dir: &Path, options: &Options, too
         }
     }
     (c.progress)(1.0);
-    Ok(made)
+    Ok(Made { files: made, links: files.iter().map(|p| p.links).sum() })
 }
 
 /// Moves a finished file to where it belongs, under a name nothing else has.
@@ -368,7 +383,10 @@ fn run(step: &Step, src: &Path, from: &str, dir: &Path, o: &Options, t: &Tools, 
             fs::write(&out, text.replace("\r\n", "\n").replace('\n', "\r\n"))?;
         }
         Engine::Font => font::convert(src, &out, to)?,
-        Engine::Archive => repack(src, dir, &out, to, c)?,
+        Engine::Archive => {
+            let links = repack(src, dir, &out, to, c)?;
+            return Ok(vec![Piece { links, ..out.into() }]);
+        }
         Engine::Media => media::convert(src, &out, to, o, c)?,
         Engine::Web => programs::edge(src, dir, &out, t, c)?,
         Engine::Ffmpeg => programs::ffmpeg(src, from, &out, to, o, t, c)?,
@@ -434,6 +452,9 @@ pub fn page_list(text: &str, count: usize) -> Option<Vec<usize>> {
             Some((a, b)) => {
                 let a = if a.trim().is_empty() { 1 } else { one(a)? };
                 let b = if b.trim().is_empty() { count } else { one(b)? };
+                if b == 0 || a.abs_diff(b) >= 100_000usize.saturating_sub(out.len()) {
+                    return None;
+                }
                 if a <= b { out.extend(a - 1..b) } else { out.extend((b - 1..a).rev()) }
             }
         }
@@ -475,15 +496,27 @@ pub fn split(source: &Path, dest_dir: &Path, parts: &Parts, c: &Control) -> Resu
         Parts::Only(v) if !v.is_empty() && v.iter().all(|&p| p < count) => (vec![v], 1),
         Parts::Only(_) => return Err(Error::Unsupported),
     };
-    let mut made = Vec::new();
     for (i, pages) in files.iter().enumerate() {
         c.check()?;
         let out = temp.0.join(format!("{i}"));
         let mut w = pdf::Writer::new(&out)?;
         w.append_pages(&doc, pages)?;
         w.finish()?;
-        made.push(publish(&out, dest_dir, &format!("{stem} - {}", page_names(pages, digits)), "pdf")?);
         (c.progress)((i + 1) as f32 / files.len() as f32);
+    }
+    c.check()?;
+    let mut made = Vec::new();
+    for (i, pages) in files.iter().enumerate() {
+        let out = temp.0.join(format!("{i}"));
+        match publish(&out, dest_dir, &format!("{stem} - {}", page_names(pages, digits)), "pdf") {
+            Ok(at) => made.push(at),
+            Err(e) => {
+                for p in made {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(e);
+            }
+        }
     }
     Ok(made)
 }
@@ -502,8 +535,13 @@ pub fn rotate(image: &Path, quarter_turns: u8, c: &Control) -> Result<()> {
     runtime();
     let temp = Temp::new(parent(image))?;
     let out = temp.0.join("turned");
+    // Don't replace a picture that someone is still saving.
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let original = fs::File::options().read(true).share_mode(FILE_SHARE_READ.0).open(image)?;
     images::rotate(image, quarter_turns % 4, &out, c)?;
     c.check()?;
+    drop(original);
     // Keeps the file's own dates of creation and its other details.
     unsafe {
         use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_IGNORE_MERGE_ERRORS};
