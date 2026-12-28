@@ -5,6 +5,7 @@ mod cmd;
 mod config;
 mod helper;
 mod shot;
+mod store;
 mod sys;
 mod ui;
 mod win;
