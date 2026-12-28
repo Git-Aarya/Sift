@@ -870,6 +870,7 @@ impl App {
         if on {
             // Switches may have been thrown in Windows' own settings meanwhile.
             self.desktop.fresh = false;
+            self.guard_keys();
             self.check_copies();
             self.look_at_shelf();
             self.check_comparisons();

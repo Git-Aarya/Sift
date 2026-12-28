@@ -233,6 +233,7 @@ pub fn run(s: Start) {
         }
         let Some(w) = create(app, placement(&place), &s) else { return };
         target.store(w.hwnd.get().0 as isize, Ordering::Relaxed);
+        w.with(|a| a.guard_keys());
         if s.wait {
             w.give_back();
         } else {
@@ -583,7 +584,7 @@ impl Win {
                 }
                 if self.waiting.get() {
                     let now = self.now();
-                    let (events, due) = self.with(|a| (a.wait_unseen(now), a.keeper.events().take(60).collect())).map_or((Vec::new(), None), |(due, events)| (events, due));
+                    let (events, due) = self.with(|a| (a.wait_unseen(now), a.desktop.event().into_iter().chain(a.keeper.events()).take(60).collect())).map_or((Vec::new(), None), |(due, events)| (events, due));
                     if self.sleep(&events, due) == Some(true) {
                         self.with(|a| a.check_watches());
                     }
@@ -601,7 +602,8 @@ impl Win {
                 }
                 let (events, due) = {
                     let app = self.app.borrow();
-                    let events: Vec<HANDLE> = app.tabs.iter().flat_map(|t| &t.panes).filter_map(|p| p.watch.as_ref()?.event()).chain(app.keeper.events()).take(60).collect();
+                    let folders = app.tabs.iter().flat_map(|t| &t.panes).filter_map(|p| p.watch.as_ref()?.event());
+                    let events: Vec<HANDLE> = app.desktop.event().into_iter().chain(folders).chain(app.keeper.events()).take(60).collect();
                     let trim = self.left_at.get().map(|t| t + TRIM_AFTER);
                     (events, app.next_due().into_iter().chain(trim).min_by(f64::total_cmp))
                 };
