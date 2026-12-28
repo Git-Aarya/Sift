@@ -367,6 +367,22 @@ impl App {
         self.look_inside(file, known, hold, move |app, got| match got {
             Err(f) => app.loaded(run, Err(f)),
             Ok(all) => {
+                let mut inner = inner;
+                if !inner.is_empty() {
+                    // A path that was typed can be written in other letters, or lead to a file. That
+                    // gets selected in its folder.
+                    let low = inner.to_lowercase();
+                    let Some(e) = all.entries.iter().find(|e| e.path == inner).or_else(|| all.entries.iter().find(|e| e.path.to_lowercase() == low)) else {
+                        return app.loaded(run, Err(Fault::new("This folder isn\u{2019}t there any more", "The archive has nothing with that name. Something may have changed it.", Fix::Nothing)));
+                    };
+                    let (dir, name) = if e.is_dir { (&*e.path, "") } else { e.path.rsplit_once('/').unwrap_or(("", &e.path)) };
+                    let Some(p) = app.pane_by_id(run.id).filter(|p| run.is_of(p)) else { return };
+                    if !name.is_empty() {
+                        p.want = vec![name.into()];
+                    }
+                    inner = dir.to_string();
+                    p.place = Place::Archive { file: all.file.clone(), inner: inner.clone() };
+                }
                 app.archives.retain(|a| a.file != all.file);
                 app.archives.push(all.clone());
                 let can = all.zip && all.file.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));

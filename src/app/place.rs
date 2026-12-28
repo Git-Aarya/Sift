@@ -168,6 +168,19 @@ impl Place {
         Some(Place::Folder(tidy(&full)))
     }
 
+    /// Where a path leads that goes on inside an archive. The archive itself is also a file that can
+    /// be selected, so it is only opened to `enter` it.
+    pub fn into_archive(p: &Path, enter: bool) -> Option<Place> {
+        let file = p.ancestors().find(|a| a.is_file()).filter(|a| archive::is_archive(a) && (enter || *a != p))?;
+        let inner = p.strip_prefix(file).ok()?.to_string_lossy().replace('\\', "/");
+        Some(Place::Archive { file: file.into(), inner })
+    }
+
+    /// The path of something in an archive, as if that were a folder.
+    pub fn path_in(archive: &Path, inner: &str) -> PathBuf {
+        if inner.is_empty() { archive.into() } else { archive.join(inner.replace('/', "\\")) }
+    }
+
     /// The folder on disk this place stands for, if there is one.
     pub fn folder(&self) -> Option<&Path> {
         match self {
@@ -176,11 +189,11 @@ impl Place {
         }
     }
 
-    /// Drawn by code of its own, not as a list of files.
     /// Whether this is a folder in the archive that this file is.
     pub fn is_in_archive(&self, zip: &Path) -> bool {
         matches!(self, Place::Archive { file, .. } if file == zip)
     }
+    /// Drawn by code of its own, not as a list of files.
     pub fn is_page(&self) -> bool {
         matches!(self, Place::Home | Place::Settings(_) | Place::Space(_) | Place::Compare { .. })
     }

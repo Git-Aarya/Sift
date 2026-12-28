@@ -81,7 +81,7 @@ impl Inner {
 
 /// One folder of an archive as rows.
 pub fn rows(entries: &[archive::Entry], file: &Path, inner: &str) -> Listing {
-    let mut out = Listing::of(if inner.is_empty() { file.into() } else { file.join(inner.replace('/', "\\")) });
+    let mut out = Listing::of(Place::path_in(file, inner));
     fn rest<'a>(path: &'a str, inner: &str) -> Option<&'a str> {
         if inner.is_empty() {
             Some(path)
