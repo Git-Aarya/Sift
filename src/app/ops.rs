@@ -88,15 +88,26 @@ impl App {
             }
             // The real thing is inside an archive or online. Other programs get the names.
             let names: Vec<String> = p.chosen().into_iter().map(|c| p.list.name(p.row(c)).into_owned()).collect();
-            let inner = Inner::of(p);
-            let n = names.len();
-            if self.set_clip(Data::Text(names.join("\r\n"))) {
-                self.inner_clip = inner;
-                self.toast(glyph::COPY, format!("Copied {}. Paste it in any folder.", crate::sys::fmt::plural(n as u64, "item", "items")));
+            if let Some(inner) = Inner::of(p) {
+                self.take_inner(inner, names);
             }
             return;
         }
         let paths = p.chosen_paths();
+        self.take(paths, cut);
+    }
+
+    /// Puts something from an archive or an account on the clipboard.
+    pub fn take_inner(&mut self, inner: Inner, names: Vec<String>) {
+        let n = names.len();
+        if self.set_clip(Data::Text(names.join("\r\n"))) {
+            self.inner_clip = Some(inner);
+            self.toast(glyph::COPY, format!("Copied {}. Paste it in any folder.", crate::sys::fmt::plural(n as u64, "item", "items")));
+        }
+    }
+
+    /// Puts files on the clipboard.
+    pub fn take(&mut self, paths: Vec<PathBuf>, cut: bool) {
         let marks: FxSet<PathBuf> = if cut { paths.iter().cloned().collect() } else { FxSet::default() };
         if self.set_clip(Data::Files { paths, cut }) {
             self.cut = marks;
