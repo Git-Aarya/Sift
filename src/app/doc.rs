@@ -81,11 +81,11 @@ impl Doc {
         scroll.step(ui, self.height + PAD * 2.0, r.h);
         self.area = r;
         ui.c.push_clip(r);
-        self.paint(ui, ((r.x + (r.w - w) * 0.5).round(), (r.y + PAD - scroll.at).round()), true);
+        self.paint(ui, ((r.x + (r.w - w) * 0.5).round(), (r.y + PAD - scroll.at).round()), false);
         ui.c.pop_clip();
     }
 
-    /// Paints it with its corner at a point. Links and ticks can be clicked when `live`.
+    /// Paints it with its corner at a point. Links can be clicked, and ticks when `live`.
     pub fn paint(&self, ui: &mut Ui, at: (f32, f32), live: bool) {
         let seen = ui.c.seen();
         for p in &self.pieces {
@@ -106,7 +106,7 @@ impl Doc {
                         let back = ui.t.text.a(0.08);
                         ui.c.round(r.inset(-3.0, 1.0), 4.0, back);
                     }
-                    if let Some(i) = link.filter(|_| live) {
+                    if let Some(i) = *link {
                         let id = Wid::Link(i);
                         ui.hit_with(id, r, Cursor::Hand, self.links.get(i as usize).map(String::as_str));
                         if ui.hot == id {
