@@ -43,6 +43,38 @@ fn smaller(all: &[convert::Target]) -> Option<usize> {
     find(&|t| t.again).or_else(|| find(&|t| t.ext == "jpg")).or_else(|| find(&|t| t.ext == "mp4"))
 }
 
+/// A file, the kind of checksum, and the checksum itself.
+type Sum = (PathBuf, String, String);
+
+/// What a checksum that somebody was given says about the ones that were worked out here.
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Nothing,
+    Same(usize),
+    /// Only the start is there yet.
+    SoFar,
+    Other,
+}
+
+/// People copy more than they need: the name of the file, the kind of checksum, spaces in between.
+fn verdict(said: &str, sums: &[Sum]) -> Verdict {
+    let low = said.to_ascii_lowercase();
+    let hex = |s: &str| s.len() >= 8 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let all: String = low.chars().filter(char::is_ascii_alphanumeric).collect();
+    let mut words: Vec<&str> = low.split(|c: char| !c.is_ascii_alphanumeric()).map(|w| w.strip_prefix("0x").unwrap_or(w)).filter(|w| hex(w)).collect();
+    if let Some(i) = sums.iter().position(|(_, _, v)| words.contains(&v.as_str()) || v.len() > 8 && all.contains(v.as_str())) {
+        return Verdict::Same(i);
+    }
+    if hex(&all) {
+        words.push(&all);
+    }
+    match words.iter().max_by_key(|w| w.len()) {
+        None => Verdict::Nothing,
+        Some(w) if sums.iter().any(|s| s.2.starts_with(w)) => Verdict::SoFar,
+        Some(_) => Verdict::Other,
+    }
+}
+
 /// Never replaces something that got the name in the meantime.
 fn save_picture(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -546,12 +578,12 @@ impl App {
         });
     }
 
-    fn sums_dialog(&mut self, sums: Vec<(PathBuf, String, String)>) {
+    fn sums_dialog(&mut self, sums: Vec<Sum>) {
         let mut files: Vec<PathBuf> = sums.iter().map(|s| s.0.clone()).collect();
         files.dedup();
         let many = files.len() > 1;
         // One file shows every kind. For more, SHA-256 is the one people compare.
-        let shown: Vec<(PathBuf, String, String)> = sums.iter().filter(|s| !many || s.1 == "SHA-256").cloned().collect();
+        let shown: Vec<Sum> = sums.iter().filter(|s| !many || s.1 == "SHA-256").cloned().collect();
         let list = shown.iter().map(|(p, k, v)| if many { format!("{v}  {}", name_of(p)) } else { format!("{k}  {v}") }).collect::<Vec<_>>().join("\r\n");
         let title = if many { format!("Checksums of {} files", files.len()) } else { format!("Checksums of {}", name_of(&files[0])) };
         let d = Dialog::new(title, glyph::HASH, move |app| {
@@ -569,13 +601,14 @@ impl App {
             }
             app.f_gap(10.0);
             app.f_field("Paste the one you were given to compare it", "check", "");
-            let said: String = app.said("check").chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_ascii_lowercase();
-            if said.len() >= 8 {
-                let hit = sums.iter().find(|s| s.2.eq_ignore_ascii_case(&said));
-                let (ch, tint, text) = match hit {
-                    Some((p, k, _)) if many => (glyph::CHECK, app.ui.t.good, format!("Matches the {k} of {}", name_of(p))),
-                    Some((_, k, _)) => (glyph::CHECK, app.ui.t.good, format!("It matches: same {k}")),
-                    None => (glyph::WARNING, app.ui.t.bad, "It doesn't match. The file was changed or damaged.".to_string()),
+            let found = verdict(&app.said("check"), &sums);
+            if found != Verdict::Nothing {
+                let (ch, tint, text) = match found {
+                    Verdict::Same(i) if many => (glyph::CHECK, app.ui.t.good, format!("Matches the {} of {}", sums[i].1, name_of(&sums[i].0))),
+                    Verdict::Same(i) => (glyph::CHECK, app.ui.t.good, format!("It matches: same {}", sums[i].1)),
+                    Verdict::SoFar => (glyph::MORE, app.ui.t.text2, "The same so far, but this isn\u{2019}t all of it.".to_string()),
+                    _ if many => (glyph::WARNING, app.ui.t.bad, "It doesn\u{2019}t match any of these files.".to_string()),
+                    _ => (glyph::WARNING, app.ui.t.bad, "It doesn\u{2019}t match. The file was changed or damaged, or is another one.".to_string()),
                 };
                 let mut r = app.form.take(24.0);
                 let icon = r.cut_left(24.0);
@@ -802,6 +835,20 @@ mod tests {
         std::fs::write(&p, "mine").unwrap();
         assert!(save_picture(&p, b"picture").is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn checksums_as_people_copy_them() {
+        let sum = |k: &str, v: &str| (PathBuf::from("a.iso"), k.to_string(), v.to_string());
+        let (crc, md5, sha) = ("352441c2", "900150983cd24fb0d6963f7d28e17f72", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let sums = [sum("CRC-32", crc), sum("MD5", md5), sum("SHA-256", sha)];
+        let v = |s: &str| verdict(s, &sums);
+        for s in [sha.to_string(), sha.to_uppercase(), format!("SHA256: {sha}"), format!("sha256:{sha}"), format!("{sha} *a file.iso"), format!("SHA256 (a.iso) = {sha}"), format!("  {}\r\n", sha.as_bytes().chunks(2).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join(" "))] {
+            assert_eq!(v(&s), Verdict::Same(2), "{s}");
+        }
+        assert_eq!((v(md5), v(crc), v("CRC32 352441C2"), v("0x352441c2")), (Verdict::Same(1), Verdict::Same(0), Verdict::Same(0), Verdict::Same(0)));
+        assert_eq!((v(""), v("SHA256:"), v("ba7816b")), (Verdict::Nothing, Verdict::Nothing, Verdict::Nothing));
+        assert_eq!((v(&sha[..20]), v(&sha[1..]), v(&md5.replace('9', "8"))), (Verdict::SoFar, Verdict::Other, Verdict::Other));
     }
 
     #[test]
