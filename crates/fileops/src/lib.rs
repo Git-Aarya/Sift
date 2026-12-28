@@ -9,7 +9,10 @@
 use std::path::{Path, PathBuf};
 
 pub mod bin;
+mod mark;
 pub mod twins;
+
+pub use mark::{now, touched_since, Mark};
 
 /// Shown to people, so the text is plain and complete.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -104,9 +107,11 @@ pub trait Watcher: Sync {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Report {
     /// What each item in the request became, as (source, result). Undo works from this, so it
-    /// lists only items that were completed and holds nothing that existed before the job.
+    /// holds nothing that existed before the job. Something that was moved is only listed when
+    /// none of it is left where it was. A copied folder is listed even when parts of it failed.
     pub done: Vec<(PathBuf, PathBuf)>,
-    /// Single files that went into folders that were already there, as (source, result).
+    /// What went into folders that were already there, and the parts that did get to the other
+    /// side when a move ended early, as (source, result).
     pub merged: Vec<(PathBuf, PathBuf)>,
     /// Existing files that were replaced, which undo can't bring back.
     pub replaced: u64,
@@ -149,7 +154,9 @@ fn code(c: u32) -> Error {
         39 | 112 => Error::DiskFull,
         223 => Error::TooBig,
         15 | 21 | 53 | 55 | 64 | 67 | 1167 | 1231 => Error::Offline,
-        80 | 87 | 123 | 161 | 183 | 206 | 267 => Error::BadName,
+        87 | 123 | 161 | 206 | 267 => Error::BadName,
+        80 | 183 => Error::Other("There is something else with that name.".into()),
+        145 => Error::Other("There is still something in this folder.".into()),
         _ => Error::Other(format!(
             "Windows could not complete this operation (error {c})."
         )),
@@ -418,7 +425,13 @@ pub fn rename_all(pairs: &[(PathBuf, PathBuf)]) -> Result<(), (usize, Error)> {
             };
             if let Err(e) = rename(a, b, false) {
                 for (a, b) in history.into_iter().rev() {
-                    let _ = rename(b, a, false);
+                    // Another program can get in the way of this too. Then people have to know
+                    // where their file is.
+                    if rename(b, a, false).is_err() {
+                        let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        let text = format!("{e} “{}” couldn't get its name back and is called “{}” now.", name(a), name(b));
+                        return Err((i, Error::Other(text)));
+                    }
                 }
                 return Err((i, e));
             }
@@ -427,26 +440,102 @@ pub fn rename_all(pairs: &[(PathBuf, PathBuf)]) -> Result<(), (usize, Error)> {
     }
     Ok(())
 }
+/// Deletes what is open here, at once and whatever it is called by now.
+fn delete_open(f: &File) -> windows::core::Result<()> {
+    let flags = FILE_DISPOSITION_INFO_EX_FLAGS(
+        FILE_DISPOSITION_FLAG_DELETE.0
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+    );
+    unsafe {
+        SetFileInformationByHandle(
+            handle(f),
+            FileDispositionInfoEx,
+            (&flags as *const FILE_DISPOSITION_INFO_EX_FLAGS).cast(),
+            4,
+        )
+    }
+}
+/// Opens something that is being moved to another drive, until the end. Nobody can write to it
+/// meanwhile, and what gets deleted is this very file, even if another one has its name by then.
+/// When it can't be deleted, this fails before anything was copied.
+fn hold(t: &Task) -> Result<File, Error> {
+    const READ_AND_DELETE: u32 = 0x80000000 | 0x10000;
+    let flags = 0x02000000 | if t.link { 0x00200000 } else { 0 };
+    let open = |access| {
+        File::options()
+            .access_mode(access)
+            .share_mode(1 | 4)
+            .custom_flags(flags)
+            .open(&t.src)
+    };
+    // Changing attributes is only needed for some files on some drives.
+    Ok(open(READ_AND_DELETE | 0x100).or_else(|_| open(READ_AND_DELETE))?)
+}
+/// Deletes a file that [`hold`] opened.
+fn release(f: &File) -> Result<(), Error> {
+    if delete_open(f).is_ok() {
+        return Ok(());
+    }
+    // USB sticks and some network places only know the old way, which minds read-only files.
+    let h = handle(f);
+    unsafe {
+        let mut basic = FILE_BASIC_INFO::default();
+        let size = size_of_val(&basic) as u32;
+        let read_only = GetFileInformationByHandleEx(h, FileBasicInfo, (&mut basic as *mut FILE_BASIC_INFO).cast(), size).is_ok() && basic.FileAttributes & 1 != 0;
+        let mut set = |on: bool| {
+            basic.FileAttributes = if on { basic.FileAttributes | 1 } else { (basic.FileAttributes & !1).max(128) };
+            SetFileInformationByHandle(h, FileBasicInfo, (&basic as *const FILE_BASIC_INFO).cast(), size)
+        };
+        if read_only {
+            let _ = set(false);
+        }
+        let gone = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let r = SetFileInformationByHandle(h, FileDispositionInfo, (&gone as *const FILE_DISPOSITION_INFO).cast(), size_of_val(&gone) as u32);
+        if r.is_err() && read_only {
+            let _ = set(true);
+        }
+        Ok(r?)
+    }
+}
+#[link(name = "ntdll", kind = "raw-dylib")]
+extern "system" {
+    fn NtFlushBuffersFileEx(
+        file: HANDLE,
+        flags: u32,
+        parameters: *const std::ffi::c_void,
+        size: u32,
+        status: *mut [usize; 2],
+    ) -> i32;
+}
+/// Brings a file from memory to its drive, together with its name. The drive may still keep it in
+/// a memory of its own, and all others that came this way, until this is called with `sure`.
+fn settle(p: &Path, sure: bool) -> Result<(), Error> {
+    let attributes = fs::symlink_metadata(p)?.file_attributes();
+    let read_only = attributes & 1 != 0;
+    let set = |a: u32| unsafe { SetFileAttributesW(&wide(p)?, FILE_FLAGS_AND_ATTRIBUTES(a)).map_err(Error::from) };
+    if read_only {
+        set((attributes & !1).max(128))?;
+    }
+    let r = match File::options().access_mode(0x40000000).open(p) {
+        // Where the drive can't be told to take its time, this is as quick as the other way.
+        Ok(f) if !sure && unsafe { NtFlushBuffersFileEx(handle(&f), 2, std::ptr::null(), 0, &mut [0; 2]) } >= 0 => Ok(()),
+        Ok(f) => f.sync_all(),
+        Err(e) => Err(e),
+    };
+    if read_only {
+        set(attributes)?;
+    }
+    match r {
+        // Not everything can do this, and not everybody may write to what they can create.
+        Err(e) if !matches!(e.raw_os_error(), Some(1 | 5 | 50)) => Err(e.into()),
+        _ => Ok(()),
+    }
+}
 fn dispose(p: &Path, is_dir: bool) -> Result<(), Error> {
     for retry in 0..5 {
-        if let Ok(f) = open_link(p, 0x10000) {
-            let flags = FILE_DISPOSITION_INFO_EX_FLAGS(
-                FILE_DISPOSITION_FLAG_DELETE.0
-                    | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
-                    | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
-            );
-            if unsafe {
-                SetFileInformationByHandle(
-                    handle(&f),
-                    FileDispositionInfoEx,
-                    (&flags as *const FILE_DISPOSITION_INFO_EX_FLAGS).cast(),
-                    4,
-                )
-            }
-            .is_ok()
-            {
-                return Ok(());
-            }
+        if open_link(p, 0x10000).is_ok_and(|f| delete_open(&f).is_ok()) {
+            return Ok(());
         }
         let m = fs::symlink_metadata(p)?;
         let readonly = m.permissions().readonly() && !surrogate(p, &m)?;
@@ -488,6 +577,12 @@ fn volume(p: &Path) -> Result<HSTRING, Error> {
     Ok(HSTRING::from_wide(
         &buf[..buf.iter().position(|v| *v == 0).ok_or(Error::Offline)?],
     ))
+}
+/// Whether moving something into a folder only changes names, because both are on the same drive.
+/// The letter doesn't say so: a folder can lead to another drive.
+pub fn same_drive(p: &Path, into: &Path) -> bool {
+    let of = |p: &Path| real(p).and_then(|p| volume(&p)).map(|v| v.to_string_lossy().to_lowercase());
+    matches!((of(parent(p)), of(into)), (Ok(a), Ok(b)) if a == b)
 }
 fn threads(p: &Path) -> usize {
     let Ok(root) = volume(p) else { return 1 };
@@ -694,7 +789,61 @@ fn cache_pressure(n: u64) -> bool {
     };
     unsafe { GlobalMemoryStatusEx(&mut m).is_ok() && n >= m.ullTotalPhys / 2 }
 }
-fn copy_file(t: &Task, j: &Job) -> Result<(), Error> {
+/// Files that were copied in a move to another drive. They can be deleted where they were as soon
+/// as the copies are safe, and making sure of that is a lot quicker for many at once.
+#[derive(Default)]
+struct Batch {
+    files: Vec<(Task, File)>,
+    bytes: u64,
+}
+impl Batch {
+    fn add(&mut self, t: Task, held: File, j: &Job) {
+        self.bytes += t.size;
+        self.files.push((t, held));
+        if self.files.len() >= 64 || self.bytes >= 64 << 20 {
+            self.finish(j)
+        }
+    }
+    fn finish(&mut self, j: &Job) {
+        self.bytes = 0;
+        let files = std::mem::take(&mut self.files);
+        let last = files.iter().rposition(|(t, _)| !t.link && !t.is_dir);
+        // All of them first. Whatever fails here still has its original.
+        let safe: Vec<bool> = (files.iter().enumerate())
+            .map(|(i, (t, _))| {
+                let r = if t.link || t.is_dir { Ok(()) } else { settle(&t.dst, Some(i) == last) };
+                r.map_err(|e| {
+                    if !t.replace {
+                        let _ = dispose(&t.dst, t.is_dir);
+                    }
+                    j.fail(&t.src, e)
+                })
+                .is_ok()
+            })
+            .collect();
+        // The last one speaks for the drive.
+        let sure = last.is_none_or(|i| safe[i]);
+        for ((t, held), safe) in files.into_iter().zip(safe) {
+            if !safe {
+                continue;
+            }
+            if !sure && settle(&t.dst, true).is_err() {
+                j.fail(&t.src, Error::Offline);
+                continue;
+            }
+            let all = loop {
+                let Err(e) = release(&held) else { break true };
+                if !j.retry(&t.src, e) {
+                    break false;
+                }
+            };
+            completed(t, j, all)
+        }
+    }
+}
+/// Copies one file to its place. In a move this returns the original, still open, to be deleted
+/// once the copy is safe.
+fn copy_file(t: &Task, j: &Job) -> Result<Option<File>, Error> {
     // A second name costs as much as copying a small file does. A new small file goes straight to
     // its place, and is removed again if it couldn't be finished.
     let direct = !t.replace && !t.moving && !t.link && !t.is_dir && t.size < 4 << 20;
@@ -703,12 +852,7 @@ fn copy_file(t: &Task, j: &Job) -> Result<(), Error> {
     } else {
         unique(parent(&t.dst))?
     };
-    // Keep a writer from changing the source between verification and deletion.
-    let _stable = if t.moving && !t.link {
-        Some(File::options().read(true).share_mode(1 | 4).open(&t.src)?)
-    } else {
-        None
-    };
+    let held = if t.moving { Some(hold(t)?) } else { None };
     let mut cb = Callback {
         job: j,
         path: &t.src,
@@ -760,23 +904,18 @@ fn copy_file(t: &Task, j: &Job) -> Result<(), Error> {
     if committed.is_err() {
         let _ = dispose(&tmp, t.is_dir);
     }
-    committed?;
-    if t.moving {
-        let mut r = dispose(&t.src, t.is_dir);
-        while let Err(e) = r {
-            if !j.retry(&t.src, e) {
-                break;
-            }
-            r = dispose(&t.src, t.is_dir)
-        }
-    }
-    Ok(())
+    committed.map(|()| held)
 }
-fn completed(t: Task, j: &Job) {
+/// Takes down what became of something. `all` is false for a move that left the original behind,
+/// which must not be undone by moving the copy over it.
+fn completed(t: Task, j: &Job, all: bool) {
     let mut r = lock(&j.report);
     if !t.is_dir {
         r.bytes += t.size;
         r.files += 1
+    }
+    if !all && !t.replace {
+        return;
     }
     if t.replace {
         r.replaced += 1
@@ -899,6 +1038,10 @@ fn fat32(p: &Path) -> bool {
     false
 }
 fn transfer(pairs: &[(PathBuf, PathBuf)], moving: bool, w: &dyn Watcher) -> Report {
+    run(pairs, moving, false, w)
+}
+/// With `apart`, everything is treated as if it went to another drive.
+fn run(pairs: &[(PathBuf, PathBuf)], moving: bool, apart: bool, w: &dyn Watcher) -> Report {
     let j = Job::new(w);
     for (src, dst) in pairs {
         if let Err(e) = check_pair(src, dst, moving) {
@@ -944,22 +1087,30 @@ fn transfer(pairs: &[(PathBuf, PathBuf)], moving: bool, w: &dyn Watcher) -> Repo
             // Each worker owns its temporary file. Collision decisions stay on the walker.
             thread::scope(|workers_scope| {
                 for _ in 0..workers {
-                    workers_scope.spawn(|| loop {
-                        let Ok(t) = lock(&rx).recv() else { break };
-                        while j.active() {
-                            match copy_file(&t, &j) {
-                                Ok(()) => {
-                                    j.progress(&t.src, 0, 1);
-                                    completed(t, &j);
-                                    break;
-                                }
-                                Err(e) => {
-                                    if !j.retry(&t.src, e) {
+                    workers_scope.spawn(|| {
+                        let mut batch = Batch::default();
+                        loop {
+                            let Ok(t) = lock(&rx).recv() else { break };
+                            while j.active() {
+                                match copy_file(&t, &j) {
+                                    Ok(held) => {
+                                        j.progress(&t.src, 0, 1);
+                                        match held {
+                                            Some(f) => batch.add(t, f, &j),
+                                            None => completed(t, &j, true),
+                                        }
                                         break;
+                                    }
+                                    Err(e) => {
+                                        if !j.retry(&t.src, e) {
+                                            break;
+                                        }
                                     }
                                 }
                             }
                         }
+                        // Also when it was stopped: these are copied, so their move gets finished.
+                        batch.finish(&j)
                     });
                 }
                 let mut stack = vec![(source.clone(), dest.clone(), false)];
@@ -979,7 +1130,7 @@ fn transfer(pairs: &[(PathBuf, PathBuf)], moving: bool, w: &dyn Watcher) -> Repo
                     };
                     t.top = src == *source;
                     let existing = fs::symlink_metadata(&t.dst).is_ok();
-                    if moving && (!existing || t.replace) {
+                    if moving && !apart && (!existing || t.replace) {
                         let res = wide(&src).and_then(|a| wide(&t.dst).map(|b| (a, b)));
                         if let Ok((a, b)) = res {
                             match unsafe {
@@ -996,7 +1147,7 @@ fn transfer(pairs: &[(PathBuf, PathBuf)], moving: bool, w: &dyn Watcher) -> Repo
                                 Ok(()) => {
                                     j.count(t.size);
                                     j.progress(&src, t.size, 1);
-                                    completed(t, &j);
+                                    completed(t, &j, true);
                                     continue;
                                 }
                                 Err(e) if e.code().0 & 0xffff == 17 => {}
@@ -1089,19 +1240,36 @@ fn transfer(pairs: &[(PathBuf, PathBuf)], moving: bool, w: &dyn Watcher) -> Repo
                 if let Err(e) = folder_info(&folder) {
                     j.fail(&folder.dst, e)
                 }
-                if !incomplete && folder.src == *source {
-                    lock(&j.report)
-                        .done
-                        .push((plain(&folder.src), plain(&folder.dst)))
-                } else if folder.merged && !incomplete {
-                    lock(&j.report)
-                        .merged
-                        .push((plain(&folder.src), plain(&folder.dst)))
-                }
             }
-            if moving && !incomplete {
-                if let Err(e) = dispose(&folder.src, true) {
-                    j.fail(&folder.src, e)
+            // Only works on empty ones, so everything that is still in there stays.
+            let gone = !moving
+                || match dispose(&folder.src, true) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        if !incomplete {
+                            j.fail(&folder.src, e)
+                        }
+                        false
+                    }
+                };
+            if folder.existing {
+                continue;
+            }
+            let mut r = lock(&j.report);
+            if gone {
+                let pair = (plain(&folder.src), plain(&folder.dst));
+                if folder.src == *source {
+                    r.done.push(pair)
+                } else if folder.merged {
+                    r.merged.push(pair)
+                }
+                continue;
+            }
+            // The move ended halfway. These are the parts that did get there, each as a whole.
+            for e in fs::read_dir(&folder.dst).into_iter().flatten().flatten() {
+                let from = folder.src.join(e.file_name());
+                if matches!(fs::symlink_metadata(&from), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                    r.merged.push((plain(&from), plain(&e.path())))
                 }
             }
         }
@@ -1278,6 +1446,215 @@ mod tests {
         }
     }
     const W: Watch = Watch(Answer::KeepBoth);
+
+    /// Does something once, in the middle of copying a file.
+    struct Meddler<F: Fn() -> bool + Sync>(AtomicBool, F);
+    impl<F: Fn() -> bool + Sync> Watcher for Meddler<F> {
+        fn go_on(&self) -> bool {
+            true
+        }
+        fn progress(&self, _: Progress, _: &Path) {
+            if !self.0.load(Ordering::Relaxed) && (self.1)() {
+                self.0.store(true, Ordering::Relaxed)
+            }
+        }
+        fn trouble(&self, _: &Path, _: &Error) -> Retry {
+            Retry::Skip
+        }
+        fn clash(&self, _: &Clash) -> Answer {
+            Answer::KeepBoth
+        }
+    }
+
+    /// Every file below a folder with what is in it.
+    fn all(root: &Path) -> std::collections::BTreeMap<String, String> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+                let name = e.path().strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                if e.path().is_dir() {
+                    out.insert(name, "/".into());
+                    stack.push(e.path())
+                } else {
+                    out.insert(name, String::from_utf8_lossy(&fs::read(e.path()).unwrap()).chars().take(20).collect());
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn moving_to_another_drive() {
+        let d = Tmp::new();
+        let (a, b) = (d.0.join("a"), d.0.join("b"));
+        fs::create_dir_all(a.join("x/empty")).unwrap();
+        fs::write(a.join("x/one.txt"), "one").unwrap();
+        fs::write(a.join("x/one.txt:stream"), "more").unwrap();
+        fs::write(a.join("large.bin"), vec![b'x'; 9 << 20]).unwrap();
+        let locked = a.join("x/read only.txt");
+        fs::write(&locked, "two").unwrap();
+        unsafe { SetFileAttributesW(&wide(&locked).unwrap(), FILE_FLAGS_AND_ATTRIBUTES(1)).unwrap() }
+        let before = all(&a);
+
+        let r = run(&[(a.clone(), b.clone())], true, true, &W);
+        assert!(r.failed.is_empty() && !r.stopped, "{r:?}");
+        assert_eq!((r.files, r.done.len(), r.merged.len()), (3, 1, 0));
+        assert!(!a.exists());
+        assert_eq!(all(&b), before);
+        assert_eq!(fs::read(b.join("x/one.txt:stream")).unwrap(), b"more");
+        assert_eq!(b.join("x/read only.txt").metadata().unwrap().file_attributes() & 1, 1);
+
+        // A single file, over one that is there already.
+        let (from, to) = (d.0.join("from.txt"), d.0.join("to.txt"));
+        fs::write(&from, "new").unwrap();
+        fs::write(&to, "old").unwrap();
+        let r = run(&[(from.clone(), to.clone())], true, true, &Watch(Answer::Replace));
+        assert_eq!((r.replaced, r.done.len()), (1, 0), "{r:?}");
+        assert!(!from.exists());
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_file_saved_while_moving_is_kept() {
+        let d = Tmp::new();
+        let (a, b) = (d.0.join("a.bin"), d.0.join("b.bin"));
+        fs::write(&a, vec![b'o'; 40 << 20]).unwrap();
+        let old = d.0.join("a.old");
+        // The way most programs save: the new file takes the place of the old one.
+        let w = Meddler(AtomicBool::new(false), || fs::rename(&a, &old).is_ok() && fs::write(&a, "newer").is_ok());
+        let r = run(&[(a.clone(), b.clone())], true, true, &w);
+        assert!(w.0.load(Ordering::Relaxed), "nothing was tried: {r:?}");
+        assert_eq!(fs::read(&a).unwrap(), b"newer");
+        assert_eq!(fs::metadata(&b).unwrap().len(), 40 << 20);
+        assert!(!old.exists(), "this is the one that was moved");
+        // And nobody can write into the one that is being copied.
+        let c = d.0.join("c.bin");
+        let w = Meddler(AtomicBool::new(false), || {
+            assert!(File::options().append(true).open(&b).is_err());
+            true
+        });
+        let r = run(&[(b.clone(), c.clone())], true, true, &w);
+        assert!(r.failed.is_empty() && w.0.load(Ordering::Relaxed) && !b.exists(), "{r:?}");
+    }
+
+    #[test]
+    fn what_cannot_leave_is_not_copied() {
+        let d = Tmp::new();
+        let (a, b) = (d.0.join("a.txt"), d.0.join("b.txt"));
+        fs::write(&a, "one").unwrap();
+        // Open in a program that doesn't let anybody delete it.
+        let open = File::options().read(true).share_mode(1).open(&a).unwrap();
+        let r = run(&[(a.clone(), b.clone())], true, true, &W);
+        assert_eq!((r.failed.len(), r.done.len()), (1, 0), "{r:?}");
+        assert_eq!(r.failed[0].1, Error::InUse);
+        assert!(!b.exists());
+        drop(open);
+        assert_eq!(fs::read(&a).unwrap(), b"one");
+    }
+
+    #[test]
+    fn drives() {
+        let d = Tmp::new();
+        fs::create_dir(d.0.join("to")).unwrap();
+        assert!(same_drive(&d.0.join("a.txt"), &d.0.join("to")));
+        let free = (b'A'..=b'Z').map(|c| format!("{}:\\", c as char)).find(|r| !Path::new(r).exists());
+        assert!(free.is_none_or(|r| !same_drive(&d.0.join("a.txt"), Path::new(&r))));
+    }
+
+    /// Stops after some files.
+    struct Few(std::sync::atomic::AtomicI32);
+    impl Watcher for Few {
+        fn go_on(&self) -> bool {
+            self.0.fetch_sub(1, Ordering::Relaxed) > 0
+        }
+        fn progress(&self, _: Progress, _: &Path) {}
+        fn trouble(&self, _: &Path, _: &Error) -> Retry {
+            Retry::Skip
+        }
+        fn clash(&self, _: &Clash) -> Answer {
+            Answer::Stop
+        }
+    }
+
+    #[test]
+    fn a_stopped_move_can_be_undone() {
+        let d = Tmp::new();
+        let (a, b) = (d.0.join("a"), d.0.join("b"));
+        for i in 0..6 {
+            fs::create_dir_all(a.join(format!("{i}/in"))).unwrap();
+            for k in 0..8 {
+                fs::write(a.join(format!("{i}/{k}.txt")), format!("{i} {k}")).unwrap();
+                fs::write(a.join(format!("{i}/in/{k}.txt")), format!("{i} in {k}")).unwrap();
+            }
+        }
+        let before = all(&a);
+        let mut halfway = 0;
+        for steps in [40, 150, 260, 400] {
+            let r = run(&[(a.clone(), b.clone())], true, true, &Few(steps.into()));
+            let (left, there) = (all(&a), all(&b));
+            if r.stopped {
+                halfway += (!there.is_empty() && !left.is_empty()) as u32;
+                assert!(r.done.is_empty());
+            }
+            // Every file is in exactly one of the two places.
+            let files = |m: &std::collections::BTreeMap<String, String>| m.iter().filter(|(_, v)| *v != "/").map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
+            let mut both = files(&left);
+            both.extend(files(&there));
+            both.sort();
+            assert_eq!(both, files(&before), "after {steps}");
+            // Going back along what was taken down brings everything home.
+            let back: Vec<_> = r.done.iter().chain(&r.merged).map(|(x, y)| (y.clone(), x.clone())).collect();
+            let r = move_to(&back, &W);
+            assert!(r.failed.is_empty(), "{r:?}");
+            assert_eq!(all(&a), before, "after {steps}");
+            let _ = fs::remove_dir_all(&b);
+        }
+        assert!(halfway > 0, "never stopped in the middle");
+    }
+
+    #[test]
+    fn one_bad_file_does_not_hide_the_rest() {
+        let d = Tmp::new();
+        let (a, b) = (d.0.join("a"), d.0.join("b"));
+        fs::create_dir_all(a.join("x")).unwrap();
+        fs::write(a.join("x/good.txt"), "good").unwrap();
+        fs::write(a.join("bad.txt"), "bad").unwrap();
+        fs::write(a.join("fine.txt"), "fine").unwrap();
+        let open = File::options().read(true).write(true).share_mode(0).open(a.join("bad.txt")).unwrap();
+        let r = copy_to(&[(a.clone(), b.clone())], &W);
+        assert_eq!((r.failed.len(), r.done.len()), (1, 1), "a copy with a hole can still be undone: {r:?}");
+        fs::remove_dir_all(&b).unwrap();
+        let r = run(&[(a.clone(), b.clone())], true, true, &W);
+        assert_eq!(r.failed.len(), 1);
+        let mut moved: Vec<_> = r.merged.iter().map(|m| m.1.strip_prefix(&b).unwrap().to_string_lossy().into_owned()).collect();
+        moved.sort();
+        assert_eq!(moved, ["fine.txt", "x"], "each part as a whole");
+        assert!(!a.join("x").exists() && a.join("bad.txt").exists());
+        drop(open);
+    }
+
+    #[test]
+    #[ignore]
+    fn speed_of_moving_apart() {
+        let d = Tmp::new();
+        for (count, len) in [(1000usize, 4096usize), (4, 64 << 20)] {
+            let (a, b) = (d.0.join(format!("a{count}")), d.0.join(format!("b{count}")));
+            fs::create_dir(&a).unwrap();
+            for i in 0..count {
+                fs::write(a.join(format!("{i}.bin")), vec![7; len]).unwrap()
+            }
+            let copies = d.0.join("copies");
+            let start = Instant::now();
+            copy_to(&[(a.clone(), copies.clone())], &W);
+            let copied = start.elapsed();
+            let start = Instant::now();
+            let r = run(&[(a, b)], true, true, &W);
+            assert!(r.failed.is_empty());
+            println!("speed: {count} files of {len}: copied in {copied:?}, moved in {:?}", start.elapsed());
+            fs::remove_dir_all(&copies).unwrap()
+        }
+    }
     #[test]
     fn tree() {
         let d = Tmp::new();
