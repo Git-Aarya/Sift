@@ -24,6 +24,7 @@ pub mod looks;
 pub mod menu;
 pub mod network;
 pub mod notes;
+pub mod openers;
 pub mod ops;
 pub mod palette;
 pub mod page;
@@ -232,6 +233,8 @@ pub struct App {
     pub palette: Option<Box<palette::Palette>>,
     /// What the search can start.
     programs: palette::Programs,
+    /// What Windows opens files with, for choosing something else.
+    pub openers: openers::Openers,
     /// The controls of whatever is on top: a page, or the dialog above it.
     pub form: Form,
     /// The page's controls while a dialog is above them, and what a dialog said when it closed.
@@ -366,6 +369,7 @@ impl App {
             menu: None,
             palette: None,
             programs: Default::default(),
+            openers: Default::default(),
             form: Form::default(),
             page_form: Form::default(),
             form_said: Form::default(),
@@ -870,6 +874,7 @@ impl App {
         if on {
             // Switches may have been thrown in Windows' own settings meanwhile.
             self.desktop.fresh = false;
+            self.openers.ask_again();
             self.guard_keys();
             self.check_copies();
             self.look_at_shelf();
