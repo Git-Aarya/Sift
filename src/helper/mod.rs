@@ -22,6 +22,7 @@ use syntax::markdown::Block;
 use crate::app::work::spawn;
 use crate::app::App;
 
+mod cloud;
 pub mod grep;
 pub mod shell;
 pub mod work;
@@ -83,6 +84,9 @@ pub enum Ask {
     /// a new folder, `to`.
     Split { from: PathBuf, to: Option<PathBuf>, every: usize, only: Vec<usize> },
     Rotate { files: Vec<PathBuf>, turns: u8 },
+    /// Whether synced files stay on this PC, or only in the cloud. Without a wish, the sync
+    /// program decides.
+    Keep { files: Vec<PathBuf>, here: Option<bool> },
     Hash(Vec<PathBuf>),
     Twins { folder: PathBuf, min: u64 },
     /// Files whose contents contain `text`, below `folders`.

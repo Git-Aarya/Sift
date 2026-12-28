@@ -538,7 +538,7 @@ fn taskbar(list: Vec<(String, String, i32)>) {
 }
 
 /// An error without the code Windows adds to it.
-fn plain(e: &windows::core::Error) -> String {
+pub fn plain(e: &windows::core::Error) -> String {
     let m = e.message();
     let m = m.trim().trim_end_matches('.');
     if m.is_empty() {

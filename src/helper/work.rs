@@ -248,6 +248,20 @@ fn job(l: &Live, ask: Ask) -> Outcome {
             }
             o
         }
+        Ask::Keep { files, here } => {
+            let mut o = Outcome::default();
+            for f in files {
+                if l.stop.load(Ordering::Relaxed) {
+                    o.stopped = true;
+                    break;
+                }
+                match super::cloud::keep(&f, here) {
+                    Ok(()) => o.files += 1,
+                    Err(text) => o.failed.push(Failure { path: f, text, denied: false }),
+                }
+            }
+            o
+        }
         Ask::Hash(files) => hash_all(l, files),
         Ask::Twins { folder, min } => {
             fileops::twins::find(&folder, min, &l.stop, &|a, b| l.report(bytes(a, b), ""), &mut |s| l.say(Tell::Same { size: s.size, files: s.files }));
