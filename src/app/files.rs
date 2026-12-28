@@ -153,7 +153,10 @@ impl Pen<'_> {
         let e = &p.list.entries[i];
         let alpha = self.alpha(p, i);
         let b = r.center(s, s);
-        if e.is_dir() {
+        if matches!(&p.place, Place::Net(host) if host.is_empty()) {
+            let c = self.ui.t.link.a(alpha);
+            self.ui.c.icon(glyph::DESKTOP, b, s * 0.86, c);
+        } else if e.is_dir() {
             let color = p.extra.colors.get(&(i as u32)).map(|&c| TAGS[c as usize % 8].1).unwrap_or(self.ui.t.folder);
             let known = p.list.dirs.get(e.dir as usize).and_then(|d| {
                 let name = p.list.name_bytes(i);
@@ -482,11 +485,13 @@ impl App {
             let retry = [(Wid::PageButton(side, 0), "Try again", Button::Plain)];
             let sign_in = [(Wid::PageButton(side, 1), "Reconnect", Button::Main)];
             let password = [(Wid::PageButton(side, 2), "Enter password", Button::Main)];
+            let account = [(Wid::PageButton(side, 4), "Sign in\u{2026}", Button::Main), (Wid::PageButton(side, 0), "Try again", Button::Plain)];
             let buttons = match fix {
                 Fix::Nothing => &[][..],
                 Fix::Retry => &retry,
                 Fix::Reconnect => &sign_in,
                 Fix::Password => &password,
+                Fix::SignIn => &account,
             };
             notice(ui, r, glyph::WARNING, title, text, buttons);
             return;
@@ -697,8 +702,16 @@ fn draw_empty(ui: &mut Ui, side: u8, p: &Pane, r: Rect) {
         Place::Search { .. } => (glyph::SEARCH, "Nothing found", "Try fewer or different words."),
         Place::Twins(_) => (glyph::STACK, "No duplicates", "Every file here is different."),
         Place::Archive { .. } => (glyph::ZIP, "Nothing in here", ""),
+        Place::Net(host) if host.is_empty() => (glyph::NETWORK, "No other computers found", "Type the name of one, such as \\\\nas. Windows only shows the others when network discovery is on."),
+        Place::Net(_) => (glyph::NETWORK, "Nothing is shared here", "This computer has no folders that others may open."),
         _ => (glyph::FOLDER, "This folder is empty", "Drop files here, or start with something new."),
     };
     let new = [(Wid::Do(Cmd::NewFolder), "New folder", Button::Plain), (Wid::Do(Cmd::Paste), "Paste", Button::Plain)];
-    notice(ui, r, ch, title, text, if matches!(p.place, Place::Folder(_)) { &new } else { &[] });
+    let net = [(Wid::PageButton(side, 5), "Type a name", Button::Main), (Wid::Do(Cmd::MapDrive), "Connect a network drive\u{2026}", Button::Plain)];
+    let buttons = match &p.place {
+        Place::Folder(_) => &new[..],
+        Place::Net(host) if host.is_empty() => &net,
+        _ => &[],
+    };
+    notice(ui, r, ch, title, text, buttons);
 }

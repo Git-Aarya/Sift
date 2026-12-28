@@ -67,6 +67,8 @@ pub enum Fix {
     Reconnect,
     /// The archive needs a password.
     Password,
+    /// Sign in to another computer in the network.
+    SignIn,
 }
 
 /// How a place is shown until someone changes it.
@@ -299,7 +301,7 @@ impl Pane {
                 Some(Place::Cloud { account: account.clone(), trail })
             }
             Place::Bin => None,
-            _ => Some(Place::Folder(self.path(pos))),
+            _ => Some(Place::at(self.path(pos))),
         }
     }
 

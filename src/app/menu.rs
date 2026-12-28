@@ -519,6 +519,9 @@ impl App {
         let p = self.here();
         let chosen = p.chosen();
         let Some(&first) = chosen.first() else { return Vec::new() };
+        if matches!(p.place, Place::Net(_)) {
+            return self.net_items();
+        }
         let (one, disk) = (chosen.len() == 1, p.on_disk());
         let e = p.entry(first);
         let all = |f: &dyn Fn(&crate::sys::list::Entry) -> bool| chosen.iter().all(|&c| f(p.entry(c)));
@@ -831,6 +834,9 @@ impl App {
         let archives = !chosen.is_empty() && chosen.iter().all(|&c| p.entry(c).kind == Kind::Archive);
         if p.place == Place::Bin {
             return vec![Cmd::Restore, Cmd::Erase];
+        }
+        if matches!(p.place, Place::Net(_)) {
+            return vec![Cmd::Open, Cmd::OpenInTab, Cmd::CopyPath, Cmd::Pin];
         }
         if !p.on_disk() {
             let mut v = vec![Cmd::Open, Cmd::Copy, Cmd::CopyTo];

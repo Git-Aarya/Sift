@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use connect::Service;
 
+use super::network::{server, share};
 use crate::config::Config;
 use crate::sys::drives::{DriveKind, Known};
 use crate::sys::reg;
@@ -24,6 +25,8 @@ pub enum Place {
     Archive { file: PathBuf, inner: String },
     /// A connected account. The trail leads from its root to the folder being shown.
     Cloud { account: String, trail: Vec<Step> },
+    /// The folders that a computer in the network shares. Without a name, the computers around.
+    Net(String),
     /// What takes up space below a folder.
     Space(PathBuf),
     Compare { left: PathBuf, right: PathBuf },
@@ -46,6 +49,14 @@ fn unescape(s: &str) -> String {
 }
 
 impl Place {
+    /// A path is a folder, unless it is only the name of another computer.
+    pub fn at(p: PathBuf) -> Place {
+        match server(&p) {
+            Some(s) => Place::Net(s.into()),
+            None => Place::Folder(p),
+        }
+    }
+
     /// How a place is written in the settings file. Folders are plain paths.
     pub fn to_text(&self) -> String {
         let join = |head: &str, parts: &[&str]| parts.iter().fold(head.to_string(), |s, p| s + "|" + &escape(p));
@@ -63,6 +74,7 @@ impl Place {
                 trail.iter().for_each(|s| parts.extend([s.id.as_str(), s.name.as_str()]));
                 join("app:cloud", &parts)
             }
+            Place::Net(host) => join("app:net", &[host]),
             Place::Compare { left, right } => join("app:compare", &[&path(left), &path(right)]),
             Place::Space(p) => join("app:space", &[&path(p)]),
             Place::Twins(p) => join("app:twins", &[&path(p)]),
@@ -71,7 +83,7 @@ impl Place {
     }
 
     pub fn parse(s: &str) -> Option<Place> {
-        let Some(rest) = s.strip_prefix("app:") else { return (!s.is_empty()).then(|| Place::Folder(s.into())) };
+        let Some(rest) = s.strip_prefix("app:") else { return (!s.is_empty()).then(|| Place::at(s.into())) };
         let mut parts = rest.split('|').map(unescape);
         let kind = parts.next()?;
         let mut rest: Vec<String> = parts.collect();
@@ -92,6 +104,7 @@ impl Place {
                 if left.is_empty() || right.is_empty() { return None }
                 Place::Compare { left: left.into(), right: right.into() }
             }
+            "net" => Place::Net(take()),
             "space" => Place::Space(take().into()),
             "twins" => Place::Twins(take().into()),
             "cloud" => {
@@ -120,11 +133,17 @@ impl Place {
         if let Some(name) = low.strip_prefix("shell:") {
             return shell_folder(name).map(Place::Folder);
         }
-        let t = match low.strip_prefix("file:///") {
-            Some(_) => percent_decode(&t[8..]),
-            None => t.to_string(),
+        let t = match (low.strip_prefix("file:///"), low.split_once("://")) {
+            (Some(_), _) => percent_decode(&t[8..]),
+            // How other systems write a shared folder.
+            (_, Some(("file" | "smb", rest))) => format!("\\\\{}", percent_decode(&t[t.len() - rest.len()..])),
+            _ => t.to_string(),
         };
         let mut t = expand(&t).replace('/', "\\");
+        if t.starts_with("\\\\\\\\") && t.len() > 4 {
+            // Copied out of a program's source, where each of them is written twice.
+            t = t.replace("\\\\", "\\");
+        }
         if t == "~" || t.starts_with("~\\") {
             let home = Known::Home.path()?.to_string_lossy().into_owned();
             t.replace_range(..1, &home);
@@ -133,7 +152,13 @@ impl Place {
         if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
             t.push('\\');
         }
+        if t.starts_with("\\\\") && t.trim_matches('\\').is_empty() {
+            return Some(Place::Net(String::new()));
+        }
         let p = PathBuf::from(&t);
+        if let net @ Place::Net(_) = Place::at(p.clone()) {
+            return Some(net);
+        }
         let full = if p.is_absolute() || t.starts_with("\\\\") {
             p
         } else {
@@ -173,7 +198,11 @@ impl Place {
     pub fn parent(&self) -> Option<Place> {
         match self {
             Place::Home => None,
-            Place::Folder(p) => Some(p.parent().map(|q| Place::Folder(q.into())).unwrap_or(Place::Home)),
+            Place::Folder(p) => Some(match p.parent() {
+                Some(q) => Place::Folder(q.into()),
+                None => share(p).map_or(Place::Home, |s| Place::Net(s.0.into())),
+            }),
+            Place::Net(host) if !host.is_empty() => Some(Place::Net(String::new())),
             Place::Archive { file, inner } if inner.is_empty() => file.parent().map(|p| Place::Folder(p.into())),
             Place::Archive { file, inner } => {
                 let up = inner.rsplit_once('/').map(|(a, _)| a).unwrap_or("");
@@ -196,6 +225,8 @@ impl Place {
                 _ => file.file_name().map(|n| n.to_os_string()),
             },
             Place::Cloud { trail, .. } => trail.last().map(|s| s.name.clone().into()),
+            Place::Net(host) => Some(host.into()),
+            Place::Folder(p) if p.parent().is_none() => share(p).map(|s| s.1.into()),
             p => p.folder().and_then(Path::file_name).map(|n| n.to_os_string()),
         }
     }
@@ -203,7 +234,13 @@ impl Place {
     /// Each step from the outermost place to this one.
     pub fn trail(&self) -> Vec<Place> {
         match self {
-            Place::Folder(p) => p.ancestors().filter(|a| !a.as_os_str().is_empty()).map(|a| Place::Folder(a.into())).collect::<Vec<_>>().into_iter().rev().collect(),
+            Place::Folder(p) => {
+                let mut v: Vec<Place> = share(p).map(|s| Place::Net(s.0.into()).trail()).unwrap_or_default();
+                let up: Vec<Place> = p.ancestors().filter(|a| !a.as_os_str().is_empty()).map(|a| Place::Folder(a.into())).collect();
+                v.extend(up.into_iter().rev());
+                v
+            }
+            Place::Net(host) if !host.is_empty() => vec![Place::Net(String::new()), self.clone()],
             Place::Archive { file, inner } => {
                 let mut v = Place::Folder(file.parent().map(Into::into).unwrap_or_default()).trail();
                 v.push(Place::Archive { file: file.clone(), inner: String::new() });
@@ -385,6 +422,8 @@ impl Names<'_> {
                 Some(s) => s.name.clone(),
                 None => self.account(account),
             },
+            Place::Net(host) if host.is_empty() => "Network".into(),
+            Place::Net(host) => host.clone(),
             Place::Compare { left, right } => {
                 let (mut a, mut b) = (left.as_path(), right.as_path());
                 while a.file_name() == b.file_name() && a != b {
@@ -448,6 +487,7 @@ impl Names<'_> {
             Place::Archive { .. } => glyph::ZIP,
             Place::Cloud { account, .. } if account.starts_with(PUBLIC_GITHUB) => glyph::CODE,
             Place::Cloud { account, .. } => self.cfg.accounts.iter().find(|a| a.id == *account).map(|a| service_glyph(a.service)).unwrap_or(glyph::CLOUD),
+            Place::Net(_) => glyph::NETWORK,
             Place::Compare { .. } => glyph::SPLIT,
             Place::Space(_) => glyph::CHART,
             Place::Twins(_) => glyph::STACK,

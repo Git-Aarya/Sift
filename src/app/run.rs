@@ -151,6 +151,7 @@ impl App {
             Cmd::Convert => self.convert(),
             Cmd::ToPdf | Cmd::ToGif => self.combine(c == Cmd::ToGif),
             Cmd::SplitPdf => self.split_pdf(),
+            Cmd::MapDrive => self.map_drive(None),
             Cmd::RotateLeft | Cmd::RotateRight => self.rotate(c == Cmd::RotateLeft),
             Cmd::Wallpaper => self.wallpaper(),
 
@@ -283,7 +284,7 @@ impl App {
     /// Selected files, or the folder itself when nothing is selected.
     pub fn paths_or_here(&self) -> Vec<PathBuf> {
         let p = self.here();
-        if p.on_disk() && p.picked.count > 0 {
+        if (p.on_disk() || matches!(p.place, Place::Net(_))) && p.picked.count > 0 {
             p.chosen_paths()
         } else {
             p.place.folder().map(Path::to_path_buf).into_iter().collect()
@@ -292,7 +293,7 @@ impl App {
     /// Selected folders, or the folder itself.
     pub fn folders_or_here(&self) -> Vec<PathBuf> {
         let p = self.here();
-        let picked: Vec<PathBuf> = if p.on_disk() { p.chosen().into_iter().filter(|&c| p.entry(c).is_dir()).map(|c| p.path(c)).collect() } else { Vec::new() };
+        let picked: Vec<PathBuf> = if p.on_disk() || matches!(p.place, Place::Net(_)) { p.chosen().into_iter().filter(|&c| p.entry(c).is_dir()).map(|c| p.path(c)).collect() } else { Vec::new() };
         if picked.is_empty() {
             p.place.folder().map(Path::to_path_buf).into_iter().collect()
         } else {
@@ -703,6 +704,9 @@ impl App {
                 }
             }
         }
+        if let (What::Go(p), "drives") = (&row.what, row.section) {
+            out.extend(self.drive_items(p));
+        }
         let at = row.index;
         if row.section == "pinned" {
             out.push(Item::new("Unpin from sidebar", glyph::UNPIN, move |app| {
@@ -766,6 +770,8 @@ impl App {
                 }
             }
             3 => self.search_deeper(),
+            4 => self.network_sign_in(),
+            5 => self.type_server(),
             200 => {
                 let t = &mut self.tabs[self.tab];
                 if t.panes.len() > 1 {

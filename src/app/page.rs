@@ -112,6 +112,7 @@ impl App {
         } else {
             out.push(Item::new("Pin to sidebar", glyph::PIN, move |app| app.set_pinned(&f3, true)));
         }
+        out.extend(self.drive_items(p));
         out
     }
 }

@@ -341,6 +341,8 @@ config! {
     /// Shows the note on a folder above what is in it.
     show_notes: bool = true,
     searches: Vec<SavedSearch> = Vec::new(),
+    /// Computers in the network that were opened, the last one first.
+    servers: Vec<String> = Vec::new(),
     workspaces: Vec<Workspace> = Vec::new(),
     scripts: Vec<Script> = Vec::new(),
     commands: Vec<String> = Vec::new(),
