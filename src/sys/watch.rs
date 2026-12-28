@@ -10,7 +10,9 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use super::wide::Wide;
 
-pub struct Watch {
+pub struct Watch(Option<Box<Open>>);
+
+struct Open {
     dir: HANDLE,
     // Windows writes to both of these while a watch is pending, so they must not move.
     io: Box<OVERLAPPED>,
@@ -19,7 +21,7 @@ pub struct Watch {
 }
 
 // Only handles, and buffers that stay put. Nothing in it belongs to one thread until it is started.
-unsafe impl Send for Watch {}
+unsafe impl Send for Open {}
 
 impl Watch {
     /// Opens a folder for watching, which may be slow. Nothing is noticed until [`Self::start`].
@@ -30,18 +32,37 @@ impl Watch {
                 let _ = CloseHandle(dir);
                 return None;
             };
-            Some(Self { dir, io: Box::new(OVERLAPPED { hEvent: event, ..Default::default() }), buf: Box::new([0; 1024]), armed: false })
+            Some(Self(Some(Box::new(Open { dir, io: Box::new(OVERLAPPED { hEvent: event, ..Default::default() }), buf: Box::new([0; 1024]), armed: false }))))
         }
     }
 
     /// Starts noticing changes. Call it on a thread that stays: Windows cancels a watch when the
     /// thread that started it ends.
     pub fn start(&mut self) {
-        if !self.armed {
-            self.arm();
+        if let Some(o) = self.0.as_mut().filter(|o| !o.armed) {
+            o.arm();
         }
     }
+    /// What the message loop waits on. None once the folder is gone.
+    pub fn event(&self) -> Option<HANDLE> {
+        self.0.as_ref().filter(|o| o.armed).map(|o| o.io.hEvent)
+    }
+    /// Whether something changed since the last call. Starts watching for the next change.
+    pub fn changed(&mut self) -> bool {
+        self.0.as_mut().is_some_and(|o| o.changed())
+    }
+}
 
+/// Letting go of a folder waits for its drive when that is busy, which is nothing for the window.
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if let Some(o) = self.0.take() {
+            let _ = std::thread::Builder::new().name("unwatch".into()).stack_size(64 * 1024).spawn(move || drop(o));
+        }
+    }
+}
+
+impl Open {
     fn arm(&mut self) {
         // Clear stale status and offsets before reusing the overlapped struct.
         *self.io = OVERLAPPED { hEvent: self.io.hEvent, ..Default::default() };
@@ -49,13 +70,7 @@ impl Watch {
         self.armed = unsafe { ReadDirectoryChangesW(self.dir, self.buf.as_mut_ptr() as *mut _, 4096, false, what, None, Some(&mut *self.io), None) }.is_ok();
     }
 
-    /// What the message loop waits on. None once the folder is gone.
-    pub fn event(&self) -> Option<HANDLE> {
-        self.armed.then_some(self.io.hEvent)
-    }
-
-    /// Whether something changed since the last call. Starts watching for the next change.
-    pub fn changed(&mut self) -> bool {
+    fn changed(&mut self) -> bool {
         unsafe {
             let mut n = 0;
             if !self.armed {
@@ -78,7 +93,7 @@ impl Watch {
     }
 }
 
-impl Drop for Watch {
+impl Drop for Open {
     fn drop(&mut self) {
         unsafe {
             if self.armed {
