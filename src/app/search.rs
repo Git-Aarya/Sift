@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use connect::{Cancel, Item};
@@ -28,16 +28,57 @@ pub struct Indexer {
     /// How much the running one has read. Above zero only while everything is read for the first
     /// time or again.
     pub seen: u64,
+    pub open: Opened,
 }
+
+/// The index, open for as long as it is being used. Opening checks all of it, which is too much for
+/// every letter that is typed.
+#[derive(Clone, Default)]
+pub struct Opened(Arc<Mutex<Option<(Arc<index::Index>, Instant)>>>);
+impl Opened {
+    /// Not on the window's thread.
+    pub fn get(&self) -> Arc<index::Index> {
+        let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *open {
+            Some((ix, used)) => {
+                *used = Instant::now();
+                ix.clone()
+            }
+            None => {
+                let ix = Arc::new(index::Index::open(&index_dir()));
+                if !ix.is_empty() {
+                    *open = Some((ix.clone(), Instant::now()));
+                }
+                ix
+            }
+        }
+    }
+    /// Closes it when nobody asked for it lately. Returns how many seconds are left otherwise.
+    pub fn rest(&self) -> Option<f64> {
+        // Somebody who holds the lock is using it right now.
+        let Ok(mut open) = self.0.try_lock() else { return Some(LINGER) };
+        let left = LINGER - open.as_ref()?.1.elapsed().as_secs_f64();
+        if left > 0.0 {
+            return Some(left);
+        }
+        *open = None;
+        None
+    }
+}
+/// How many seconds the index stays open.
+const LINGER: f64 = 20.0;
 
 /// How long results count as up to date.
 const FRESH: f64 = 12.0;
 /// How long to wait between updates while nobody searches.
-const EVERY: f64 = 600.0;
+const EVERY: f64 = 1800.0;
 
 impl Indexer {
     pub fn is_fresh(&self, now: f64) -> bool {
-        self.ended.is_some_and(|t| now - t < FRESH)
+        self.is_fresh_for(now, FRESH)
+    }
+    pub fn is_fresh_for(&self, now: f64, secs: f64) -> bool {
+        self.ended.is_some_and(|t| now - t < secs)
     }
 }
 
@@ -65,7 +106,7 @@ impl App {
         self.index.seen = 0;
         let skip = self.cfg.index_skip.iter().map(PathBuf::from).collect();
         // Someone who is looking at a search is waiting for this.
-        let fresh = self.tabs[self.tab].panes.iter().any(|p| matches!(p.place, Place::Search { .. }));
+        let fresh = self.palette.is_some() || self.tabs[self.tab].panes.iter().any(|p| matches!(p.place, Place::Search { .. }));
         self.ask(Role::Quiet, Ask::Index { dir: index_dir(), skip, drives, fresh }, |app, tell, _| {
             match tell {
                 Tell::Progress { p, .. } => {
@@ -81,9 +122,10 @@ impl App {
 
     fn index_done(&mut self) {
         let now = self.ui.now;
-        self.index = Indexer { busy: false, ended: Some(now), next: Some(now + EVERY), seen: 0 };
+        self.index = Indexer { ended: Some(now), next: Some(now + EVERY), ..Default::default() };
         let ids: Vec<u32> = self.tabs.iter().flat_map(|t| &t.panes).filter(|p| matches!(p.place, Place::Search { .. }) && matches!(p.state, super::pane::State::Loading)).map(|p| p.id).collect();
         ids.into_iter().for_each(|id| self.reload(id));
+        self.palette_again();
     }
 }
 
