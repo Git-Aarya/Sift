@@ -109,6 +109,19 @@ impl Listing {
         self.entries.push(Entry { size: if dir && m.size == 0 { UNKNOWN } else { m.size }, modified: m.modified, created: m.created, attrs: m.attrs, dir: m.dir, name_at: at as u32, name_len, ext_len, kind, link: m.link });
     }
 
+    /// Gives a row another name, for showing it before the folder is read again.
+    pub fn rename(&mut self, i: usize, name: &str) {
+        let at = self.names.len();
+        self.names.extend_from_slice(name.as_bytes());
+        let dir = self.entries[i].is_dir();
+        let ext = if dir { &[][..] } else { extension(name.as_bytes()) };
+        let e = &mut self.entries[i];
+        (e.name_at, e.name_len, e.ext_len) = (at as u32, name.len().min(u16::MAX as usize) as u16, ext.len() as u8);
+        if !dir {
+            e.kind = kind::of(ext);
+        }
+    }
+
     pub fn name_bytes(&self, i: usize) -> &[u8] {
         let e = &self.entries[i];
         &self.names[e.name_at as usize..][..e.name_len as usize]
@@ -264,6 +277,32 @@ pub fn stat(path: &Path) -> Result<Meta, Trouble> {
     Ok(Meta { size: (d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64, modified: t(d.ftLastWriteTime), created: t(d.ftCreationTime), attrs: d.dwFileAttributes, dir: 0, link: false })
 }
 
+/// A path with the capitals it really has. Unchanged when there is nothing there.
+pub fn real_name(p: &Path) -> PathBuf {
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let mut buf = [0u16; 1024];
+    let n = unsafe {
+        let Ok(h) = CreateFileW(Wide::path(p).ptr(), 0, share, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None) else { return p.into() };
+        let h = Handle(h);
+        GetFinalPathNameByHandleW(h.0, &mut buf, VOLUME_NAME_DOS) as usize
+    };
+    if n == 0 || n > buf.len() {
+        return p.into();
+    }
+    let long = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&buf[..n]).to_string_lossy().into_owned();
+    let real = match long.strip_prefix("\\\\?\\UNC\\") {
+        Some(rest) => format!("\\\\{rest}"),
+        None => long.trim_start_matches("\\\\?\\").to_string(),
+    };
+    // On the far side of a link or a mapped drive it goes by another name. Then the one that was
+    // asked for is the better one.
+    if real.to_lowercase() == p.to_string_lossy().to_lowercase() {
+        real.into()
+    } else {
+        p.into()
+    }
+}
+
 /// Lists files given by full path, such as recent files or search results. Missing ones are left out.
 pub fn from_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Listing {
     let mut out = Listing::default();
@@ -292,6 +331,9 @@ mod tests {
             std::fs::write(dir.join(format!("file {i}.txt")), vec![b'x'; i % 7]).unwrap();
         }
         std::fs::write(dir.join("naïve 日本.PNG"), b"12345").unwrap();
+        let low = PathBuf::from(dir.join("naïve 日本.png").to_string_lossy().to_lowercase());
+        assert_eq!(real_name(&low).file_name(), Some("naïve 日本.PNG".as_ref()));
+        assert_eq!(real_name(Path::new("C:\\not here")), PathBuf::from("C:\\not here"));
         let l = read(&dir, &mut |_| true).unwrap();
         assert_eq!(l.len(), 1502);
         let i = l.find("NAÏVE 日本.PNG".as_ref()).or_else(|| l.find("naïve 日本.PNG".as_ref())).unwrap();
@@ -299,6 +341,9 @@ mod tests {
         assert_eq!(l.path(i), dir.join("naïve 日本.PNG"));
         let d = l.find("sub folder".as_ref()).unwrap();
         assert!(l.entries[d].is_dir() && l.entries[d].known_size().is_none());
+        let mut l = l;
+        l.rename(i, "other.txt");
+        assert_eq!((&*l.name(i), l.entries[i].kind, l.ext(i)), ("other.txt", Kind::Text, &b"txt"[..]));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(read(&dir, &mut |_| true).err(), Some(Trouble::NotFound));
     }
