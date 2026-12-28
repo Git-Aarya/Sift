@@ -92,8 +92,9 @@ pub struct Menu {
     levels: Vec<Level>,
     /// The button that opened it, which stays lit and closes it when clicked again.
     pub owner: Wid,
-    /// When the mouse came to rest on an item with a submenu.
-    rest: Option<(usize, usize, f64)>,
+    /// The item that the mouse rests on, and since when. Without a time, its submenu was closed by
+    /// hand and stays that way.
+    rest: Option<(usize, usize, Option<f64>)>,
 }
 
 const PAD: f32 = 5.0;
@@ -136,13 +137,13 @@ impl App {
                     level.picked = Some(i);
                 }
                 if m.rest.is_none_or(|r| (r.0, r.1) != (l, i)) {
-                    m.rest = Some((l, i, ui.now));
+                    m.rest = Some((l, i, Some(ui.now)));
                 }
             }
         } else {
             m.rest = None;
         }
-        if let Some((l, i, since)) = m.rest {
+        if let Some((l, i, Some(since))) = m.rest.filter(|r| r.0 < m.levels.len()) {
             let wait = 0.13 - (ui.now - since);
             let shown = m.levels.get(l + 1).is_some_and(|_| m.levels[l].picked == Some(i) && m.levels[l + 1].from == item_rect(&m.levels[l], i));
             if wait > 0.0 {
@@ -211,15 +212,13 @@ impl App {
             0x28 => level.picked = step(level.picked, false, &level.items),
             0x24 => level.picked = step(Some(n - 1), false, &level.items),
             0x23 => level.picked = step(Some(0), true, &level.items),
-            0x1b => {
+            0x1b | 0x25 if at > 0 => {
                 m.levels.pop();
-                if m.levels.is_empty() {
-                    self.menu = None;
-                }
+                m.rest = m.levels[at - 1].picked.map(|i| (at - 1, i, None));
                 return;
             }
-            0x25 if at > 0 => {
-                m.levels.pop();
+            0x1b => {
+                self.menu = None;
                 return;
             }
             0x27 | 0x0d => {
@@ -884,7 +883,39 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::super::stage::Stage;
     use super::*;
+
+    #[test]
+    fn submenus_and_the_mouse() {
+        let mut s = Stage::new("submenus", &["a"]);
+        let below = || vec![Item::plain("First", |_| {}), Item::plain("Second", |_| {})];
+        s.0.open_menu(vec![Item::plain("One", |_| {}), Item::sub("Two", glyph::MORE, below())], Rect::new(300.0, 200.0, 0.0, 0.0), Wid::None);
+        let levels = |s: &Stage| s.0.menu.as_ref().map_or(0, |m| m.levels.len());
+        let over = |s: &mut Stage, l: usize, i: usize| {
+            s.frame();
+            let r = item_rect(&s.0.menu.as_ref().unwrap().levels[l], i);
+            s.0.mouse_move(r.cx(), r.cy());
+            (0..6).for_each(|_| s.frame());
+        };
+        let left = Key::parse("Left").unwrap();
+        over(&mut s, 0, 1);
+        assert_eq!(levels(&s), 2);
+        // Closing one with the mouse still on it is final, until the mouse has been elsewhere.
+        s.0.key(left);
+        (0..10).for_each(|_| s.frame());
+        assert_eq!(levels(&s), 1);
+        over(&mut s, 0, 0);
+        over(&mut s, 0, 1);
+        assert_eq!(levels(&s), 2);
+        // The mouse can be on something that is gone in a moment.
+        over(&mut s, 1, 1);
+        s.0.key(left);
+        (0..10).for_each(|_| s.frame());
+        assert_eq!(levels(&s), 1);
+        s.0.key(Key::parse("Escape").unwrap());
+        assert_eq!(levels(&s), 0);
+    }
 
     #[test]
     fn late_crumb_menu() {
