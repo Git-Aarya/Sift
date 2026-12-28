@@ -7,9 +7,9 @@ use gfx::Rect;
 use super::pane::State;
 use super::place::Place;
 use super::side::What;
-use super::{Act, App, Focus, Rename, Tab};
+use super::{Act, App, Focus, Rename};
 use crate::cmd::{Cmd, Key};
-use crate::config::{Column, Density, Mode, Pin, ThemeMode, View, Workspace};
+use crate::config::{Column, Density, Mode, Pin, ThemeMode, View};
 use crate::ui::theme::{presets, TAGS};
 use crate::ui::{glyph, Field, Wid};
 
@@ -90,16 +90,58 @@ impl App {
                 let p = self.here().chosen().first().and_then(|&c| self.enter(c));
                 self.toggle_split(p);
             }
+            Cmd::OpenWith => self.open_with(),
+            Cmd::OpenAdmin => self.open_admin(),
+            Cmd::EditFile => self.edit_file(),
+            Cmd::Terminal => self.terminal(),
+            Cmd::Reveal => {
+                if let Some(p) = self.chosen_on_disk().first().cloned() {
+                    self.reveal(&p);
+                }
+            }
+            Cmd::InExplorer => self.in_explorer(),
+            Cmd::Cut | Cmd::Copy => self.cut_or_copy(c == Cmd::Cut),
+            Cmd::Paste => self.paste(),
+            Cmd::PasteLink => self.paste_links(),
             Cmd::CopyPath => {
                 let paths = self.paths_or_here();
-                self.copy_text(&paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\r\n"));
+                if !paths.is_empty() {
+                    let what = if paths.len() == 1 { "the path" } else { "the paths" };
+                    self.copy_said(&paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\r\n"), what);
+                }
             }
             Cmd::CopyName => {
                 let p = self.here();
                 let names: Vec<_> = p.chosen().into_iter().map(|c| p.list.name(p.row(c)).into_owned()).collect();
-                self.copy_text(&names.join("\r\n"));
+                if !names.is_empty() {
+                    self.copy_said(&names.join("\r\n"), if names.len() == 1 { "the name" } else { "the names" });
+                }
             }
+            Cmd::CopyOther | Cmd::MoveOther => self.to_other_side(c == Cmd::MoveOther),
+            Cmd::Duplicate => self.duplicate(),
             Cmd::Rename => self.start_rename(),
+            Cmd::Delete | Cmd::Erase => self.delete(c == Cmd::Erase),
+            Cmd::Undo => self.undo(),
+            Cmd::Redo => self.redo(),
+            Cmd::NewFolder => self.make_folder(|_, _| {}),
+            Cmd::NewFile => self.make_file("New text file.txt"),
+            Cmd::FolderFrom => self.folder_from(),
+            Cmd::Properties => self.properties(),
+            Cmd::WhoUses => {
+                let paths = self.paths_or_here();
+                self.who_uses(paths);
+            }
+            Cmd::Hash => self.checksums(),
+
+            Cmd::Compress => self.compress(),
+            Cmd::CompressAs => self.compress_as(),
+            Cmd::Extract => self.extract_here(),
+            Cmd::ExtractTo => self.extract_to(),
+            Cmd::Convert => self.convert(),
+            Cmd::ToPdf | Cmd::ToGif => self.combine(c == Cmd::ToGif),
+            Cmd::RotateLeft | Cmd::RotateRight => self.rotate(c == Cmd::RotateLeft),
+            Cmd::Wallpaper => self.wallpaper(),
+
             Cmd::SelectAll => self.here_mut().pick_all(),
             Cmd::SelectNone => self.here_mut().pick_none(),
             Cmd::SelectInvert => self.here_mut().pick_invert(),
@@ -128,6 +170,16 @@ impl App {
                 let items = self.tag_items();
                 self.menu_by_cursor(items);
             }
+            Cmd::FolderColor => self.color_menu(),
+            Cmd::Duplicates | Cmd::Space => {
+                if let Some(p) = self.folders_or_here().into_iter().next() {
+                    self.go(if c == Cmd::Space { Place::Space(p) } else { Place::Twins(p) });
+                }
+            }
+            Cmd::SaveWorkspace => self.ask_workspace(),
+            Cmd::SaveSearch => self.ask_search(),
+            Cmd::EmptyBin => self.empty_bin(),
+            Cmd::Restore => self.restore(),
 
             Cmd::AsDetails => self.set_view(|v| v.mode = Mode::Details),
             Cmd::AsTiles => self.set_view(|v| v.mode = Mode::Tiles),
@@ -163,11 +215,22 @@ impl App {
                 self.cfg.sidebar = !self.cfg.sidebar;
                 self.changed();
             }
+            Cmd::ContextMenu => {
+                self.find_tools();
+                let items = if self.here().picked.count > 0 { self.file_items() } else { self.blank_items() };
+                self.menu_by_cursor(items);
+            }
+            Cmd::WindowsMenu => self.windows_menu(),
             Cmd::FullScreen => self.acts.push(Act::FullScreen),
             Cmd::NextTheme => self.next_theme(),
             Cmd::Settings => self.go(Place::Settings(0)),
+            Cmd::Themes => self.go(Place::Settings(1)),
+            Cmd::Accounts => self.go(Place::Settings(5)),
+            Cmd::Keyboard => self.go(Place::Settings(6)),
+            Cmd::Integrate => self.go(Place::Settings(7)),
+            Cmd::CopyWindow => self.picture_of_window(),
             Cmd::Quit => self.acts.push(Act::Close),
-            _ => {}
+            Cmd::Search | Cmd::BulkRename | Cmd::Shelve | Cmd::Tidy | Cmd::CopyTo | Cmd::MoveTo | Cmd::QuickLook => {}
         }
     }
 
@@ -341,8 +404,9 @@ impl App {
                     self.go_in(id, p);
                 }
                 None => {
-                    t.panes.remove(1 - t.active);
+                    let p = t.panes.remove(1 - t.active);
                     t.active = 0;
+                    self.let_go(vec![p]);
                 }
             }
             return;
@@ -362,8 +426,8 @@ impl App {
     }
     pub fn close_others(&mut self, i: usize) {
         for j in (0..self.tabs.len()).rev().filter(|&j| j != i) {
-            let t: Tab = self.tabs.remove(j);
-            self.closed.push(t.panes.iter().map(|p| p.place.to_text()).collect());
+            let t = self.tabs.remove(j);
+            self.put_away(t);
         }
         self.show_tab(0);
     }
@@ -386,17 +450,11 @@ impl App {
         }
         // It takes the place of what was open, which can still be brought back.
         if self.tabs.len() > old {
-            for t in self.tabs.drain(..old) {
-                self.closed.push(t.panes.iter().map(|p| p.place.to_text()).collect());
+            for t in self.tabs.drain(..old).collect::<Vec<_>>() {
+                self.put_away(t);
             }
             self.show_tab(0);
         }
-    }
-    pub fn save_workspace(&mut self, name: String) {
-        self.remember_tabs();
-        self.cfg.workspaces.retain(|w| w.name != name);
-        self.cfg.workspaces.push(Workspace { name, tabs: self.cfg.tabs.clone() });
-        self.changed();
     }
 
     // The address bar
@@ -593,7 +651,7 @@ impl App {
             out.push(Item::new("Open on the other side", glyph::SPLIT, move |app| app.toggle_split(Some(c.clone()))));
             if let Some(f) = p.folder().map(Path::to_path_buf) {
                 let g = f.clone();
-                out.push(Item::new("Copy path", glyph::LINK, move |app| app.copy_text(&g.to_string_lossy())).line());
+                out.push(Item::new("Copy path", glyph::LINK, move |app| app.copy_said(&g.to_string_lossy(), "the path")).line());
                 if !self.is_pinned(&f) {
                     out.push(Item::new("Pin to sidebar", glyph::PIN, move |app| {
                         app.cfg.pins.push(Pin { path: f.clone(), name: String::new() });
@@ -657,12 +715,20 @@ impl App {
                 self.here_mut().state = State::Loading;
                 self.reload(id);
             }
+            1 => self.run(Cmd::Accounts),
+            2 => {
+                let (id, place) = (self.here().id, self.here().place.clone());
+                if let Place::Archive { file, .. } = place {
+                    self.ask_password(&file, false, move |app| app.reload(id));
+                }
+            }
             3 => self.search_deeper(),
             200 => {
                 let t = &mut self.tabs[self.tab];
                 if t.panes.len() > 1 {
-                    t.panes.remove(side as usize);
+                    let p = t.panes.remove(side as usize);
                     t.active = 0;
+                    self.let_go(vec![p]);
                 }
             }
             _ => {}
@@ -684,6 +750,9 @@ impl App {
         let p = self.here();
         let text = p.filter.text.trim().to_string();
         if !text.is_empty() {
+            if p.caps.search && matches!(p.place, Place::Cloud { .. }) {
+                return self.search_account(text);
+            }
             let within = p.place.folder().map(Path::to_path_buf);
             self.go(Place::Search { text, within });
         }
