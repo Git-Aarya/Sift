@@ -152,7 +152,8 @@ impl Place {
     pub fn key(&self) -> String {
         match self {
             Place::Folder(p) => p.to_string_lossy().to_lowercase(),
-            Place::Cloud { account, .. } => format!("app:cloud|{account}"),
+            // The list of projects or folders at the top has little to do with what is in them.
+            Place::Cloud { account, trail } => format!("app:cloud|{account}{}", if trail.is_empty() { "|" } else { "" }),
             Place::Archive { .. } => "app:archive".into(),
             Place::Search { .. } => "app:search".into(),
             Place::Tag(_) => "app:tag".into(),
@@ -296,13 +297,33 @@ fn shell_folder(name: &str) -> Option<PathBuf> {
 pub const PUBLIC_GITHUB: &str = "github:";
 
 /// `github.com/owner/repo` as a place, so any public project can be browsed by pasting its link.
+/// Links to a folder or file inside lead right there.
 fn github_repo(t: &str) -> Option<Place> {
     let rest = t.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").strip_prefix("github.com/")?;
-    let mut parts = rest.split(['/', '?', '#']).filter(|p| !p.is_empty());
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let mut parts = rest.split('/').filter(|p| !p.is_empty());
     let ok = |s: &str| s.len() <= 100 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
     let owner = parts.next().filter(|s| ok(s))?;
     let repo = parts.next().map(|r| r.trim_end_matches(".git")).filter(|s| ok(s));
-    let trail = repo.map(|r| Step { id: format!("repo:{owner}/{r}"), name: r.into() }).into_iter().collect();
+    let mut trail: Vec<Step> = repo.map(|r| Step { id: format!("{owner}/{r}"), name: r.into() }).into_iter().collect();
+    if let (Some(repo), Some(kind @ ("tree" | "blob")), Some(branch)) = (repo, parts.next(), parts.next()) {
+        // A branch with a slash in its name can't be told from a folder, so the first part it is.
+        let encode = |s: &str| {
+            let mut out = String::new();
+            for b in percent_decode(s).bytes() {
+                if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { out.push(b as char) } else { out += &format!("%{b:02X}") }
+            }
+            out
+        };
+        trail[0].id = format!("{owner}/{repo}/{}", encode(branch));
+        let mut folders: Vec<&str> = parts.collect();
+        if kind == "blob" {
+            folders.pop();
+        }
+        for n in 1..=folders.len() {
+            trail.push(Step { id: format!("{owner}/{repo}/{}/{}", encode(branch), encode(&folders[..n].join("/"))), name: percent_decode(folders[n - 1]) });
+        }
+    }
     Some(Place::Cloud { account: format!("{PUBLIC_GITHUB}{owner}"), trail })
 }
 
@@ -326,7 +347,7 @@ impl Names<'_> {
                 if let Some(s) = super::side::SMART.iter().find(|s| within.is_none() && s.1 == text) {
                     return s.0.into();
                 }
-                match self.cfg.searches.iter().find(|s| within.is_none() && s.text == *text) {
+                match self.cfg.searches.iter().find(|s| s.within == *within && s.text == *text) {
                     Some(s) => s.name.clone(),
                     None if text.is_empty() => "Search".into(),
                     None => format!("\u{201c}{text}\u{201d}"),
