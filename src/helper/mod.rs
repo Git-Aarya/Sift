@@ -75,7 +75,9 @@ pub enum Ask {
     Restore(Vec<Binned>),
     Purge(Vec<Binned>),
     Compress { from: Vec<PathBuf>, to: PathBuf, level: u8, password: Option<String> },
+    /// Answers with the paths that are new in there.
     AddToZip { archive: PathBuf, folder: String, from: Vec<PathBuf> },
+    ChangeZip { archive: PathBuf, change: archive::Change },
     /// What is in an archive.
     Inside(PathBuf),
     /// Without `to`, each archive goes into its own folder. `inner` picks parts of one archive.

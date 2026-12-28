@@ -202,7 +202,14 @@ fn job(l: &Live, ask: Ask) -> Outcome {
         Ask::AddToZip { archive, folder, from } => {
             let ctl = archive::Control { cancel: &l.stop, progress: &|a, b, n| l.report(bytes(a, b), n) };
             match archive::add_to_zip(&archive, &folder, &from, archive::Conflict::KeepBoth, &ctl) {
-                Ok(links) => Outcome { done: vec![(archive.clone(), archive)], skipped: links as u64, ..Default::default() },
+                Ok(new) => Outcome { done: new.paths.into_iter().map(|p| (archive.clone(), p.into())).collect(), skipped: new.links as u64, ..Default::default() },
+                Err(e) => archive_error(archive, e),
+            }
+        }
+        Ask::ChangeZip { archive, change } => {
+            let ctl = archive::Control { cancel: &l.stop, progress: &|a, b, n| l.report(bytes(a, b), n) };
+            match archive::change_zip(&archive, &change, &ctl) {
+                Ok(()) => Outcome { files: 1, ..Default::default() },
                 Err(e) => archive_error(archive, e),
             }
         }
@@ -260,7 +267,7 @@ fn job(l: &Live, ask: Ask) -> Outcome {
             for (i, f) in files.into_iter().enumerate() {
                 let ctl = convert::Control { cancel: &l.stop, progress: &|v| l.report(part(v, i as u64, n), "") };
                 match convert::rotate(&f, turns, &ctl) {
-                    Ok(()) => o.files += 1,
+                    Ok(()) => o.done.push((f.clone(), f)),
                     Err(convert::Error::Cancelled) => o.stopped = true,
                     Err(e) => o.failed.push(Failure { path: f, text: e.to_string(), denied: false }),
                 }
@@ -394,7 +401,12 @@ fn convert_all(l: &Live, from: Vec<PathBuf>, ext: &str, to: Option<PathBuf>, opt
     let tools = convert::Tools::find();
     let mut o = Outcome::default();
     let n = from.len() as u64;
+    // Files that are right already only get a copy when there is something else to do to them.
+    let leave = options.max_side.is_none() && !options.strip_metadata && !from.iter().all(|f| convert::is_already(f, ext));
     for (i, f) in from.into_iter().enumerate() {
+        if leave && convert::is_already(&f, ext) {
+            continue;
+        }
         if !l.go_on() {
             o.stopped = true;
             break;
