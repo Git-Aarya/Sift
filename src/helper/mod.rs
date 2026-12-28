@@ -263,8 +263,9 @@ pub fn read<T: DeserializeOwned>(r: &mut impl Read) -> io::Result<(u32, T, Vec<u
 pub type Heard = Box<dyn FnMut(&mut App, Tell, Vec<u8>) -> bool>;
 
 struct Live {
-    child: Child,
-    input: ChildStdin,
+    /// None when it isn't a process, as in tests.
+    child: Option<Child>,
+    input: Box<dyn Write>,
 }
 
 #[derive(Default)]
@@ -358,8 +359,8 @@ impl App {
         if h.run != run {
             return;
         }
-        if let Some(mut l) = h.live.take() {
-            let _ = l.child.wait();
+        if let Some(mut c) = h.live.take().and_then(|l| l.child) {
+            let _ = c.wait();
         }
         let left: Vec<u32> = h.waiting.keys().copied().collect();
         for id in left {
@@ -396,21 +397,37 @@ impl App {
         h.waiting.clear();
         if let Some(mut l) = h.live.take() {
             drop(l.input);
-            let _ = l.child.kill();
-            let _ = l.child.wait();
+            if let Some(c) = &mut l.child {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         }
     }
 
     pub fn helper_pid(&self, role: Role) -> Option<u32> {
-        self.helpers.all[role as usize].live.as_ref().map(|l| l.child.id())
+        self.helpers.all[role as usize].live.as_ref()?.child.as_ref().map(Child::id)
     }
 }
 
 fn start(role: Role, run: u32, tx: &crate::app::work::Tx) -> Option<Live> {
+    #[cfg(test)]
+    return if role == Role::Shell { None } else { on_a_thread(role, run, tx) };
+    #[cfg(not(test))]
+    start_process(role, run, tx)
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn start_process(role: Role, run: u32, tx: &crate::app::work::Tx) -> Option<Live> {
     const NO_WINDOW: u32 = 0x0800_0000;
     let exe = std::env::current_exe().ok()?;
     let mut child = Command::new(exe).args(["--helper", role.arg()]).stdin(Stdio::piped()).stdout(Stdio::piped()).creation_flags(NO_WINDOW).spawn().ok()?;
-    let (input, mut output) = (child.stdin.take()?, child.stdout.take()?);
+    let (input, output) = (child.stdin.take()?, child.stdout.take()?);
+    listen(output, role, run, tx);
+    Some(Live { child: Some(child), input: Box::new(input) })
+}
+
+/// Passes on everything a helper says.
+fn listen(mut output: impl Read + Send + 'static, role: Role, run: u32, tx: &crate::app::work::Tx) {
     let tx = tx.clone();
     spawn("helper", move || {
         while let Ok((id, tell, blob)) = read::<Tell>(&mut output) {
@@ -418,7 +435,16 @@ fn start(role: Role, run: u32, tx: &crate::app::work::Tx) -> Option<Live> {
         }
         tx.send(move |app| app.helper_ended(role, run));
     });
-    Some(Live { child, input })
+}
+
+/// Tests have no program to start, so what works on files does it on a thread of theirs.
+#[cfg(test)]
+fn on_a_thread(role: Role, run: u32, tx: &crate::app::work::Tx) -> Option<Live> {
+    let ((asks, input), (output, tells)) = (io::pipe().ok()?, io::pipe().ok()?);
+    let out = Out(std::sync::Mutex::new(std::os::windows::io::OwnedHandle::from(tells).into()));
+    spawn("helper", move || work::serve(asks, std::sync::Arc::new(out)));
+    listen(output, role, run, tx);
+    Some(Live { child: None, input: Box::new(input) })
 }
 
 /// The program as a helper. Returns when the window that started it is done with it.

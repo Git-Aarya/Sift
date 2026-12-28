@@ -96,9 +96,13 @@ pub fn run(quiet: bool) {
             let _ = SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);
         }
     }
-    let out = Arc::new(Out::new());
+    serve(io::stdin().lock(), Arc::new(Out::new()));
+    super::leave()
+}
+
+/// Does what it is asked for until nobody asks any more.
+pub fn serve(mut input: impl Read, out: Arc<Out>) {
     let jobs: Arc<Mutex<HashMap<u32, Arc<Live>>>> = Arc::default();
-    let mut input = io::stdin().lock();
     while let Ok((id, ask, _)) = read::<Ask>(&mut input) {
         let running = jobs.lock().unwrap().get(&id).cloned();
         if let Some(l) = running {
@@ -143,7 +147,6 @@ pub fn run(quiet: bool) {
     while !jobs.lock().unwrap().is_empty() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(15));
     }
-    super::leave()
 }
 
 fn fail(path: PathBuf, text: &str, denied: bool) -> Outcome {
