@@ -46,7 +46,7 @@ impl App {
             Cmd::Refresh => {
                 self.look_around();
                 for id in self.tabs[self.tab].panes.iter().map(|p| p.id).collect::<Vec<_>>() {
-                    self.reload(id);
+                    self.read_again(id);
                 }
             }
             Cmd::Home => self.go(Place::Home),
@@ -775,11 +775,8 @@ impl App {
         match n {
             0 => {
                 let id = self.here().id;
-                if matches!(self.here().place, Place::Search { .. }) {
-                    self.index.is_old();
-                }
                 self.here_mut().state = State::Loading;
-                self.reload(id);
+                self.read_again(id);
             }
             1 => self.reconnect(),
             3 => self.search_deeper(),

@@ -541,6 +541,7 @@ mod tests {
         let p = s.0.here_mut();
         let mut at = |place: Place, dir: &str| {
             p.place = place;
+            p.stay.clear();
             whereabouts(p, &world, Path::new(dir))
         };
         let here = |d: &str| Place::Search { text: "a".into(), within: Some(d.into()) };

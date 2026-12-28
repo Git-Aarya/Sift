@@ -11,6 +11,7 @@ use gfx::FxMap;
 
 use super::load::index_dir;
 use super::place::Place;
+use super::run::path_key;
 use super::App;
 use crate::helper::{Ask, Role, Tell};
 use crate::sys::drives::DriveKind;
@@ -22,6 +23,8 @@ use crate::sys::list::{self, Listing, Meta, CLOUD_ONLY, DIRECTORY};
 pub struct Indexer {
     /// An update is running.
     busy: bool,
+    /// Something changed while it was running, so it has to run once more.
+    again: bool,
     /// When the last one ended, and when the next one is due, on the app's clock.
     ended: Option<f64>,
     pub next: Option<f64>,
@@ -89,6 +92,7 @@ impl Indexer {
     /// Something is known to have changed since the last update.
     pub fn is_old(&mut self) {
         self.ended = None;
+        self.again = self.busy;
     }
     pub fn is_fresh(&self, now: f64) -> bool {
         self.is_fresh_for(now, FRESH)
@@ -144,6 +148,10 @@ impl App {
 
     fn index_done(&mut self, problem: Option<String>) {
         let now = self.ui.now;
+        if std::mem::take(&mut self.index.again) && problem.is_none() {
+            self.index.busy = false;
+            return self.update_index();
+        }
         self.index = Indexer { ended: Some(now), next: Some(now + EVERY), problem, ..Default::default() };
         let waits = |p: &&super::pane::Pane| match p.place {
             Place::Search { .. } => matches!(p.state, super::pane::State::Loading),
@@ -176,6 +184,30 @@ fn folder(out: &mut Listing, seen: &mut FxMap<PathBuf, u32>, dir: &Path) -> u32 
     out.dirs.push(dir.to_path_buf());
     seen.insert(dir.to_path_buf(), i);
     i
+}
+
+/// Puts files that got another name back among the results, in the rows they had.
+pub fn with_renamed(list: Listing, stay: &[(usize, PathBuf)]) -> Listing {
+    if stay.is_empty() {
+        return list;
+    }
+    let keys: gfx::FxSet<String> = stay.iter().map(|s| path_key(&s.1)).collect();
+    let mut dirs: FxMap<PathBuf, u32> = list.dirs.iter().cloned().zip(0..).collect();
+    let mut out = Listing::default();
+    out.dirs.clone_from(&list.dirs);
+    let mut rows = (0..list.len()).filter(|&i| !keys.contains(&path_key(&list.path(i))));
+    let mut stay = stay.iter().peekable();
+    loop {
+        let next = rows.next();
+        while let Some((_, p)) = stay.next_if(|s| next.is_none() || s.0 <= out.len()) {
+            let (Some(dir), Some(name), Ok(m)) = (p.parent(), p.file_name(), list::stat(p)) else { continue };
+            let at = folder(&mut out, &mut dirs, dir);
+            out.push_os(name, Meta { dir: at, ..m });
+        }
+        let Some(i) = next else { return out };
+        let e = &list.entries[i];
+        out.push_os(crate::sys::wide::os(list.name_bytes(i)), Meta { size: e.known_size().unwrap_or(0), modified: e.modified, created: e.created, attrs: e.attrs, dir: e.dir, link: e.link });
+    }
 }
 
 /// Rows for files whose contents matched, with the line that did.
@@ -262,9 +294,9 @@ pub fn walk(root: &Path, q: &index::Query, most: usize, cancel: &Cancel, part: &
     hits.into_inner().unwrap().0
 }
 
-/// "12,345 files so far", while everything is read for the first time.
+/// "12,345 so far", while everything is read for the first time, or again after a long break.
 pub fn progress(seen: u64) -> String {
-    format!("Getting to know your files: {} so far. This only happens once.", fmt::count(seen))
+    format!("Getting to know your files: {} so far. It takes a while the first time, or after a long break.", fmt::count(seen))
 }
 
 /// Whether an entry stands for a folder, for rows that come from elsewhere.
@@ -294,6 +326,19 @@ mod tests {
         assert_eq!(find("in:b report"), ["a/b/c/old report.md"]);
         assert_eq!(find("is:folder"), ["a", "a/b", "a/b/c"]);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn renamed_results_keep_their_rows() {
+        let s = crate::app::stage::Stage::new("stay-rows", &["a 1.txt", "a 2.txt", "in/a 3.txt", "in/b.txt", "c.txt"]);
+        let at = |n: &str| s.1.join(n);
+        let names = |l: &Listing| (0..l.len()).map(|i| l.path(i).strip_prefix(&s.1).unwrap().to_string_lossy().replace('\\', "/")).collect::<Vec<_>>();
+        let found = |v: &[&str]| list::from_paths(v.iter().map(|n| at(n)).collect::<Vec<_>>().iter().map(|p| p.as_path()));
+        let all = found(&["a 1.txt", "a 2.txt", "in/a 3.txt"]);
+        assert_eq!(names(&with_renamed(all.clone(), &[])), names(&all));
+        assert_eq!(names(&with_renamed(found(&["a 1.txt", "in/a 3.txt"]), &[(1, at("c.txt"))])), ["a 1.txt", "c.txt", "in/a 3.txt"]);
+        assert_eq!(names(&with_renamed(all.clone(), &[(2, at("A 1.txt"))])), ["a 2.txt", "in/a 3.txt", "A 1.txt"], "never twice");
+        assert_eq!(names(&with_renamed(Listing::default(), &[(3, at("c.txt")), (9, at("gone.txt")), (12, at("in/b.txt"))])), ["c.txt", "in/b.txt"]);
     }
 
     #[test]

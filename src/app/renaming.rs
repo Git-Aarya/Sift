@@ -126,10 +126,8 @@ enum Home {
 /// The dialog that is open.
 pub struct Batch {
     run: u32,
-    pane: u32,
-    /// The files as they were listed, and where each one was.
+    /// The files as they were listed.
     all: Arc<Vec<File>>,
-    rows: Vec<usize>,
     at_home: Home,
     folders: usize,
     /// The order they are counted in: positions in `all`, and the files themselves.
@@ -304,15 +302,14 @@ impl App {
                 File { path: p.path(i), dir: e.is_dir(), size: e.known_size().unwrap_or(0), created: date(e.created), modified: date(e.modified) }
             })
             .collect();
-        let rows: Vec<usize> = chosen.iter().map(|&i| p.row(i)).collect();
-        let (pane, title) = (p.id, format!("Rename {}", things(&files.iter().map(|f| f.path.clone()).collect::<Vec<_>>())));
+        let title = format!("Rename {}", things(&files.iter().map(|f| f.path.clone()).collect::<Vec<_>>()));
         let mut dirs: Vec<PathBuf> = files.iter().filter_map(|f| f.path.parent().map(Path::to_path_buf)).collect();
         dirs.sort();
         dirs.dedup();
         // Files that aren't on a drive are all in the folder that is open.
         let names = (!matches!(home, Home::Drive)).then(|| Arc::new((0..p.list.len()).map(|i| key(Path::new(&*p.list.name(i)))).collect()));
         if let Home::Account(_, items) = &mut home {
-            items.extend(rows.iter().filter_map(|&r| p.list.remote.get(r).cloned()));
+            items.extend(chosen.iter().filter_map(|&i| p.list.remote.get(p.row(i)).cloned()));
             if items.len() != files.len() {
                 return;
             }
@@ -321,8 +318,6 @@ impl App {
         let all = Arc::new(files);
         self.renaming = Some(Box::new(Batch {
             run,
-            pane,
-            rows,
             at_home: home,
             folders: dirs.len(),
             ids: Arc::new((0..all.len()).collect()),
@@ -916,7 +911,7 @@ impl App {
         self.stop_reading(&b);
         let recipe = self.recipe_typed(&b);
         self.remember_recipe(recipe);
-        let Batch { pane, all, rows, at_home, ids, files, plan, .. } = *b;
+        let Batch { all, at_home, ids, files, plan, .. } = *b;
         let changed: Vec<usize> = (0..files.len()).filter(|&i| plan.rows.get(i).is_some_and(|r| r.changed)).collect();
         match at_home {
             Home::Drive => {}
@@ -929,19 +924,10 @@ impl App {
                 return self.rename_inside(file, &inner, list);
             }
         }
-        // The new names show at once where the list isn't read again right away, as in a search.
-        let now: Vec<(usize, PathBuf, String)> = changed.iter().map(|&i| (rows[ids[i]], all[ids[i]].path.clone(), plan.rows[i].name.clone())).collect();
-        let pairs: Vec<(PathBuf, PathBuf)> = now.iter().map(|(_, from, name)| (from.clone(), from.with_file_name(name))).collect();
+        let pairs: Vec<(PathBuf, PathBuf)> = changed.iter().map(|&i| (all[ids[i]].path.clone(), all[ids[i]].path.with_file_name(&plan.rows[i].name))).collect();
         let items = fmt::plural(pairs.len() as u64, "item", "items");
         self.rename_job(format!("Renaming {items}"), layers(pairs), move |app, done, wrong| {
             if !done.is_empty() {
-                if let Some(p) = app.pane_by_id(pane).filter(|_| wrong.is_none()) {
-                    for (row, from, name) in &now {
-                        if *row < p.list.len() && p.list.path(*row) == *from {
-                            p.list.rename(*row, name);
-                        }
-                    }
-                }
                 let new: Vec<PathBuf> = done.iter().flatten().map(|p| p.1.clone()).collect();
                 app.want_paths(&new);
                 let dirs = Change::Renamed(done.iter().flatten().cloned().collect()).dirs();

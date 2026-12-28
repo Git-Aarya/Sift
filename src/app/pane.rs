@@ -11,6 +11,7 @@ use super::arrange::{arrange, mostly_pictures, Extra, Rules, Section};
 use super::columns::Across;
 use super::flow::Flow;
 use super::place::Place;
+use super::run::path_key;
 use crate::config::{Column, Config, Group, Mode, View};
 use crate::sys::fmt;
 use crate::sys::list::{Entry, Listing};
@@ -162,6 +163,9 @@ pub struct Pane {
     /// Names to select once they show up, and whether to start renaming the first.
     pub want: Vec<OsString>,
     pub want_rename: bool,
+    /// Files that got another name in a list of results, and the rows they had. They stay there
+    /// until the search is made again, even if the new names don't fit it.
+    pub stay: Vec<(usize, PathBuf)>,
     /// Select the first item as soon as there is one.
     pub want_first: bool,
     pub restore: Option<f32>,
@@ -213,6 +217,7 @@ impl Pane {
             stale: None,
             want: Vec::new(),
             want_rename: false,
+            stay: Vec::new(),
             want_first: false,
             restore: None,
             see: None,
@@ -334,6 +339,39 @@ impl Pane {
     /// Rows are real files on this PC, which can be copied, renamed and so on.
     pub fn on_disk(&self) -> bool {
         matches!(self.place, Place::Folder(_) | Place::Search { .. } | Place::Tag(_) | Place::Recent | Place::Twins(_))
+    }
+
+    /// Gives rows the names that their files got. That shows at once, without reading anything again.
+    pub fn rows_renamed(&mut self, pairs: &[(PathBuf, PathBuf)]) {
+        if !self.on_disk() || self.list.is_empty() {
+            return;
+        }
+        let new: FxMap<String, &PathBuf> = pairs.iter().map(|(from, to)| (path_key(from), to)).collect();
+        let done: FxSet<String> = pairs.iter().map(|(_, to)| path_key(to)).collect();
+        let search = matches!(self.place, Place::Search { .. });
+        for (_, p) in &mut self.stay {
+            if let Some(to) = new.get(&path_key(p)) {
+                *p = to.to_path_buf();
+            }
+        }
+        let mut had: FxSet<String> = self.stay.iter().map(|s| path_key(&s.1)).collect();
+        for i in 0..self.list.len() {
+            let old = self.list.path(i);
+            let key = path_key(&old);
+            let now = match new.get(&key) {
+                Some(to) if to.parent() == old.parent() => {
+                    self.list.rename(i, &to.file_name().unwrap_or_default().to_string_lossy());
+                    to.to_path_buf()
+                }
+                // Some lists show a new name before the file has it.
+                None if done.contains(&key) => old,
+                _ => continue,
+            };
+            if search && had.insert(path_key(&now)) {
+                self.stay.push((i, now));
+            }
+        }
+        self.stay.sort_by_key(|s| s.0);
     }
 
     /// Puts a new listing in place. When it is the same folder read again, the selection, cursor

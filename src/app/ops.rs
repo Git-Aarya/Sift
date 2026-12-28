@@ -257,7 +257,7 @@ impl App {
     pub fn touch(&mut self, dirs: &[PathBuf]) {
         let keys: FxSet<String> = dirs.iter().map(|d| path_key(d)).collect();
         let now = self.ui.now;
-        let mut counted = false;
+        let (mut counted, mut found) = (false, false);
         for p in self.tabs.iter_mut().flat_map(super::Tab::lists_mut) {
             if let Place::Space(d) = &p.place {
                 counted |= dirs.iter().any(|t| t.starts_with(d));
@@ -270,11 +270,14 @@ impl App {
             };
             if hit {
                 p.stale = Some(now);
+                found |= matches!(p.place, Place::Search { .. });
             }
         }
-        if counted {
-            // Those pages show what the index says, and are read again once it is up to date.
+        // These pages show what the index says, and are read again once it is up to date.
+        if counted || found {
             self.index.is_old();
+        }
+        if counted {
             self.update_index();
         }
     }

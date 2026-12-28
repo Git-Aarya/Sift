@@ -164,6 +164,7 @@ impl App {
         p.filter.set("");
         p.query = Default::default();
         p.want.clear();
+        p.stay.clear();
         p.want_rename = false;
         p.want_first = false;
         p.restore = None;
@@ -186,6 +187,16 @@ impl App {
     /// Reads a pane's place again, keeping what is selected.
     pub fn reload(&mut self, id: u32) {
         self.load(id, true);
+    }
+
+    /// The same because somebody asked for it.
+    pub fn read_again(&mut self, id: u32) {
+        let Some(p) = self.pane_by_id(id) else { return };
+        p.stay.clear();
+        if matches!(p.place, Place::Search { .. }) {
+            self.index.is_old();
+        }
+        self.reload(id);
     }
 
     pub fn reload_all(&mut self) {
@@ -472,17 +483,24 @@ impl App {
             return self.load_grep(run, text, words, q.within);
         }
         let dir = q.within.clone();
+        let stay = self.pane_by_id(run.id).map(|p| p.stay.clone()).unwrap_or_default();
         if dir.as_deref().is_some_and(|d| !self.is_indexed(d)) {
             // Nobody keeps a list of what is on this drive, so look through it now.
             let tx = self.work.tx.clone();
             self.work.slow(move |_| {
                 let list = super::search::walk(&dir.unwrap_or_default(), &q, MOST_HITS, &cancel, &mut |l| run.send(&tx, Ok(Loaded { list: l.clone(), partial: true, ..Default::default() })));
+                let list = super::search::with_renamed(list, &stay);
                 let note = if list.len() >= MOST_HITS { format!("The first {}", fmt::count(MOST_HITS as u64)) } else { String::new() };
                 run.send(&tx, Ok(Loaded { list, note, ..Default::default() }));
             });
             return;
         }
         let fresh = self.index.is_fresh(self.ui.now);
+        // What is on screen stays there until the index knows what has changed since.
+        if let Some(p) = self.pane_by_id(run.id).filter(|p| run.same && !fresh && !p.list.is_empty()) {
+            p.state = State::Loading;
+            return self.update_index();
+        }
         let index = self.index.open.clone();
         self.work.run(
             move || {
@@ -493,7 +511,7 @@ impl App {
                 // The index compares paths letter by letter.
                 q.within = q.within.map(|d| list::real_name(&d));
                 let found = ix.search(&q, MOST_HITS, &AtomicBool::new(false));
-                Some((super::search::listing(&ix, &found), found.total))
+                Some((super::search::with_renamed(super::search::listing(&ix, &found), &stay), found.total))
             },
             move |app, got| {
                 let ready = got.is_some();

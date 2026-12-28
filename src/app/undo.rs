@@ -167,6 +167,9 @@ impl App {
         if let Change::Moved(v) | Change::Renamed(v) = &change {
             let v = v.clone();
             self.follow(&v);
+            if matches!(change, Change::Renamed(_)) {
+                self.tabs.iter_mut().flat_map(super::Tab::lists_mut).for_each(|p| p.rows_renamed(&v));
+            }
         }
         let (id, mut files) = (self.id(), change.files());
         files.truncate(MOST_MARKS);
