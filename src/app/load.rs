@@ -463,7 +463,8 @@ impl App {
             let tx = self.work.tx.clone();
             self.work.slow(move |_| {
                 let list = super::search::walk(&dir.unwrap_or_default(), &q, MOST_HITS, &cancel, &mut |l| run.send(&tx, Ok(Loaded { list: l.clone(), partial: true, ..Default::default() })));
-                run.send(&tx, Ok(Loaded { list, ..Default::default() }));
+                let note = if list.len() >= MOST_HITS { format!("The first {}", fmt::count(MOST_HITS as u64)) } else { String::new() };
+                run.send(&tx, Ok(Loaded { list, note, ..Default::default() }));
             });
             return;
         }
