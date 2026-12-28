@@ -267,7 +267,7 @@ impl App {
         let content = p.flow.height;
         if let Some(at_once) = p.see.take() {
             (p.scroll.content, p.scroll.view) = (content, r.h);
-            p.reveal();
+            p.bring_up();
             if at_once {
                 p.scroll.at = p.scroll.to;
             }

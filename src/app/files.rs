@@ -526,9 +526,10 @@ impl App {
         // Room at the end for the bar that floats over the list.
         let bar = if cfg.action_bar && p.picked.count > 0 { 58.0 } else { 0.0 };
         let content = p.flow.height + bar;
+        p.covered = bar;
         if let Some(at_once) = p.see.take() {
             (p.scroll.content, p.scroll.view) = (content, r.h);
-            p.reveal();
+            p.bring_up();
             if at_once {
                 p.scroll.at = p.scroll.to;
             }

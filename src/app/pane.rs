@@ -170,6 +170,8 @@ pub struct Pane {
     pub restore: Option<f32>,
     /// Scroll to the cursor with the next frame. At once, when true.
     pub see: Option<bool>,
+    /// How much of the bottom of the list the bar for the selection covers.
+    pub covered: f32,
     /// Folders are shown beside each other, wherever that is possible.
     pub columns: bool,
     pub across: Across,
@@ -218,6 +220,7 @@ impl Pane {
             want_first: false,
             restore: None,
             see: None,
+            covered: 0.0,
             columns: cfg.in_columns,
             across: Across::default(),
             owner: 0,
@@ -532,10 +535,15 @@ impl Pane {
 
     /// Scrolls so that the cursor can be seen.
     pub fn reveal(&mut self) {
+        self.bring_up();
+        // The next frame knows better how much there is and what covers it.
+        self.see = self.see.or(Some(false));
+    }
+    pub fn bring_up(&mut self) {
         if let Some(c) = self.cursor.filter(|&c| c < self.flow.n) {
             let r = self.flow.rect(c);
             let head = self.flow.head;
-            self.scroll.reveal(r.y - head, r.h + head, 4.0);
+            self.scroll.reveal(r.y - head, r.h + head + self.covered, 4.0);
         }
     }
 }
