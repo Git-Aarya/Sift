@@ -322,7 +322,7 @@ fn archives_and_fonts() {
     let seven = one(&zip, "7z");
     let tgz = to(&seven, "tar.gz");
     assert_eq!(tgz[0].file_name().unwrap(), "a.tar.gz");
-    let list = archive::list(&one(&tgz[0], "zip"), None, &c).unwrap();
+    let list = archive::list(&one(&tgz[0], "zip"), &c).unwrap();
     assert!(list.iter().any(|e| e.path.ends_with("in/ü.txt")), "{:?}", list.iter().map(|e| &e.path).collect::<Vec<_>>());
     let font = Path::new("C:\\Windows\\Fonts\\arial.ttf");
     if font.exists() {

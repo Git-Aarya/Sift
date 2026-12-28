@@ -248,9 +248,9 @@ fn repack(src: &Path, dir: &Path, out: &Path, to: &str, c: &Control) -> Result<(
     let quiet = archive::Control { cancel: c.cancel, progress: &|_, _, _| {} };
     let unpacked = dir.join("unpacked");
     fs::create_dir_all(&unpacked)?;
-    let files = archive::extract(src, &[], &unpacked, archive::Conflict::KeepBoth, None, &quiet).map_err(archive_error)?;
+    let files = archive::extract(src, &[], &unpacked, archive::Conflict::KeepBoth, None, &quiet).map_err(archive_error)?.paths;
     let format = archive::Format::ALL.into_iter().find(|f| f.ext() == to).ok_or(Error::Unsupported)?;
-    archive::create(out, &files, format, archive::Level::Normal, None, &quiet).map_err(archive_error)
+    archive::create(out, &files, format, archive::Level::Normal, None, &quiet).map(|_| ()).map_err(archive_error)
 }
 
 /// Converts a file and returns what was made. Never touches the source or replaces anything.
