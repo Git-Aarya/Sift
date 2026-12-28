@@ -340,7 +340,8 @@ impl Pane {
     /// and scroll position stay on the same names.
     pub fn show(&mut self, got: Loaded, cfg: &Config, same: bool) {
         let keep: FxSet<Vec<u8>> = if same { self.picked.iter().map(|i| self.key_of(i)).collect() } else { FxSet::default() };
-        let cursor = self.cursor.filter(|_| same).map(|c| (c, self.key_of(self.row(c.min(self.len().max(1) - 1)))));
+        let cursor = self.cursor.filter(|&c| same && c < self.len()).map(|c| (c, self.key_of(self.row(c))));
+        let anchor = self.order.get(self.anchor).filter(|_| same).map(|&i| self.key_of(i as usize));
         let measured: FxMap<Vec<u8>, u64> = if same { self.list.entries.iter().enumerate().filter(|(_, e)| e.is_dir() && e.known_size().is_some()).map(|(i, e)| (self.key_of(i), e.size)).collect() } else { FxMap::default() };
         self.list = got.list;
         self.sets = got.sets;
@@ -364,27 +365,39 @@ impl Pane {
         }
         self.mark(cfg);
         self.arrange(cfg);
-        if !keep.is_empty() {
-            for i in 0..self.list.len() {
-                if keep.contains(&self.key_of(i)) {
-                    self.picked.set(i, true);
+        // Only restore selections that are still visible.
+        self.cursor = None;
+        let mut start = None;
+        if !keep.is_empty() || cursor.is_some() {
+            for (pos, &row) in self.order.iter().enumerate() {
+                let key = self.key_of(row as usize);
+                if keep.contains(&key) {
+                    self.picked.set(row as usize, true);
+                }
+                if cursor.as_ref().is_some_and(|(_, k)| k == &key) {
+                    self.cursor = Some(pos);
+                }
+                if anchor.as_ref() == Some(&key) {
+                    start = Some(pos);
+                }
+                if keep.is_empty() && start.is_some() && self.cursor.is_some() {
+                    break;
                 }
             }
         }
-        self.cursor = cursor.and_then(|(old, k)| {
-            let same = self.order.iter().position(|&i| self.key_of(i as usize) == k);
-            // The file is gone: stay about where it was.
-            same.or_else(|| (!self.order.is_empty()).then(|| old.min(self.len() - 1)))
-        });
+        if self.cursor.is_none() && !self.order.is_empty() {
+            self.cursor = cursor.map(|(old, _)| old.min(self.len() - 1));
+        }
+        self.anchor = start.or(self.cursor).unwrap_or(0);
         if self.find_wanted(cfg) {
             self.see = Some(!same);
         }
     }
 
     /// Identifies a row across two readings of the same place.
-    fn key_of(&self, i: usize) -> Vec<u8> {
+    pub(super) fn key_of(&self, i: usize) -> Vec<u8> {
         let mut k = self.list.name_bytes(i).to_vec();
-        if self.list.dirs.len() > 1 {
+        if self.list.dirs.len() > 1 || !matches!(self.place, Place::Folder(_)) && !self.list.dirs.is_empty() {
             k.push(0);
             k.extend_from_slice(self.list.dirs[self.list.entries[i].dir as usize].as_os_str().as_encoded_bytes());
         }
@@ -456,6 +469,7 @@ impl Pane {
 
     pub fn arrange(&mut self, cfg: &Config) {
         let cursor = self.cursor.filter(|&c| c < self.len()).map(|c| self.order[c]);
+        let anchor = self.order.get(self.anchor).copied();
         if self.sets.is_empty() {
             let rules = Rules { view: &self.view, show_hidden: cfg.show_hidden, show_system: cfg.show_system, folders_first: cfg.folders_first, filter: &self.query, today: fmt::today() };
             (self.order, self.groups) = arrange(&self.list, &self.extra, &rules);
@@ -476,6 +490,7 @@ impl Pane {
         if let Some(c) = cursor {
             self.cursor = self.order.iter().position(|&i| i == c);
         }
+        self.anchor = anchor.and_then(|a| self.order.iter().position(|&i| i == a)).or(self.cursor).unwrap_or(0);
         // Nothing may stay selected that can't be seen: it would be deleted along with the rest.
         if self.picked.count > 0 && self.order.len() < self.list.len() {
             let mut seen = Bits::default();
@@ -558,5 +573,67 @@ impl Pane {
             let head = self.flow.head;
             self.scroll.reveal(r.y - head, r.h + head + self.covered, 4.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listing(names: &[&str]) -> Loaded {
+        let mut list = Listing::of("X:\\test".into());
+        for name in names {
+            list.push(name, Default::default());
+        }
+        Loaded { list, ..Default::default() }
+    }
+
+    #[test]
+    fn search_identity_includes_parent() {
+        let cfg = Config::default();
+        let mut p = Pane::new(1, Place::Search { text: "a".into(), within: None }, &cfg);
+        p.show(listing(&["a"]), &cfg, false);
+        p.pick_only(0);
+        let mut got = listing(&["a"]);
+        got.list.dirs[0] = "X:\\other".into();
+        p.show(got, &cfg, true);
+        assert!(p.chosen().is_empty());
+    }
+
+    #[test]
+    fn shift_after_sort() {
+        let cfg = Config::default();
+        let mut p = Pane::new(1, Place::Folder("X:\\test".into()), &cfg);
+        p.show(listing(&["a", "b", "c"]), &cfg, false);
+        p.pick_only(0);
+        p.pick_to(1, false);
+        p.view.down = !p.view.down;
+        p.arrange(&cfg);
+        p.pick_to(1, false);
+        assert_eq!(p.chosen(), [1, 2]);
+    }
+
+    #[test]
+    fn shift_after_reload() {
+        let cfg = Config::default();
+        let mut p = Pane::new(1, Place::Folder("X:\\test".into()), &cfg);
+        p.show(listing(&["b", "c"]), &cfg, false);
+        p.pick_only(0);
+        p.show(listing(&["a", "b", "c"]), &cfg, true);
+        p.pick_to(2, false);
+        assert_eq!(p.chosen(), [1, 2]);
+    }
+
+    #[test]
+    fn reload_drops_hidden_selection() {
+        let cfg = Config::default();
+        let mut p = Pane::new(1, Place::Folder("X:\\test".into()), &cfg);
+        p.show(listing(&["a"]), &cfg, false);
+        p.pick_only(0);
+        let mut got = listing(&["a"]);
+        got.list.entries[0].attrs |= 2;
+        p.show(got, &cfg, true);
+        assert_eq!(p.len(), 0);
+        assert_eq!(p.picked.count, 0);
     }
 }
