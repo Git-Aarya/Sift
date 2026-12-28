@@ -29,6 +29,9 @@ pub struct Indexer {
     /// time or again.
     pub seen: u64,
     pub open: Opened,
+    /// What the settings say about it, once somebody has looked there.
+    pub facts: Option<super::settings::IndexFacts>,
+    pub asked: bool,
 }
 
 /// The index, open for as long as it is being used. Opening checks all of it, which is too much for
@@ -64,6 +67,10 @@ impl Opened {
         *open = None;
         None
     }
+    /// Closes it right away, so that its files can be deleted.
+    pub fn shut(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 /// How many seconds the index stays open.
 const LINGER: f64 = 20.0;
@@ -74,6 +81,13 @@ const FRESH: f64 = 12.0;
 const EVERY: f64 = 1800.0;
 
 impl Indexer {
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+    /// Something is known to have changed since the last update.
+    pub fn is_old(&mut self) {
+        self.ended = None;
+    }
     pub fn is_fresh(&self, now: f64) -> bool {
         self.is_fresh_for(now, FRESH)
     }
@@ -123,7 +137,12 @@ impl App {
     fn index_done(&mut self) {
         let now = self.ui.now;
         self.index = Indexer { ended: Some(now), next: Some(now + EVERY), ..Default::default() };
-        let ids: Vec<u32> = self.tabs.iter().flat_map(|t| &t.panes).filter(|p| matches!(p.place, Place::Search { .. }) && matches!(p.state, super::pane::State::Loading)).map(|p| p.id).collect();
+        let waits = |p: &&super::pane::Pane| match p.place {
+            Place::Search { .. } => matches!(p.state, super::pane::State::Loading),
+            Place::Space(_) => p.space.as_ref().is_none_or(|s| s.seen.is_some()),
+            _ => false,
+        };
+        let ids: Vec<u32> = self.tabs.iter().flat_map(|t| &t.panes).filter(waits).map(|p| p.id).collect();
         ids.into_iter().for_each(|id| self.reload(id));
         self.palette_again();
     }
