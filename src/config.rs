@@ -205,6 +205,23 @@ pub enum ScriptKind {
     Program,
 }
 
+/// A program that opens files.
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Opener {
+    pub name: String,
+    /// What Windows starts it by: its path, or its name in the Store or the start menu. Empty stands
+    /// for whatever Windows takes, and "sift" for looking inside.
+    pub id: String,
+}
+
+impl Opener {
+    /// Whether this is the same program, even when it was found some other way.
+    pub fn is(&self, id: &str, name: &str) -> bool {
+        self.id == id || !name.is_empty() && self.name == name
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Script {
@@ -417,6 +434,9 @@ config! {
     index_drives: Vec<String> = Vec::new(),
     terminal: String = String::new(),
     editor: String = String::new(),
+    /// What opens which files: a type such as "image", or a single format such as ".psd". Whatever
+    /// isn't in here opens the way Windows says.
+    apps: BTreeMap<String, Opener> = BTreeMap::new(),
     welcomed: bool = false,
 }
 
