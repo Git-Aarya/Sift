@@ -406,6 +406,8 @@ impl App {
         self.f_head("Bars");
         self.flag("Status bar", "Number of items, free space and quick view buttons at the bottom", |c| &mut c.status, |_| {});
         self.flag("Action bar", "Appears over the list when files are selected", |c| &mut c.action_bar, |_| {});
+        self.flag("Shelf", "Collects files from different folders, to move or copy them together", |c| &mut c.show_shelf, App::look_at_shelf);
+        self.flag("Offer the shelf while dragging", "A place at the bottom to drop files on while the shelf is closed", |c| &mut c.shelf_hint, |_| {});
     }
 
     fn settings_files(&mut self) {
@@ -601,6 +603,7 @@ fn kept(old: &Config, new: Config) -> Config {
         launches: old.launches,
         recent: old.recent,
         sent: old.sent,
+        shelf: old.shelf,
         accounts: old.accounts,
         google_app: old.google_app,
         microsoft_app: old.microsoft_app,

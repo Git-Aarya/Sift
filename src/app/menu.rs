@@ -611,7 +611,7 @@ impl App {
         let p = self.here();
         let chosen = p.chosen();
         let all = |f: &dyn Fn(&crate::sys::list::Entry) -> bool| chosen.iter().all(|&c| f(p.entry(c)));
-        let mut out = vec![self.item(Cmd::FolderFrom)];
+        let mut out = vec![self.item(Cmd::FolderFrom), self.item(Cmd::Shelve)];
         if self.tabs[self.tab].panes.len() > 1 {
             out.push(self.item(Cmd::CopyOther));
             out.push(self.item(Cmd::MoveOther));
