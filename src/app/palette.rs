@@ -1400,6 +1400,7 @@ pub fn needs_files(c: Cmd) -> bool {
             | ExtractTo
             | Convert
             | ToPdf
+            | SplitPdf
             | ToGif
             | RotateLeft
             | RotateRight

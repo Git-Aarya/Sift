@@ -150,6 +150,7 @@ impl App {
             Cmd::ExtractTo => self.extract_to(),
             Cmd::Convert => self.convert(),
             Cmd::ToPdf | Cmd::ToGif => self.combine(c == Cmd::ToGif),
+            Cmd::SplitPdf => self.split_pdf(),
             Cmd::RotateLeft | Cmd::RotateRight => self.rotate(c == Cmd::RotateLeft),
             Cmd::Wallpaper => self.wallpaper(),
 

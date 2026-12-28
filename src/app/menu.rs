@@ -619,6 +619,8 @@ impl App {
             if kinds.iter().all(|k| *k == Kind::Image) {
                 items.push(self.item(Cmd::ToGif));
             }
+        } else if kinds == [Kind::Pdf] {
+            items.push(self.item(Cmd::SplitPdf).line());
         }
         items.push(Item { label: "More options\u{2026}".into(), ..self.item(Cmd::Convert) }.line());
         Some(Item::sub("Convert to", glyph::CONVERT, items))

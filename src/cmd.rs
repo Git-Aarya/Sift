@@ -104,6 +104,7 @@ commands! {
     ExtractTo, "Extract to\u{2026}", g::ZIP, "", "unzip unpack";
     Convert, "Convert to\u{2026}", g::CONVERT, "Ctrl+Shift+E", "change type format export pdf png mp3 jpg";
     ToPdf, "Combine into one PDF", g::DOCUMENT, "", "merge join";
+    SplitPdf, "Split PDF\u{2026}", g::CUT, "", "pages separate extract take apart";
     ToGif, "Make an animated GIF", g::PICTURE, "", "images frames";
     RotateLeft, "Rotate left", g::UNDO, "", "image turn";
     RotateRight, "Rotate right", g::ROTATE, "", "image turn";

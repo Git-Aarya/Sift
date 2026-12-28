@@ -26,6 +26,7 @@ pub mod notes;
 pub mod ops;
 pub mod palette;
 pub mod page;
+pub mod pages;
 pub mod pane;
 pub mod place;
 pub mod remote;
