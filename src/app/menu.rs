@@ -35,8 +35,15 @@ pub struct Item {
     pub on: bool,
     pub off: bool,
     pub danger: bool,
-    /// A row of colours: which are on, and what choosing one does.
-    pub swatches: Option<(Vec<bool>, Rc<dyn Fn(&mut App, u8)>)>,
+    pub swatches: Option<Swatches>,
+}
+
+/// A row of colours to choose from.
+#[derive(Clone)]
+pub struct Swatches {
+    /// What each is called, and whether it is on. The one after the last colour stands for none.
+    each: Vec<(String, bool)>,
+    run: Rc<dyn Fn(&mut App, u8)>,
 }
 
 impl Item {
@@ -183,8 +190,8 @@ impl App {
             Wid::Swatch(i, c) => {
                 let found = m.levels.iter().rev().find_map(|l| l.items.get(i as usize).and_then(|it| it.swatches.clone()));
                 self.menu = None;
-                if let Some((_, run)) = found {
-                    run(self, c);
+                if let Some(s) = found {
+                    (s.run)(self, c);
                 }
             }
             _ => {}
@@ -342,12 +349,12 @@ fn draw_level(ui: &mut Ui, l: &mut Level, n: u8, sw: f32, sh: f32, deepest: bool
             ui.c.text(&item.label, b.inset(15.0, 0.0), f, Align::Left, c);
             continue;
         }
-        if let Some((on, _)) = &item.swatches {
-            for (k, on) in on.iter().enumerate() {
+        if let Some(s) = &item.swatches {
+            for (k, (name, on)) in s.each.iter().enumerate() {
                 let c = Rect::new(b.x + 13.0 + k as f32 * 26.0, b.cy() - 12.0, 24.0, 24.0);
                 let id = Wid::Swatch(i as u16, k as u8);
                 ui.describe(id, |n| { n.role = access::Role::MenuItem; n.checked = Some(*on); });
-                ui.hit_with(id, c, Default::default(), Some(if k < TAGS.len() { TAGS[k].0 } else { "None" }));
+                ui.hit_with(id, c, Default::default(), Some(name));
                 let g = ui.glow(id);
                 let d = 15.0 + 3.0 * g;
                 let dot = c.center(d, d);
@@ -581,13 +588,13 @@ impl App {
             if all(&|e| !e.is_dir()) {
                 out.extend(self.convert_item());
             }
-            let tags = self.tag_state();
-            out.push(Item { swatches: Some((tags, Rc::new(|app, c| app.toggle_tag(c)))), line: true, ..Default::default() });
+            let each = self.tag_state().into_iter().enumerate().map(|(t, on)| (self.names().tag(t as u8), on)).collect();
+            out.push(Item { swatches: Some(Swatches { each, run: Rc::new(|app, c| app.toggle_tag(c)) }), line: true, ..Default::default() });
             if one {
                 out.push(self.note_item(Some(&p.path(first))));
             }
             if all(&|e| e.is_dir()) {
-                out.push(Item::sub("Folder colour", glyph::PALETTE, vec![Item { swatches: Some((vec![false; TAGS.len() + 1], Rc::new(|app, c| app.color_folders(c)))), ..Default::default() }]));
+                out.push(Item::sub("Folder colour", glyph::PALETTE, vec![folder_colors()]));
                 if one {
                     out.push(self.item(if self.is_pinned(&p.path(first)) { Cmd::Unpin } else { Cmd::Pin }));
                 }
@@ -814,8 +821,15 @@ impl App {
             out.push(i);
         }
         out.push(Item::new("Remove all tags", glyph::CLOSE, |app| app.clear_tags()).line());
+        out.push(self.item(Cmd::TagNames));
         out
     }
+}
+
+/// The colours a folder can have, and none.
+pub fn folder_colors() -> Item {
+    let each = TAGS.iter().map(|t| t.0).chain(["None"]).map(|n| (n.to_string(), false)).collect();
+    Item { swatches: Some(Swatches { each, run: Rc::new(|app, c| app.color_folders(c)) }), ..Default::default() }
 }
 
 fn text_of(p: PathBuf) -> String {

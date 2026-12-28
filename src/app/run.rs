@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use gfx::Rect;
 
+use super::dialog::Dialog;
 use super::pane::State;
 use super::place::Place;
 use super::side::What;
@@ -226,6 +227,7 @@ impl App {
                 let items = self.tag_items();
                 self.menu_by_cursor(items);
             }
+            Cmd::TagNames => self.name_tags(),
             Cmd::FolderColor => self.color_menu(),
             Cmd::Duplicates | Cmd::Space => {
                 if let Some(p) = self.one_folder() {
@@ -721,6 +723,28 @@ impl App {
         }
         self.remark();
     }
+    /// Gives the tags names of their own, such as "Urgent" for the red one.
+    pub fn name_tags(&mut self) {
+        const FIELDS: [&str; TAGS.len()] = ["tag 0", "tag 1", "tag 2", "tag 3", "tag 4", "tag 5", "tag 6", "tag 7"];
+        let mut d = Dialog::new("Names of the tags", glyph::TAG, |app| {
+            for (name, (plain, color)) in FIELDS.into_iter().zip(TAGS) {
+                let mut r = app.form.take(34.0);
+                app.ui.c.round(r.cut_left(30.0).center(13.0, 13.0), 6.5, color);
+                app.field_in(r, name, plain);
+                app.ui.describe(Wid::Field(name), |n| n.name = plain.into());
+                app.f_gap(6.0);
+            }
+        });
+        for (name, old) in FIELDS.into_iter().zip(&self.cfg.tag_names) {
+            d = d.field(name, old);
+        }
+        self.open_dialog(d.ok("Save", |app| {
+            let new = FIELDS.map(|f| app.said(f).trim().to_string());
+            app.cfg.tag_names = if new.iter().all(String::is_empty) { Vec::new() } else { new.to_vec() };
+            app.changed();
+        }));
+    }
+
     pub fn clear_tags(&mut self) {
         for p in self.paths_or_here() {
             self.cfg.tags.remove(&path_key(&p));
@@ -752,6 +776,7 @@ impl App {
 
     pub fn side_items(&self, i: usize) -> Vec<Item> {
         let Some(row) = self.side.rows.get(i) else { return Vec::new() };
+        let section = row.section;
         let mut out = Vec::new();
         if let What::Go(p) = &row.what {
             let (a, b, c) = (p.clone(), p.clone(), p.clone());
@@ -768,39 +793,34 @@ impl App {
                     }));
                 }
             }
-            if let Place::Cloud { account, trail } = p {
-                if trail.is_empty() {
-                    let mut more = self.account_items(account);
-                    if let Some(first) = more.first_mut() {
-                        first.line = true;
-                    }
-                    out.append(&mut more);
-                }
+            if row.section == "drives" {
+                out.extend(self.drive_items(p));
             }
-        }
-        if let (What::Go(p), "drives") = (&row.what, row.section) {
-            out.extend(self.drive_items(p));
-        }
-        let at = row.index;
-        if row.section == "pinned" {
-            out.push(Item::new("Unpin from sidebar", glyph::UNPIN, move |app| {
-                app.cfg.pins.remove(at);
-                app.changed();
-            }));
         }
         if let What::Workspace(w) = row.what {
             out.push(Item::new("Open", glyph::OPEN, move |app| app.open_workspace(w)));
-            out.push(Item { danger: true, ..Item::new("Remove", glyph::DELETE, move |app| {
-                app.cfg.workspaces.remove(w);
-                app.changed();
-            }) });
         }
-        if row.section == "smart" && row.index >= 100 {
-            let s = row.index - 100;
-            out.push(Item { danger: true, ..Item::new("Remove", glyph::DELETE, move |app| {
-                app.cfg.searches.remove(s);
+        if row.own.is_some() || matches!(row.what, What::Go(Place::Tag(_))) {
+            out.push(Item::new("Rename\u{2026}", glyph::RENAME, move |app| app.name_row(i)).keys("F2").line());
+        }
+        let name = row.title.clone();
+        match (&row.what, row.section, row.own) {
+            (What::Go(Place::Cloud { account, .. }), ..) => out.extend(self.account_items(account)),
+            (_, "pinned", Some(n)) => {
+                if let Some(path) = self.cfg.pins.get(n).map(|p| p.path.clone()) {
+                    out.push(Item::new("Unpin from sidebar", glyph::UNPIN, move |app| {
+                        app.cfg.pins.retain(|p| p.path != path);
+                        app.changed();
+                    }));
+                }
+            }
+            (_, "smart" | "workspaces", Some(_)) => out.push(Item { danger: true, ..Item::new("Remove", glyph::DELETE, move |app| {
+                app.cfg.workspaces.retain(|w| section != "workspaces" || w.name != name);
+                app.cfg.searches.retain(|s| section != "smart" || s.name != name);
                 app.changed();
-            }) });
+            }) }),
+            (What::Go(Place::Tag(_)), ..) => out.push(self.item(Cmd::TagNames)),
+            _ => {}
         }
         if row.what_is_bin() {
             out.push(Item { danger: true, ..self.item(Cmd::EmptyBin) }.line());

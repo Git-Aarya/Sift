@@ -22,7 +22,6 @@ use crate::sys::fmt;
 use crate::sys::kind::{self, Kind};
 use crate::sys::list::{Entry, CLOUD_ONLY, PINNED, UNPINNED};
 use crate::sys::locks::{self, User};
-use crate::ui::theme::TAGS;
 use crate::ui::{glyph, Button};
 
 /// Formats an archive can be made in, as people know them.
@@ -736,7 +735,7 @@ impl App {
         if self.folders_or_here().is_empty() {
             return;
         }
-        let items = vec![Item::heading("Folder colour"), Item { swatches: Some((vec![false; TAGS.len() + 1], Rc::new(|app, c| app.color_folders(c)))), ..Default::default() }];
+        let items = vec![Item::heading("Folder colour"), super::menu::folder_colors()];
         self.menu_by_cursor(items);
     }
 

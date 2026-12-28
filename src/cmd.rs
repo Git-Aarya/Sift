@@ -118,6 +118,7 @@ commands! {
     Pin, "Pin to sidebar", g::PIN, "Ctrl+Shift+P", "quick access favourite favorite bookmark";
     Unpin, "Unpin from sidebar", g::UNPIN, "", "quick access favourite favorite";
     TagMenu, "Tag\u{2026}", g::TAG, "Ctrl+J", "label colour color";
+    TagNames, "Name the tags\u{2026}", g::TAG, "", "label colour color rename";
     FolderColor, "Folder colour\u{2026}", g::PALETTE, "", "color icon customize";
     Note, "Note\u{2026}", g::NOTE, "Ctrl+Shift+J", "write comment to-do todo list markdown remember";
     Shelve, "Add to shelf", g::SHELF, "Ctrl+B", "collect stash basket";
