@@ -16,7 +16,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 # Tables keep the order of their columns.
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 schannel = "0.1.31"
-flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 windows-core = "0.62.2"
 windows-future = "0.3.2"
 connect = { path = "crates/connect" }
@@ -169,15 +169,13 @@ strip = true
 [profile.release.package]
 archive.opt-level = 3
 convert.opt-level = 3
-crc32fast.opt-level = 3
 diff.opt-level = 3
 flate2.opt-level = 3
 gfx.opt-level = 3
 git.opt-level = 3
 index.opt-level = 3
 memchr.opt-level = 3
-miniz_oxide.opt-level = 3
-simd-adler32.opt-level = 3
 syntax.opt-level = 3
+zlib-rs.opt-level = 3
 # Split up and lightly optimised, for the same reason as in dev builds.
 windows = { opt-level = 1, codegen-units = 16 }
