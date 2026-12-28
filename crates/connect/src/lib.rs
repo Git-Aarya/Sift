@@ -190,6 +190,13 @@ pub enum Service {
     Rclone,
 }
 
+impl Service {
+    /// Lists attachments and not files that someone put there.
+    pub fn is_mail(self) -> bool {
+        matches!(self, Service::Gmail | Service::Outlook | Service::Imap)
+    }
+}
+
 /// A saved connection. This is stored in the settings file, so it never holds a secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
