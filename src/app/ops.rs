@@ -1,26 +1,784 @@
-//! Everything that changes files, and the clipboard.
+//! Everything that changes files, opens them, or goes through the clipboard.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use gfx::FxSet;
+
+use super::jobs::{name_of, things};
+use super::place::Place;
+use super::remote::Inner;
+use super::run::path_key;
+use super::undo::Change;
 use super::{App, Focus};
+use crate::cmd::Cmd;
+use crate::helper::{Ask, Classic, Outcome, Role, Tell};
+use crate::sys::data::{self, Data};
+use crate::sys::kind::Kind;
+use crate::sys::{list, reg};
+use crate::ui::glyph;
+
+/// Text files larger than this aren't put on the clipboard whole.
+const MOST_TEXT: u64 = 8 << 20;
 
 impl App {
-    pub fn copy_text(&mut self, _s: &str) {}
+    // The clipboard
+
+    pub fn set_clip(&mut self, d: Data) -> bool {
+        self.inner_clip = None;
+        if self.headless {
+            self.fake_clip = d;
+            return true;
+        }
+        let ok = data::set(&d);
+        self.clip_seen = data::sequence();
+        if !ok {
+            self.warn("Another program is using the clipboard. Try again in a moment.");
+        }
+        ok
+    }
+    pub fn clip(&self) -> Data {
+        if self.headless {
+            self.fake_clip.clone()
+        } else {
+            data::get()
+        }
+    }
+    pub fn copy_text(&mut self, s: &str) {
+        self.set_clip(Data::Text(s.into()));
+    }
+    /// Copies text and says so, for menus where nothing else shows that it worked.
+    pub fn copy_said(&mut self, s: &str, what: &str) {
+        if self.set_clip(Data::Text(s.into())) {
+            self.toast(glyph::COPY, format!("Copied {what}"));
+        }
+    }
     pub fn clip_text(&self) -> Option<String> {
-        None
+        if self.headless {
+            return match &self.fake_clip {
+                Data::Text(s) => Some(s.clone()),
+                Data::Files { paths, .. } => Some(paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\r\n")),
+                _ => None,
+            };
+        }
+        data::text()
     }
     pub fn can_paste(&self) -> bool {
-        false
+        if self.headless {
+            self.fake_clip != Data::Nothing
+        } else {
+            data::has_something()
+        }
     }
-    pub fn undo_label(&self) -> Option<String> {
-        None
+    /// Another program copied something, so nothing here is waiting to be moved any more.
+    pub fn clipboard_changed(&mut self) {
+        if data::sequence() != self.clip_seen {
+            self.cut.clear();
+            self.inner_clip = None;
+        }
     }
-    pub fn make_file(&mut self, _name: &str) {}
-    pub fn open_files(&mut self, _positions: Vec<usize>) {}
-    pub fn run_program(&mut self, _text: &str, _dir: Option<PathBuf>) {}
-    pub fn copy_contents(&mut self) {}
-    pub fn finish_rename(&mut self, _save: bool) {
-        self.rename = None;
-        self.focus = Focus::Files;
+
+    pub fn cut_or_copy(&mut self, cut: bool) {
+        let p = self.here();
+        if p.picked.count == 0 {
+            return;
+        }
+        if !p.on_disk() {
+            if p.place == Place::Bin {
+                return self.warn("Restore these first.");
+            }
+            // The real thing is inside an archive or online. Other programs get the names.
+            let names: Vec<String> = p.chosen().into_iter().map(|c| p.list.name(p.row(c)).into_owned()).collect();
+            let inner = Inner::of(p);
+            let n = names.len();
+            if self.set_clip(Data::Text(names.join("\r\n"))) {
+                self.inner_clip = inner;
+                self.toast(glyph::COPY, format!("Copied {}. Paste it in any folder.", crate::sys::fmt::plural(n as u64, "item", "items")));
+            }
+            return;
+        }
+        let paths = p.chosen_paths();
+        let marks: FxSet<PathBuf> = if cut { paths.iter().cloned().collect() } else { FxSet::default() };
+        if self.set_clip(Data::Files { paths, cut }) {
+            self.cut = marks;
+        }
+    }
+
+    pub fn paste(&mut self) {
+        match self.here().place.clone() {
+            Place::Folder(p) => self.paste_into(p),
+            Place::Archive { file, inner } => {
+                if let Data::Files { paths, .. } = self.clip() {
+                    self.add_to_zip(file, inner, paths);
+                } else {
+                    self.warn("Only files can be added to an archive.");
+                }
+            }
+            Place::Cloud { .. } if self.here().caps.upload => {
+                if let Data::Files { paths, .. } = self.clip() {
+                    self.upload(paths);
+                }
+            }
+            _ => self.warn("This isn't a folder things can be put in."),
+        }
+    }
+
+    pub fn paste_into(&mut self, to: PathBuf) {
+        if let Some(inner) = self.inner_clip.clone() {
+            return self.bring_out(inner, to);
+        }
+        match self.clip() {
+            Data::Nothing => self.toast(glyph::PASTE, "There is nothing to paste"),
+            Data::Files { paths, cut } => {
+                if cut {
+                    self.cut.clear();
+                    // What was moved can't be moved again.
+                    self.set_clip(Data::Nothing);
+                }
+                self.transfer(paths, to, cut);
+            }
+            other => self.save_data(other, to),
+        }
+    }
+
+    /// Makes files out of pasted or dropped text, pictures and links.
+    pub fn save_data(&mut self, d: Data, to: PathBuf) {
+        let loose = matches!(d, Data::Loose(_) | Data::Link { .. });
+        self.work.run(
+            move || data::save(d, &to),
+            move |app, r| match r {
+                Ok(made) if !made.is_empty() => {
+                    app.want_paths(&made);
+                    // Something with a made-up name should get a better one.
+                    let pane = app.here_mut();
+                    if !loose && !pane.want.is_empty() {
+                        pane.want_rename = true;
+                    }
+                    app.did(format!("pasting {}", things(&made)), Change::New(made));
+                }
+                Ok(_) => app.toast(glyph::PASTE, "There is nothing to paste"),
+                Err(e) => app.warn(fileops::Error::from(e).to_string()),
+            },
+        );
+    }
+
+    /// Shortcuts to the files on the clipboard.
+    pub fn paste_links(&mut self) {
+        let (Data::Files { paths, .. }, Some(to)) = (self.clip(), self.here().place.folder().map(Path::to_path_buf)) else {
+            return self.toast(glyph::LINK, "Copy some files first");
+        };
+        self.make_links(paths, to);
+    }
+    pub fn make_links(&mut self, paths: Vec<PathBuf>, to: PathBuf) {
+        for p in paths {
+            let at = fileops::free_name(&to.join(format!("{}.lnk", name_of(&p).trim_end_matches(['\\', ':']))));
+            let made = at.clone();
+            self.shell(Ask::Link { target: p, at }, move |app, o| {
+                if o.failed.is_empty() {
+                    app.want_paths(std::slice::from_ref(&made));
+                    app.did("creating a shortcut", Change::New(vec![made]));
+                } else {
+                    app.say_failures("The shortcut couldn't be created", &o);
+                }
+            });
+        }
+    }
+
+    // Copying and moving
+
+    pub fn transfer(&mut self, mut from: Vec<PathBuf>, to: PathBuf, moving: bool) {
+        let key = path_key(&to);
+        if moving {
+            from.retain(|p| p.parent().is_none_or(|d| path_key(d) != key));
+        }
+        if from.is_empty() {
+            return;
+        }
+        let what = things(&from);
+        let title = format!("{} {what} to {}", if moving { "Moving" } else { "Copying" }, self.names().title(&Place::Folder(to.clone())));
+        let done = format!("{} {what}", if moving { "moving" } else { "copying" });
+        let pairs: Vec<(PathBuf, PathBuf)> = from.iter().filter_map(|f| Some((f.clone(), to.join(f.file_name()?)))).collect();
+        let dirs: Vec<PathBuf> = from.iter().filter_map(|f| f.parent().map(Path::to_path_buf)).collect();
+        let dest = to.clone();
+        let (ask, ch) = if moving { (Ask::Move { from, to }, glyph::MOVE) } else { (Ask::Copy { from, to }, glyph::COPY) };
+        let id = self.start(title, ch, ask, move |app, o| {
+            if moving {
+                app.touch(&dirs);
+            }
+            app.transferred(done, moving, dest, o);
+        });
+        self.job_classic(id, if moving { Classic::Move } else { Classic::Copy }, pairs);
+    }
+
+    fn transferred(&mut self, what: String, moving: bool, to: PathBuf, o: Outcome) {
+        self.say_failures(if moving { "Some files couldn't be moved" } else { "Some files couldn't be copied" }, &o);
+        let made: Vec<PathBuf> = o.done.iter().map(|d| d.1.clone()).collect();
+        self.want_paths(&made);
+        self.touch(std::slice::from_ref(&to));
+        let n = o.done.len() + o.merged.len();
+        // Where it can be seen, it doesn't need saying.
+        if n > 0 && !self.is_open(&to) {
+            let text = format!("{} to {}", capital(&what.replacen("moving", "moved", 1).replacen("copying", "copied", 1)), self.names().title(&Place::Folder(to.clone())));
+            let show = made.first().cloned().unwrap_or(to);
+            self.toast_with(if moving { glyph::MOVE } else { glyph::COPY }, text, "Show", move |app| app.reveal(&show));
+        }
+        let all: Vec<(PathBuf, PathBuf)> = o.done.into_iter().chain(o.merged).collect();
+        self.did(what, if moving { Change::Moved(all) } else { Change::New(all.into_iter().map(|p| p.1).collect()) });
+    }
+
+    /// Whether a folder is on screen right now.
+    pub fn is_open(&self, dir: &Path) -> bool {
+        let k = path_key(dir);
+        self.tabs[self.tab].panes.iter().any(|p| matches!(&p.place, Place::Folder(f) if path_key(f) == k))
+    }
+
+    /// Reads these folders again wherever they are open.
+    pub fn touch(&mut self, dirs: &[PathBuf]) {
+        let keys: FxSet<String> = dirs.iter().map(|d| path_key(d)).collect();
+        let now = self.ui.now;
+        for p in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+            let hit = match &p.place {
+                Place::Folder(f) => keys.contains(&path_key(f)),
+                Place::Bin | Place::Search { .. } | Place::Tag(_) | Place::Twins(_) => true,
+                _ => false,
+            };
+            if hit {
+                p.stale = Some(now);
+            }
+        }
+    }
+
+    pub fn duplicate(&mut self) {
+        let mut by_dir: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
+        for p in self.chosen_on_disk() {
+            if let Some(d) = p.parent() {
+                by_dir.entry(d.into()).or_default().push(p);
+            }
+        }
+        for (dir, files) in by_dir {
+            self.transfer(files, dir, false);
+        }
+    }
+
+    /// Copies or moves the selection to the folder on the other side.
+    pub fn to_other_side(&mut self, moving: bool) {
+        let t = &self.tabs[self.tab];
+        let Some(Place::Folder(to)) = t.panes.get(1 - t.active.min(1)).filter(|_| t.panes.len() > 1).map(|p| p.place.clone()) else {
+            return self.toast_with(glyph::SPLIT, "Open a folder on the other side first", "Split", |app| app.run(Cmd::Split));
+        };
+        match Inner::of(self.here()) {
+            Some(inner) => self.bring_out(inner, to),
+            None => {
+                let files = self.chosen_on_disk();
+                self.transfer(files, to, moving);
+            }
+        }
+    }
+
+    /// Selected files, as long as they are real ones.
+    pub fn chosen_on_disk(&self) -> Vec<PathBuf> {
+        let p = self.here();
+        if p.on_disk() {
+            p.chosen_paths()
+        } else {
+            Vec::new()
+        }
+    }
+
+    // Deleting
+
+    pub fn delete(&mut self, forever: bool) {
+        let p = self.here();
+        if p.place == Place::Bin {
+            return self.purge_chosen();
+        }
+        if !p.on_disk() {
+            return self.delete_remote();
+        }
+        let paths = p.chosen_paths();
+        if paths.is_empty() {
+            return;
+        }
+        if forever {
+            return self.ask_erase(paths, None);
+        }
+        if self.cfg.confirm_delete {
+            let n = things(&paths);
+            self.confirm("Move to the Recycle Bin?", &format!("{} will wait there until you empty it.", capital(&n)), "Delete", move |app| app.bin(paths.clone()));
+        } else {
+            self.bin(paths);
+        }
+    }
+
+    pub fn bin(&mut self, paths: Vec<PathBuf>) {
+        let what = things(&paths);
+        let dirs: Vec<PathBuf> = paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
+        self.start(format!("Deleting {what}"), glyph::DELETE, Ask::Bin(paths.clone()), move |app, mut o| {
+            app.touch(&dirs);
+            if !o.binned.is_empty() {
+                let n = if o.failed.is_empty() { what.clone() } else { crate::sys::fmt::plural(o.binned.len() as u64, "item", "items") };
+                app.toast_with(glyph::DELETE, format!("Deleted {n}"), "Undo", |app| app.undo());
+                app.did(format!("deleting {n}"), Change::Gone(std::mem::take(&mut o.binned)));
+            }
+            // Drives without a bin, and things too large for it.
+            let text = fileops::Error::NoBin.to_string();
+            let (no_bin, other): (Vec<_>, Vec<_>) = std::mem::take(&mut o.failed).into_iter().partition(|f| f.text == text);
+            if !no_bin.is_empty() {
+                app.ask_erase(no_bin.into_iter().map(|f| f.path).collect(), Some("The Recycle Bin can't take this, so it can only be deleted for good."));
+            }
+            let (denied, other): (Vec<_>, Vec<_>) = other.into_iter().partition(|f| f.denied);
+            if !denied.is_empty() {
+                let paths: Vec<PathBuf> = denied.into_iter().map(|f| f.path).collect();
+                app.as_admin(&format!("Windows didn't let you delete {}.", things(&paths)), Classic::Delete, paths.into_iter().map(|p| (p.clone(), p)).collect());
+            }
+            o.failed = other;
+            app.say_failures("Some files couldn't be deleted", &o);
+        });
+    }
+
+    /// Offers to try again with administrator rights.
+    fn as_admin(&mut self, text: &str, op: Classic, pairs: Vec<(PathBuf, PathBuf)>) {
+        let text = format!("{text} An administrator can.");
+        let d = super::dialog::Dialog::new("Permission needed", glyph::SHIELD, move |app| {
+            app.f_note(&text);
+            app.f_gap(4.0);
+        })
+        .ok("Continue as administrator", move |app| app.classic(op, pairs.clone()));
+        self.queue_dialog(d);
+    }
+
+    fn ask_erase(&mut self, paths: Vec<PathBuf>, why: Option<&str>) {
+        let n = things(&paths);
+        let text = format!("{}{} can't be brought back afterwards.", why.map(|w| format!("{w} ")).unwrap_or_default(), capital(&n));
+        self.confirm("Delete for good?", &text, "Delete for good", move |app| {
+            let dirs: Vec<PathBuf> = paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
+            app.start(format!("Deleting {n}"), glyph::DELETE, Ask::Erase(paths.clone()), move |app, o| {
+                app.touch(&dirs);
+                app.say_failures("Some files couldn't be deleted", &o);
+            });
+        });
+    }
+
+    // New things
+
+    /// Creates a folder in a pane's folder and starts naming it.
+    pub fn make_folder(&mut self, then: impl FnOnce(&mut App, PathBuf) + Send + 'static) {
+        let p = self.here();
+        let id = p.id;
+        let Place::Folder(dir) = p.place.clone() else {
+            return if p.caps.make_dir { self.make_remote_folder() } else { self.warn("New folders can't be made here.") };
+        };
+        self.work.run(
+            move || {
+                let p = fileops::free_name(&dir.join("New folder"));
+                std::fs::create_dir(&p).map(|_| p).map_err(|e| (fileops::Error::from(e), dir))
+            },
+            move |app, r| match r {
+                Ok(p) => {
+                    app.want_paths(std::slice::from_ref(&p));
+                    if let Some(pane) = app.pane_by_id(id) {
+                        pane.want_rename = true;
+                    }
+                    app.did("creating a folder", Change::New(vec![p.clone()]));
+                    then(app, p);
+                }
+                Err((fileops::Error::Denied, dir)) => {
+                    let p = fileops::free_name(&dir.join("New folder"));
+                    app.as_admin("Windows doesn't let you create folders here.", Classic::NewFolder, vec![(p.clone(), p)]);
+                }
+                Err((e, _)) => app.warn(e.to_string()),
+            },
+        );
+    }
+
+    /// Puts the selection into a new folder.
+    pub fn folder_from(&mut self) {
+        let files = self.chosen_on_disk();
+        if files.is_empty() {
+            return self.run(Cmd::NewFolder);
+        }
+        self.make_folder(move |app, to| {
+            // Undone in one go: the files go back, and then the folder.
+            app.transfer(files, to, true);
+        });
+    }
+
+    pub fn make_file(&mut self, name: &str) {
+        let Place::Folder(dir) = self.here().place.clone() else { return self.warn("New files can't be made here.") };
+        let id = self.here().id;
+        let name = name.to_string();
+        self.work.run(
+            move || {
+                let p = fileops::free_name(&dir.join(&name));
+                // Word and PowerPoint start from an empty file. Excel wants a real workbook.
+                let body = if name.ends_with(".xlsx") { convert::blank_workbook() } else { Vec::new() };
+                std::fs::write(&p, body).map(|_| p).map_err(fileops::Error::from)
+            },
+            move |app, r| match r {
+                Ok(p) => {
+                    app.want_paths(std::slice::from_ref(&p));
+                    if let Some(pane) = app.pane_by_id(id) {
+                        pane.want_rename = true;
+                    }
+                    app.did("creating a file", Change::New(vec![p]));
+                }
+                Err(e) => app.warn(e.to_string()),
+            },
+        );
+    }
+
+    // Names
+
+    pub fn finish_rename(&mut self, save: bool) {
+        let Some(r) = self.rename.take() else { return };
+        if self.focus == Focus::Rename {
+            self.focus = Focus::Files;
+        }
+        // Windows drops these from the end without saying so.
+        let new = r.field.text.trim_end_matches([' ', '.']).trim_start().to_string();
+        let Some(p) = self.pane_by_id(r.pane) else { return };
+        if !save || r.row >= p.list.len() || p.list.name(r.row) == new.as_str() || new.is_empty() {
+            return;
+        }
+        if let Some(problem) = r.problem {
+            return self.warn(problem);
+        }
+        if !p.on_disk() {
+            return self.rename_remote(r.pane, r.row, new);
+        }
+        let from = p.list.path(r.row);
+        let to = from.with_file_name(&new);
+        // The new name shows at once, and the folder is read again when it is done.
+        p.list.rename(r.row, &new);
+        let id = r.pane;
+        self.rename_paths(vec![(from, to)], Some(id));
+    }
+
+    pub fn rename_paths(&mut self, pairs: Vec<(PathBuf, PathBuf)>, pane: Option<u32>) {
+        let olds: Vec<PathBuf> = pairs.iter().map(|p| p.0.clone()).collect();
+        let what = format!("renaming {}", things(&olds));
+        self.work.run(
+            move || fileops::rename_all(&pairs).map_err(|e| e.1).map(|_| pairs.clone()).map_err(|e| (e, pairs)),
+            move |app, r| match r {
+                Ok(pairs) => {
+                    let new: Vec<PathBuf> = pairs.iter().map(|p| p.1.clone()).collect();
+                    app.want_paths(&new);
+                    app.did(what, Change::Renamed(pairs));
+                }
+                Err((e, pairs)) => {
+                    if let Some(id) = pane {
+                        app.reload(id);
+                    }
+                    if e == fileops::Error::Denied {
+                        app.as_admin("Windows didn't let you change this name.", Classic::Rename, pairs);
+                    } else {
+                        let busy = e == fileops::Error::InUse;
+                        let paths: Vec<PathBuf> = pairs.into_iter().map(|p| p.0).collect();
+                        if busy {
+                            app.toast_with(glyph::LOCK, e.to_string(), "What is it?", move |app| app.who_uses(paths.clone()));
+                        } else {
+                            app.warn(e.to_string());
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    // Opening
+
+    pub fn open_files(&mut self, positions: Vec<usize>) {
+        if positions.is_empty() {
+            return;
+        }
+        let p = self.here();
+        if p.place == Place::Bin {
+            return self.toast_with(glyph::UNDO, "Restore it first, then it can be opened", "Restore", |app| app.run(Cmd::Restore));
+        }
+        if !p.on_disk() {
+            if let Some(inner) = Inner::at(p, &positions) {
+                self.open_inner(inner);
+            }
+            return;
+        }
+        let one = positions.len() == 1;
+        let mut plain = Vec::new();
+        let mut links = Vec::new();
+        for pos in positions {
+            let (path, e) = (p.path(pos), p.entry(pos));
+            match e.kind {
+                Kind::Archive if one && can_browse(&path) => return self.go(Place::Archive { file: path, inner: String::new() }),
+                Kind::Shortcut if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) => links.push(path),
+                _ => plain.push(path),
+            }
+        }
+        // A shortcut to a folder should open here, and not in another window.
+        for l in links {
+            let link = l.clone();
+            self.work.run(
+                move || crate::sys::lnk::target(&l).filter(|t| t.is_dir()),
+                move |app, dir| match dir {
+                    Some(d) => app.go(Place::Folder(d)),
+                    None => app.open_paths(vec![link]),
+                },
+            );
+        }
+        self.open_paths(plain);
+    }
+
+    /// Opens files in the programs Windows has for them.
+    pub fn open_paths(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if paths.len() > 12 {
+            let n = paths.len();
+            return self.confirm(&format!("Open {n} files?"), "Each one opens in its own window, which can take a while.", "Open them all", move |app| app.open_now(paths.clone()));
+        }
+        self.open_now(paths);
+    }
+    fn open_now(&mut self, paths: Vec<PathBuf>) {
+        for p in &paths {
+            self.cfg.opened(p);
+        }
+        self.save_at = Some(self.ui.now + 2.0);
+        self.shell(Ask::Open { paths, verb: String::new(), args: String::new(), dir: None }, |app, o| app.say_failures("Some files couldn't be opened", &o));
+    }
+
+    /// A program with something to pass to it, as typed in the address bar.
+    pub fn run_program(&mut self, text: &str, dir: Option<PathBuf>) {
+        let (program, args) = split_command(text);
+        let name = program.to_string();
+        self.launch(program, args, dir, move |app, o| {
+            if !o.failed.is_empty() {
+                app.warn(format!("\u{201c}{name}\u{201d} isn't a folder or a program that can be found."));
+            }
+        });
+    }
+    pub fn launch(&mut self, program: &str, args: &str, dir: Option<PathBuf>, done: impl FnOnce(&mut App, Outcome) + 'static) {
+        self.shell(Ask::Open { paths: vec![program.into()], verb: String::new(), args: args.into(), dir }, done);
+    }
+
+    pub fn open_admin(&mut self) {
+        let paths = self.chosen_on_disk();
+        self.shell(Ask::Open { paths, verb: "runas".into(), args: String::new(), dir: None }, |app, o| app.say_failures("That didn't start", &o));
+    }
+
+    /// A menu with the programs that can open the selected file.
+    pub fn open_with(&mut self) {
+        let paths = self.chosen_on_disk();
+        let Some(first) = paths.first().cloned() else { return };
+        self.ask(Role::Shell, Ask::Handlers(first.clone()), move |app, tell, _| {
+            let list = match tell {
+                Tell::Handlers(l) => l,
+                _ => Vec::new(),
+            };
+            let mut items = vec![super::menu::Item::heading("Open with")];
+            for h in list {
+                let (id, files) = (h.id, paths.clone());
+                items.push(super::menu::Item::new(h.name, glyph::APPS, move |app| app.shell(Ask::OpenBy { paths: files.clone(), handler: id.clone() }, |app, o| app.say_failures("That program couldn't open it", &o))));
+            }
+            let f = first.clone();
+            let other = super::menu::Item::new("Choose another app\u{2026}", glyph::OPEN_WITH, move |app| app.shell(Ask::OpenWith(f.clone()), |app, o| app.say_failures("That didn't work", &o)));
+            items.push(if items.len() > 1 { other.line() } else { other });
+            app.menu_by_cursor(items);
+            false
+        });
+    }
+
+    pub fn edit_file(&mut self) {
+        let mut paths = self.chosen_on_disk();
+        if paths.is_empty() {
+            paths = self.here().place.folder().map(Path::to_path_buf).into_iter().collect();
+        }
+        if paths.is_empty() {
+            return;
+        }
+        let (program, code) = editor(&self.cfg.editor);
+        if !code && paths[0].is_dir() {
+            return self.warn("Notepad can't open folders. Choose another editor in Settings.");
+        }
+        let args = paths.iter().map(|p| format!("\"{}\"", p.to_string_lossy())).collect::<Vec<_>>().join(" ");
+        self.launch(&program, &args, None, |app, o| {
+            if !o.failed.is_empty() {
+                app.warn("The editor didn't start. You can choose another one in Settings.");
+            }
+        });
+    }
+
+    pub fn terminal(&mut self) {
+        let Some(dir) = self.folders_or_here().into_iter().next() else { return };
+        let (program, args) = terminal(&self.cfg.terminal, &dir);
+        self.launch(&program, &args, Some(dir), |app, o| {
+            if !o.failed.is_empty() {
+                app.warn("The terminal didn't start. You can choose another one in Settings.");
+            }
+        });
+    }
+
+    pub fn in_explorer(&mut self) {
+        let p = self.here();
+        let args = match (p.on_disk().then(|| p.chosen_paths()).unwrap_or_default().first(), p.place.folder()) {
+            (Some(f), _) => format!("/select,\"{}\"", f.to_string_lossy()),
+            (None, Some(d)) => format!("\"{}\"", d.to_string_lossy()),
+            _ => String::new(),
+        };
+        self.launch("explorer.exe", &args, None, |_, _| {});
+    }
+
+    pub fn properties(&mut self) {
+        let paths = self.paths_or_here();
+        if !paths.is_empty() {
+            self.shell(Ask::Properties(paths), |app, o| app.say_failures("Windows couldn't show the properties", &o));
+        }
+    }
+
+    /// The menu Windows would show, with everything other programs have added to it.
+    pub fn windows_menu(&mut self) {
+        let paths = self.paths_or_here();
+        if paths.is_empty() {
+            return;
+        }
+        let at = self.ui.mouse.unwrap_or((60.0, 60.0));
+        self.acts.push(super::Act::WindowsMenu { paths, at });
+    }
+    /// Called by the window, which knows where that is on the screen.
+    pub fn windows_menu_at(&mut self, paths: Vec<PathBuf>, x: i32, y: i32, more: bool) {
+        self.ask(Role::Shell, Ask::Menu { paths, x, y, more }, |app, tell, _| {
+            match tell {
+                Tell::Verb(v) => match v.as_str() {
+                    "rename" => app.run(Cmd::Rename),
+                    "cut" => app.run(Cmd::Cut),
+                    "copy" => app.run(Cmd::Copy),
+                    "paste" => app.run(Cmd::Paste),
+                    "delete" => app.run(Cmd::Delete),
+                    _ => {}
+                },
+                Tell::Done(o) => app.say_failures("That didn't work", &o),
+                _ => {}
+            }
+            false
+        });
+        if let Some(pid) = self.helper_pid(Role::Shell) {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid);
+            }
+        }
+    }
+
+    pub fn copy_contents(&mut self) {
+        let paths = self.chosen_on_disk();
+        self.work.run(
+            move || {
+                let mut out = Vec::new();
+                for p in &paths {
+                    if list::stat(p).map(|m| m.size).unwrap_or(0) > MOST_TEXT {
+                        return Err(format!("\u{201c}{}\u{201d} is too large to copy whole.", name_of(p)));
+                    }
+                    let b = std::fs::read(p).map_err(|e| fileops::Error::from(e).to_string())?;
+                    out.push(convert::decode_text(&b));
+                }
+                Ok(out.join("\r\n"))
+            },
+            |app, r| match r {
+                Ok(s) => app.copy_said(&s, "the text"),
+                Err(e) => app.warn(e),
+            },
+        );
+    }
+}
+
+/// Archives that open like folders.
+pub fn can_browse(p: &Path) -> bool {
+    archive::is_archive(p)
+}
+
+/// A command as people type it, as the program and what to pass to it. A program with spaces in
+/// its path is in quotes, or ends at ".exe".
+fn split_command(text: &str) -> (&str, &str) {
+    let t = text.trim();
+    if let Some((p, rest)) = t.strip_prefix('"').and_then(|r| r.split_once('"')) {
+        return (p, rest.trim());
+    }
+    match t.to_ascii_lowercase().find(".exe ") {
+        Some(i) => (&t[..i + 4], t[i + 4..].trim()),
+        None => t.split_once(' ').map(|(p, a)| (p, a.trim())).unwrap_or((t, "")),
+    }
+}
+
+pub fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+/// The editor to use, and whether it can open folders.
+pub fn editor(chosen: &str) -> (String, bool) {
+    let c = chosen.trim();
+    if !c.is_empty() {
+        return (c.into(), !c.to_lowercase().contains("notepad"));
+    }
+    let known = |root: &str, rest: &str| std::env::var(root).ok().map(|r| format!("{r}\\{rest}")).filter(|p| Path::new(p).exists());
+    let code = known("LOCALAPPDATA", "Programs\\Microsoft VS Code\\Code.exe").or_else(|| known("ProgramFiles", "Microsoft VS Code\\Code.exe")).or_else(|| known("LOCALAPPDATA", "Programs\\cursor\\Cursor.exe"));
+    let plus = known("ProgramFiles", "Notepad++\\notepad++.exe").or_else(|| known("ProgramFiles", "Sublime Text\\sublime_text.exe"));
+    match (code, plus) {
+        (Some(c), _) => (c, true),
+        (None, Some(p)) => (p, false),
+        _ => ("notepad.exe".into(), false),
+    }
+}
+
+/// The terminal to use, and what to pass to it so that it starts in `dir`.
+pub fn terminal(chosen: &str, dir: &Path) -> (String, String) {
+    let d = dir.to_string_lossy();
+    let c = chosen.trim();
+    if d.to_ascii_lowercase().starts_with("\\\\wsl") {
+        // "\\wsl.localhost\Ubuntu\home\me": the second part is the name of the system.
+        let mut parts = d.trim_start_matches('\\').splitn(3, '\\').skip(1);
+        let name = parts.next().unwrap_or_default().to_string();
+        let path = format!("/{}", parts.next().unwrap_or_default().replace('\\', "/"));
+        return ("wsl.exe".into(), format!("-d {name} --cd \"{path}\""));
+    }
+    // A backslash at the end would swallow the quote.
+    let quoted = format!("\"{d}{}\"", if d.ends_with('\\') { "." } else { "" });
+    if !c.is_empty() {
+        let (program, args) = split_command(c);
+        return (program.into(), args.replace("\"{dir}\"", "{dir}").replace("{dir}", &quoted));
+    }
+    let wt = std::env::var("LOCALAPPDATA").map(|l| format!("{l}\\Microsoft\\WindowsApps\\wt.exe")).unwrap_or_default();
+    if std::fs::symlink_metadata(&wt).is_ok() {
+        return (wt, format!("-d {quoted}"));
+    }
+    let shell = reg::text(reg::HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\pwsh.exe", "").unwrap_or_else(|| "powershell.exe".into());
+    (shell, "-NoExit".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminals_start_in_the_right_place() {
+        let (p, a) = terminal("", Path::new("\\\\wsl.localhost\\Ubuntu\\home\\me\\x y"));
+        assert_eq!((p.as_str(), a.as_str()), ("wsl.exe", "-d Ubuntu --cd \"/home/me/x y\""));
+        let (p, a) = terminal("alacritty --working-directory {dir}", Path::new("C:\\a b"));
+        assert_eq!((p.as_str(), a.as_str()), ("alacritty", "--working-directory \"C:\\a b\""));
+        assert_eq!(terminal("\"C:\\My Apps\\t.exe\" -d \"{dir}\"", Path::new("C:\\")), ("C:\\My Apps\\t.exe".into(), "-d \"C:\\.\"".into()));
+        assert_eq!(terminal("cmd.exe", Path::new("C:\\")).0, "cmd.exe");
+    }
+
+    #[test]
+    fn commands_are_split_after_the_program() {
+        assert_eq!(split_command("notepad  a b.txt"), ("notepad", "a b.txt"));
+        assert_eq!(split_command("\"C:\\a b\\c.exe\" /x"), ("C:\\a b\\c.exe", "/x"));
+        assert_eq!(split_command("C:\\Program Files\\x.exe /q"), ("C:\\Program Files\\x.exe", "/q"));
+        assert_eq!(split_command(" calc "), ("calc", ""));
+    }
+
+    #[test]
+    fn capitals() {
+        assert_eq!(capital("3 items"), "3 items");
+        assert_eq!(capital("élan"), "Élan");
     }
 }
