@@ -31,7 +31,11 @@ pub mod place;
 pub mod remote;
 mod repo;
 pub mod run;
+pub mod keeper;
+#[cfg(test)]
+pub mod stage;
 pub mod renaming;
+pub mod tidying;
 mod scripts;
 pub mod search;
 pub mod settings;
@@ -159,7 +163,7 @@ pub enum Grab {
     Text(Wid),
     Slide(u16),
     /// A row of a list that is put in order.
-    Order { list: u16, row: usize },
+    Order { list: u16, row: usize, at: f32, moved: bool },
     /// Marks text in what is looked at, or moves a picture. From where, and where the picture was.
     Look { at: (f32, f32), pan: (f32, f32) },
     Zoom,
@@ -255,6 +259,9 @@ pub struct App {
     pub shelf: shelf::Shelf,
     /// The dialog for many new names, while it is open.
     pub renaming: Option<Box<renaming::Batch>>,
+    /// The same for tidying up, and what does that by itself.
+    tidying: Option<Box<tidying::Tidying>>,
+    pub keeper: keeper::Keeper,
     /// Open connections to accounts, and what their folders looked like.
     clouds: FxMap<String, Arc<dyn Provider>>,
     seen: Vec<(String, Vec<Item>, Caps)>,
@@ -357,6 +364,8 @@ impl App {
             notes: Default::default(),
             shelf: Default::default(),
             renaming: None,
+            tidying: None,
+            keeper: Default::default(),
             redo: Vec::new(),
             clouds: FxMap::default(),
             seen: Vec::new(),
@@ -388,6 +397,9 @@ impl App {
         app.restyle();
         app.look_around();
         app.look_at_shelf();
+        if !headless {
+            app.keeper.again(2.4);
+        }
         app
     }
 
@@ -524,6 +536,9 @@ impl App {
         if self.save_at.is_some_and(|s| s <= now) {
             self.save();
         }
+        if self.keeper.next.is_some_and(|t| t <= now) {
+            self.keep_tidy();
+        }
         if self.index.next.is_some_and(|t| t <= now) {
             self.index.next = None;
             self.update_index();
@@ -574,7 +589,10 @@ impl App {
         if self.gone || self.headless && std::env::var_os("SIFT_HOME").is_none() {
             return;
         }
-        self.remember_tabs();
+        // Before there is a window, there are no tabs either.
+        if !self.tabs.is_empty() {
+            self.remember_tabs();
+        }
         if self.cfg.save(&Config::file()).is_ok() {
             self.acts.push(Act::Saved);
         }
@@ -590,6 +608,7 @@ impl App {
         self.restyle();
         self.look_around();
         self.look_at_shelf();
+        self.keeper.again(now);
         self.index.next = Some(now + 5.0);
     }
 
@@ -606,7 +625,30 @@ impl App {
     /// When something is due next, on the app's own clock.
     pub fn next_due(&self) -> Option<f64> {
         let panes = self.tabs.iter().flat_map(Tab::lists).filter_map(|p| p.stale);
-        panes.chain(self.ui.wake).chain(self.save_at).chain(self.rest_at).chain(self.index.next).chain(self.look.next_due()).min_by(f64::total_cmp)
+        panes.chain(self.ui.wake).chain(self.save_at).chain(self.rest_at).chain(self.index.next).chain(self.keeper.next).chain(self.look.next_due()).min_by(f64::total_cmp)
+    }
+
+    /// Goes on with what is due while the window can't be seen.
+    pub fn unseen(&mut self, now: f64) {
+        self.ui.now = now;
+        // Nothing moves on a screen that isn't there. Drawing again starts these anew.
+        (self.ui.moving, self.ui.wake) = (false, None);
+        self.tick(now);
+    }
+
+    /// The same before there is a window at all. Returns when to come back.
+    pub fn wait_unseen(&mut self, now: f64) -> Option<f64> {
+        self.ui.now = now;
+        while let Some(f) = self.work.next() {
+            f(self);
+        }
+        if self.save_at.is_some_and(|s| s <= now) {
+            self.save();
+        }
+        if self.keeper.next.is_some_and(|t| t <= now) {
+            self.keep_tidy();
+        }
+        [self.save_at, self.keeper.next, self.rest_helpers(now)].into_iter().flatten().min_by(f64::total_cmp)
     }
 
     /// Describes one frame. `scale` is the monitor's.
