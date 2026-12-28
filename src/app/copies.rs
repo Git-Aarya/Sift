@@ -60,7 +60,7 @@ fn worked_on(dir: &Path) -> Vec<PathBuf> {
             let Ok(m) = e.metadata() else { continue };
             if m.is_dir() {
                 stack.push(e.path());
-            } else if m.len() > 0 && (m.last_write_time() > since || m.creation_time() > since) && !is_clutter(&e.file_name()) {
+            } else if (m.last_write_time() > since || m.creation_time() > since) && !is_clutter(&e.file_name()) {
                 out.push(e.path());
             }
         }
@@ -108,7 +108,10 @@ fn clear(all: &Path, kept: &Path) {
         // All of them have to be tried, also after one that couldn't be moved.
         if worked_on(&dir).iter().filter(|f| !keep(f, kept)).count() == 0 {
             remove(&dir);
-            remove(&seal_of(&dir));
+            // A program that still has one of them open may save it later.
+            if matches!(dir.try_exists(), Ok(false)) {
+                remove(&seal_of(&dir));
+            }
         }
     }
     let _ = std::fs::remove_dir(all);
@@ -174,6 +177,34 @@ impl App {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn late_save() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let s = super::super::stage::Stage::new("late-save", &["open/1/report.txt"]);
+        let (all, kept) = (s.1.join("open"), s.1.join("kept"));
+        let path = all.join("1/report.txt");
+        seal(&all.join("1"));
+        let open = std::fs::File::options().read(true).share_mode(1).open(&path).unwrap();
+        clear(&all, &kept);
+        assert!(path.exists());
+        drop(open);
+        std::thread::sleep(Duration::from_millis(40));
+        std::fs::write(all.join("1/new.txt"), "saved later").unwrap();
+        clear(&all, &kept);
+        assert_eq!(std::fs::read_to_string(kept.join("new.txt")).as_deref().ok(), Some("saved later"));
+    }
+
+    #[test]
+    fn empty_save() {
+        let s = super::super::stage::Stage::new("empty-save", &["open/1/original"]);
+        let (all, kept) = (s.1.join("open"), s.1.join("kept"));
+        seal(&all.join("1"));
+        std::thread::sleep(Duration::from_millis(40));
+        std::fs::write(all.join("1/empty.txt"), "").unwrap();
+        clear(&all, &kept);
+        assert!(kept.join("empty.txt").is_file());
+    }
 
     #[test]
     fn copies_somebody_worked_on_are_kept() {
