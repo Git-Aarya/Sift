@@ -46,6 +46,7 @@ version = "1.0.0"
 dependencies = [
  "archive",
  "flate2",
+ "serde",
  "serde_json",
  "syntax",
  "windows",
@@ -315,6 +316,9 @@ dependencies = [
 [[package]]
 name = "syntax"
 version = "1.0.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "tidy"
@@ -322,6 +326,7 @@ version = "1.0.0"
 dependencies = [
  "regex-lite",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

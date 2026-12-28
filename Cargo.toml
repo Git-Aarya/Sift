@@ -28,9 +28,11 @@ git = { path = "crates/git" }
 diff = { path = "crates/diff" }
 index = { path = "crates/index" }
 integrate = { path = "crates/integrate" }
+note = { path = "crates/note" }
 rename = { path = "crates/rename" }
 share = { path = "crates/share" }
 syntax = { path = "crates/syntax" }
+tidy = { path = "crates/tidy" }
 
 [workspace.dependencies.windows]
 version = "0.62.2"
