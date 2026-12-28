@@ -23,6 +23,7 @@ mod markup;
 mod media;
 mod office;
 mod pdf;
+mod peek;
 mod programs;
 mod routes;
 mod sheet;
@@ -34,6 +35,7 @@ mod tests;
 
 pub use data::decode_text;
 pub use images::{look, Look};
+pub use peek::{peek, How, Peek, Said, Sheet, Text};
 pub use words::words;
 use routes::{Engine, Step};
 

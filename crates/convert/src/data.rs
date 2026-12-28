@@ -101,7 +101,7 @@ fn read(src: &Path, from: &str, c: &Control) -> Result<Vec<(String, Table)>> {
             let rows = text(src)?.lines().filter(|l| !l.trim().is_empty()).map(json).collect::<Result<Vec<_>>>()?;
             flatten(&Value::Array(rows))
         }
-        _ => cards(&text(src)?, from == "vcf"),
+        _ => cells(&text(src)?, from == "vcf"),
     };
     if t.iter().all(|r| r.iter().all(String::is_empty)) {
         return Err(Error::Unreadable("There's nothing in this file.".into()));
@@ -159,6 +159,11 @@ fn cell(s: String) -> Vec<Span> {
         out.push(Span { text: l.into(), ..Default::default() });
     }
     out
+}
+
+/// The cells of a table that is written as text.
+pub fn separated(s: &str, tabs: bool) -> Table {
+    csv(s, if tabs { '\t' } else { separator(s) })
 }
 
 /// What separates the columns. Excel writes semicolons where the comma is used in numbers.
@@ -392,7 +397,7 @@ fn yaml(v: &Value, depth: usize, in_list: bool, out: &mut String) {
 }
 
 /// Contacts and calendars.
-fn cards(s: &str, contacts: bool) -> Table {
+pub fn cells(s: &str, contacts: bool) -> Table {
     const PEOPLE: &[(&str, &str)] = &[("FN", "Name"), ("EMAIL", "Email"), ("TEL", "Phone"), ("ORG", "Organisation"), ("TITLE", "Title"), ("ADR", "Address"), ("BDAY", "Birthday"), ("URL", "Website"), ("NOTE", "Note")];
     const EVENTS: &[(&str, &str)] = &[("SUMMARY", "Title"), ("DTSTART", "Start"), ("DTEND", "End"), ("LOCATION", "Location"), ("DESCRIPTION", "Description"), ("RRULE", "Repeats"), ("ORGANIZER", "Organiser"), ("URL", "Website")];
     let (fields, close) = if contacts { (PEOPLE, "END:VCARD") } else { (EVENTS, "END:VEVENT") };
@@ -444,7 +449,13 @@ fn cards(s: &str, contacts: bool) -> Table {
     rows.into_iter().map(|r| used.iter().map(|&i| r[i].clone()).collect()).collect()
 }
 
-fn notebook(s: &str, to: &str, title: &str) -> Result<String> {
+/// A Jupyter notebook as a page.
+pub fn notebook_pages(s: &str) -> Result<Vec<Block>> {
+    notebook_parts(s).map(|(_, blocks)| blocks)
+}
+
+/// The code of a notebook, and everything in it as blocks.
+fn notebook_parts(s: &str) -> Result<(String, Vec<Block>)> {
     let doc = json(s)?;
     let lang = doc["metadata"]["language_info"]["name"].as_str().or(doc["metadata"]["kernelspec"]["language"].as_str()).unwrap_or("python").to_lowercase();
     let joined = |v: &Value| match v {
@@ -486,6 +497,11 @@ fn notebook(s: &str, to: &str, title: &str) -> Result<String> {
             blocks.extend(syntax::markdown::parse(&src));
         }
     }
+    Ok((code, blocks))
+}
+
+fn notebook(s: &str, to: &str, title: &str) -> Result<String> {
+    let (code, blocks) = notebook_parts(s)?;
     Ok(match to {
         "py" => code,
         // Pictures don't fit into Markdown as text, so they are left out there.
@@ -570,9 +586,9 @@ mod tests {
 
     #[test]
     fn contacts_and_events() {
-        let t = cards("BEGIN:VCARD\nFN:Ada L\nitem1.EMAIL;TYPE=work:a@b.c\nEMAIL:d@e.f\nADR:;;1 Road;Town;;;\nNOTE;ENCODING=QUOTED-PRINTABLE:caf=C3=\n=A9\nEND:VCARD\n", true);
+        let t = cells("BEGIN:VCARD\nFN:Ada L\nitem1.EMAIL;TYPE=work:a@b.c\nEMAIL:d@e.f\nADR:;;1 Road;Town;;;\nNOTE;ENCODING=QUOTED-PRINTABLE:caf=C3=\n=A9\nEND:VCARD\n", true);
         assert_eq!(t, [["Name", "Email", "Address", "Note"], ["Ada L", "a@b.c, d@e.f", "1 Road, Town", "café"]]);
-        let t = cards("BEGIN:VEVENT\nSUMMARY:Long\n er\\, title\nDTSTART;TZID=X:20261227T093000\nDTEND;VALUE=DATE:20261228\nEND:VEVENT", false);
+        let t = cells("BEGIN:VEVENT\nSUMMARY:Long\n er\\, title\nDTSTART;TZID=X:20261227T093000\nDTEND;VALUE=DATE:20261228\nEND:VEVENT", false);
         assert_eq!(t[1], ["Longer, title", "2026-12-27 09:30:00", "2026-12-28"]);
     }
 
