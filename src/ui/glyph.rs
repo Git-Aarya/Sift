@@ -96,6 +96,8 @@ glyphs! {
     APPS = '\u{e71d}',
     DESKTOP = '\u{e7f4}',
     COLUMNS = '\u{e90a}',
+    /// Folders beside each other. The font has nothing like it, so the canvas draws it.
+    BESIDE = '\u{f0fe}',
     GROUP = '\u{f168}',
     WRENCH = '\u{e90f}',
     EJECT = '\u{f847}',

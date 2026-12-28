@@ -11,6 +11,9 @@ use crate::image::Bitmap;
 use crate::raster::{self, CornerTables, Target};
 use crate::text::{Fonts, Placed, Style};
 
+/// Stands for three columns. The icon font doesn't have them, so they are drawn.
+const THREE_COLUMNS: char = '\u{f0fe}';
+
 /// Which corners of a shape are rounded.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Corners(pub u8);
@@ -270,6 +273,14 @@ impl Canvas {
 
     /// An icon font glyph centred on `r`.
     pub fn icon(&mut self, ch: char, r: Rect, size: f32, c: Color) {
+        if ch == THREE_COLUMNS {
+            let b = r.center(size, (size * 0.84).round());
+            self.stroke(b, size * 0.16, c);
+            for k in [1.0, 2.0] {
+                self.line_v(b.x + (b.w * k / 3.0 * self.scale).round() / self.scale, b.y + self.hair(), b.h - self.hair() * 2.0, c);
+            }
+            return;
+        }
         let mut buf = [0u8; 4];
         let style = Style::new(crate::Family::Icons, size, 400);
         // Icon glyphs fill their em square, so centre that square and not the line height.
