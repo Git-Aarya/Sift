@@ -1,0 +1,10 @@
+[package]
+name = "git"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "What Git knows about a folder, for Sift"
+
+[dependencies]
+flate2.workspace = true
+windows.workspace = true
