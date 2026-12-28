@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::app::input::{Mods, Mouse};
 use crate::app::place::Place;
 use crate::app::{remote, Act, App};
-use crate::cmd::Key;
+use crate::cmd::{Cmd, Key};
 use crate::config::Config;
 use crate::sys::data::{self, Data};
 use crate::sys::drag::{self, Effect, Held, Taker};
@@ -64,6 +64,8 @@ struct Win {
     holds_mouse: Cell<bool>,
     /// The next character belongs to a key press that was already used.
     swallow: Cell<bool>,
+    /// Alt was pressed, and nothing else since.
+    alt: Cell<bool>,
     tracking: Cell<bool>,
     /// Inside Windows' own loop for moving or resizing.
     modal: Cell<bool>,
@@ -259,6 +261,7 @@ unsafe fn create(app: App, (x, y, cx, cy): (i32, i32, i32, i32), wait: bool) -> 
         last_click: Cell::new((0, 0, 0, 0, 0)),
         holds_mouse: Cell::new(false),
         swallow: Cell::new(false),
+        alt: Cell::new(false),
         tracking: Cell::new(false),
         modal: Cell::new(false),
         left_at: Cell::new(None),
@@ -846,6 +849,7 @@ impl Win {
                     _ if wp.0 >> 16 & 0xffff == 1 => Mouse::Back,
                     _ => Mouse::Forward,
                 };
+                self.alt.set(false);
                 let any = (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2).0 as usize;
                 self.button(b, matches!(m, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN), x, y, wp.0 & any != 0);
                 done
@@ -868,9 +872,20 @@ impl Win {
                 self.with(|a| a.wheel(ux, uy, turn, k));
                 done
             }
+            WM_KEYUP | WM_SYSKEYUP if matches!(wp.0, 0x12 | 0x79) => {
+                // Pressed and let go on its own, Alt shows letters on everything. Windows would
+                // open a menu that isn't there, and wait for a key in it.
+                if wp.0 == 0x12 && self.alt.replace(false) {
+                    self.with(|a| a.run(Cmd::Letters));
+                }
+                done
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 self.swallow.set(false);
                 let k = mods();
+                let (again, right) = (lp.0 >> 30 & 1 == 1, lp.0 >> 24 & 1 == 1);
+                let win = [VK_LWIN, VK_RWIN].iter().any(|v| GetKeyState(v.0 as i32) < 0);
+                self.alt.set(wp.0 == 0x12 && !right && !k.ctrl && !k.shift && !win && (!again || self.alt.get()));
                 // AltGr arrives as Ctrl+Alt but is there for typing characters.
                 let alt_gr = k.ctrl && GetKeyState(VK_RMENU.0 as i32) < 0;
                 let key = Key { code: wp.0 as u16, ctrl: k.ctrl, shift: k.shift, alt: k.alt };
@@ -911,6 +926,7 @@ impl Win {
             }
             WM_ACTIVATE => {
                 let on = wp.0 & 0xffff != 0;
+                self.alt.set(false);
                 let now = self.now();
                 self.left_at.set((!on).then_some(now));
                 self.with(|a| a.focus_changed(on));
