@@ -510,8 +510,8 @@ impl App {
             if !files.is_empty() {
                 let (what, change) = (things(&files), Change::Turned(files, turns));
                 app.touch(&change.dirs());
-                app.toast_with(glyph::ROTATE, format!("Rotated {what}"), "Undo", App::undo);
                 app.did(format!("rotating {what}"), change);
+                app.offer_undo(glyph::ROTATE, format!("Rotated {what}"));
             }
         });
     }
@@ -898,6 +898,88 @@ mod tests {
         }
     }
 
+    #[test]
+    fn concurrent_zip_edits() {
+        let mut s = Stage::new("concurrent-zip", &["first", "second"]);
+        let zip = s.1.join("work.zip");
+        s.0.pack(vec![s.1.join("first")], zip.clone(), 2, None, false);
+        s.settle();
+        for i in 0..8 {
+            s.0.change_zip("Create".into(), zip.clone(), archive::Change::NewFolder(format!("dir{i}")), vec![], |_| {});
+        }
+        s.0.add_to_zip(zip.clone(), String::new(), vec![s.1.join("second")]);
+        s.until(|a| a.jobs.is_empty());
+        s.0.go(Place::Archive { file: zip, inner: String::new() });
+        s.settle();
+        assert_eq!(shown(&s).len(), 10, "{:?}", shown(&s));
+    }
+    #[test]
+    fn undo_zip_folder_with_new_files() {
+        let mut s = Stage::new("zip-folder-changed", &["first", "later"]);
+        let zip = s.1.join("work.zip");
+        s.0.pack(vec![s.1.join("first")], zip.clone(), 2, None, false);
+        s.settle();
+        s.0.go(Place::Archive { file: zip.clone(), inner: String::new() });
+        s.settle();
+        s.0.run(Cmd::NewFolder);
+        s.0.accept_dialog();
+        s.settle();
+        assert!(shown(&s).contains(&"*New folder".to_string()));
+        // Another window put something in that folder.
+        let ctl = archive::Control { cancel: &Default::default(), progress: &|_, _, _| {} };
+        archive::add_to_zip(&zip, "New folder", &[s.1.join("later")], archive::Conflict::KeepBoth, &ctl).unwrap();
+        s.0.undo();
+        s.settle();
+        assert!(archive::list(&zip, &ctl).unwrap().iter().any(|e| e.path == "New folder/later"));
+        assert!(!s.0.dialogs.is_empty());
+    }
+    #[test]
+    fn undo_two_zip_folders() {
+        let mut s = Stage::new("zip-two-folders", &["first"]);
+        let zip = s.1.join("work.zip");
+        s.0.pack(vec![s.1.join("first")], zip.clone(), 2, None, false);
+        s.settle();
+        s.0.go(Place::Archive { file: zip.clone(), inner: String::new() });
+        s.settle();
+        for name in ["One", "Two"] {
+            s.0.run(Cmd::NewFolder);
+            s.0.form.set("text", name);
+            s.0.accept_dialog();
+            s.settle();
+        }
+        assert_eq!(shown(&s), ["One", "*Two", "first"]);
+        // What the second one changed is nothing that anybody has to be asked about.
+        for left in [vec!["One", "first"], vec!["first"]] {
+            s.0.undo();
+            s.settle();
+            assert!(s.0.dialogs.is_empty());
+            assert_eq!(shown(&s), left);
+        }
+    }
+    #[test]
+    fn old_rotation_notice() {
+        let mut s = Stage::new("old-rotation", &["old"]);
+        let file = s.1.join("photo.png");
+        std::fs::write(&file, crate::sys::png::encode(3, 2, &[0xff00ff00; 6]).unwrap()).unwrap();
+        s.0.reload(s.0.here().id);
+        s.settle();
+        s.0.here_mut().pick_only(1);
+        s.0.run(Cmd::RotateRight);
+        s.until(|a| !a.undo.is_empty());
+        let notice = s.0.toasts.iter().find(|t| t.is_undo()).unwrap().id;
+        let (a, b) = (s.1.join("old"), s.1.join("new"));
+        std::fs::rename(&a, &b).unwrap();
+        s.0.did("renaming", Change::Renamed(vec![(a, b.clone())]));
+        s.0.toast_action(notice);
+        s.until(|a| a.undo.len() == 1 && a.redo.len() == 1);
+        s.settle();
+        // Only the picture was turned back.
+        assert!(b.is_file());
+        assert_eq!(std::fs::read(&file).unwrap()[16..24], [0, 0, 0, 3, 0, 0, 0, 2]);
+        s.0.undo();
+        s.settle();
+        assert!(s.1.join("old").is_file());
+    }
     #[test]
     fn working_inside_a_zip() {
         let mut s = Stage::new("inside-zip", &["Work\\a.txt", "Work\\b.txt", "Work\\deep\\c.txt", "new.txt", "Set\\1.txt", "Set\\2.txt"]);
