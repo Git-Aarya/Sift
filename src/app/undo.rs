@@ -1,7 +1,6 @@
 //! Undo and redo for everything that changes files.
 //!
-//! There are four kinds of change, and undoing one is always another of them. So redo is nothing
-//! more than undoing the undo.
+//! Undoing a change is always another change. So redo is nothing more than undoing the undo.
 //!
 //! Hours can pass before somebody undoes something. So every file is looked at first: one that was
 //! worked on since isn't put away without asking, and one that only has the same name is left alone.
@@ -29,6 +28,12 @@ pub enum Change {
     Moved(Vec<(PathBuf, PathBuf)>),
     /// The same within one folder, which has to happen all at once: names may trade places.
     Renamed(Vec<(PathBuf, PathBuf)>),
+    /// Pictures that were turned to the right, so many times. Undone by turning them on.
+    Turned(Vec<PathBuf>, u8),
+    /// Things inside a ZIP file that got other names. Undone by naming them back.
+    Inside(PathBuf, Vec<(String, String)>),
+    /// Things that came into a ZIP file. Undone by taking them out, and that's it.
+    Added(PathBuf, Vec<String>),
 }
 
 impl Change {
@@ -37,6 +42,9 @@ impl Change {
             Change::New(v) => v.len(),
             Change::Gone(v) => v.len(),
             Change::Moved(v) | Change::Renamed(v) => v.len(),
+            Change::Turned(v, _) => v.len(),
+            Change::Inside(_, v) => v.len(),
+            Change::Added(_, v) => v.len(),
         }
     }
     /// Where its files are now, unless they are gone.
@@ -45,6 +53,8 @@ impl Change {
             Change::New(v) => v.clone(),
             Change::Gone(_) => Vec::new(),
             Change::Moved(v) | Change::Renamed(v) => v.iter().map(|p| p.1.clone()).collect(),
+            Change::Turned(v, _) => v.clone(),
+            Change::Inside(zip, _) | Change::Added(zip, _) => vec![zip.clone()],
         }
     }
     /// Folders in which something came or went.
@@ -53,6 +63,8 @@ impl Change {
             Change::New(v) => v.iter().collect(),
             Change::Gone(v) => v.iter().map(|b| &b.original).collect(),
             Change::Moved(v) | Change::Renamed(v) => v.iter().flat_map(|p| [&p.0, &p.1]).collect(),
+            Change::Turned(v, _) => v.iter().collect(),
+            Change::Inside(zip, _) | Change::Added(zip, _) => vec![zip],
         };
         let mut dirs: Vec<PathBuf> = all.into_iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
         dirs.sort();
@@ -69,6 +81,10 @@ impl Change {
             Change::Gone(v) => Change::Gone(some(v, keep)),
             Change::Moved(v) => Change::Moved(some(v, keep)),
             Change::Renamed(v) => Change::Renamed(some(v, keep)),
+            Change::Turned(v, n) => Change::Turned(some(v, keep), *n),
+            // It is all in one file.
+            Change::Inside(zip, v) => Change::Inside(zip.clone(), some(v, |_| keep(0))),
+            Change::Added(zip, v) => Change::Added(zip.clone(), some(v, |_| keep(0))),
         }
     }
 }
@@ -190,7 +206,9 @@ impl App {
             return;
         }
         self.touch(&change.dirs());
-        self.want_paths(&change.files());
+        if !matches!(change, Change::Inside(..)) {
+            self.want_paths(&change.files());
+        }
         self.toast(if redo { glyph::REDO } else { glyph::UNDO }, format!("{} {what}", if redo { "Did again:" } else { "Undid" }));
         let past = Past { made, ..self.past(what, change) };
         self.put_back(past, !redo);
@@ -304,6 +322,21 @@ impl App {
                     }
                     app.reverted(what, Change::Moved(o.done.into_iter().chain(o.merged).collect()), made, redo);
                 });
+            }
+            Change::Turned(files, turns) => {
+                let turns = 4 - turns % 4;
+                self.start(say, glyph::ROTATE, Ask::Rotate { files, turns }, move |app, o: Outcome| {
+                    app.say_failures("Some pictures couldn't be turned back", &o);
+                    app.reverted(what, Change::Turned(o.done.into_iter().map(|d| d.1).collect(), turns), made, redo);
+                });
+            }
+            Change::Inside(zip, pairs) => {
+                let back: Vec<(String, String)> = pairs.into_iter().map(|(a, b)| (b, a)).collect();
+                let new = back.iter().map(|p| p.1.clone()).collect();
+                self.change_zip(say.into(), zip.clone(), archive::Change::Rename(back.clone()), new, move |app| app.reverted(what, Change::Inside(zip, back), made, redo));
+            }
+            Change::Added(zip, paths) => {
+                self.change_zip(say.into(), zip, archive::Change::Remove(paths), Vec::new(), move |app| app.toast(glyph::UNDO, format!("Undid {what}")));
             }
             Change::Renamed(pairs) => {
                 let back: Vec<(PathBuf, PathBuf)> = pairs.into_iter().map(|(a, b)| (b, a)).collect();
