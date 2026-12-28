@@ -91,6 +91,9 @@ impl Field {
     /// The place in the text closest to a point, counted from the top left of the text.
     pub(super) fn place_at(&self, c: &mut Canvas, x: f32, y: f32) -> usize {
         let (Some(l), Some(style)) = (&self.lines, self.style) else { return self.text.len() };
+        if l.made.0 != hash_of(&(&self.text, l.lang.map(|x| x.name))) {
+            return self.caret;
+        }
         let row = ((y / l.h.max(1.0)).max(0.0) as usize).min(l.rows.len().saturating_sub(1));
         self.place_in(c, l, row, x, style)
     }
@@ -154,6 +157,12 @@ impl Field {
 
     /// Keys that only make sense with several lines. Returns whether this was one.
     pub fn lines_key(&mut self, c: &mut Canvas, k: Key) -> bool {
+        // Several events can arrive between frames. Row offsets must fit the current text.
+        if matches!(k.code, 0x21..=0x24 | 0x26 | 0x28) {
+            if let (Some(l), Some(style)) = (&self.lines, self.style) {
+                self.lay_out(c, style, f32::from_bits(l.made.1));
+            }
+        }
         let Some(l) = &mut self.lines else { return false };
         if l.rows.is_empty() || k.alt {
             return false;
@@ -336,6 +345,24 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn click_after_paste_before_paint() {
+        let (mut f, mut c) = area("a\nb", 400.0);
+        f.select_all();
+        f.insert("😀");
+        let i = f.place_at(&mut c, 10.0, 20.0);
+        assert!(f.text.is_char_boundary(i));
+    }
+
+    #[test]
+    fn home_after_paste_before_paint() {
+        let (mut f, mut c) = area("a\nb", 400.0);
+        f.select_all();
+        f.insert("😀");
+        f.lines_key(&mut c, key(0x24));
+        assert_eq!(f.caret, 0);
+    }
 
     fn key(code: u16) -> Key {
         Key::new(code)

@@ -89,7 +89,7 @@ impl Field {
     /// is only one line.
     pub fn insert(&mut self, s: &str) {
         let many = self.lines.is_some();
-        let s = if many { s.replace("\r\n", "\n").replace('\t', "    ") } else { s.into() };
+        let s = if many { s.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ") } else { s.into() };
         let clean: String = s.chars().filter(|&c| !c.is_control() || many && c == '\n').collect();
         self.remember();
         let (a, b) = self.selection().unwrap_or((self.caret, self.caret));
@@ -198,6 +198,14 @@ impl Field {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_cr_lines() {
+        let mut f = Field::default();
+        f.with_lines(Default::default(), None);
+        f.insert("one\rtwo\r\nthree");
+        assert_eq!(f.text, "one\ntwo\nthree");
+    }
 
     #[test]
     fn typing_and_erasing() {
