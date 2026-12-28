@@ -107,6 +107,20 @@ pub enum Ask {
     Resolve(PathBuf),
     Wallpaper(PathBuf),
     Eject(PathBuf),
+    /// What Windows knows about this program, and what it should know.
+    Windows(Wish),
+}
+
+/// What Windows should do about this program.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wish {
+    /// Nothing, only say how things are.
+    Look,
+    Turn(integrate::Way, bool),
+    /// The keys on the shortcut in the Start menu, as a shortcut file has them.
+    Keys(u16),
+    Install,
+    Remove { settings: bool },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +150,8 @@ pub enum Tell {
     Handlers(Vec<Handler>),
     /// The command someone chose in Windows' own menu that only this app can do.
     Verb(String),
+    /// How things are after a [`Wish`], and what went wrong with it.
+    Windows { state: integrate::State, wrong: Option<String> },
     /// The helper is gone, and with it the job.
     Gone,
 }
@@ -321,6 +337,18 @@ impl App {
             }
         }
         next
+    }
+
+    /// Lets a helper go now, whatever it is doing.
+    pub fn rest_role(&mut self, role: Role) {
+        let h = &mut self.helpers.all[role as usize];
+        h.run += 1;
+        h.waiting.clear();
+        if let Some(mut l) = h.live.take() {
+            drop(l.input);
+            let _ = l.child.kill();
+            let _ = l.child.wait();
+        }
     }
 
     pub fn helper_pid(&self, role: Role) -> Option<u32> {
