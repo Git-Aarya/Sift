@@ -1,0 +1,718 @@
+//! The window: turns Windows' messages into calls on [`App`], and puts its frames on screen.
+//!
+//! The loop sleeps until there is input, a finished job, a changed folder or something due by the
+//! clock. While something moves it draws once per screen refresh. Otherwise it does nothing.
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gfx::Screen;
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::app::input::{Mods, Mouse};
+use crate::app::place::Place;
+use crate::app::{Act, App};
+use crate::cmd::Key;
+use crate::config::Config;
+use crate::sys::reg;
+use crate::ui::{Cursor, Wid};
+
+const CLASS: PCWSTR = w!("SiftWindow");
+/// A job finished on another thread.
+const WM_WAKE: u32 = WM_APP + 1;
+/// Marks our own WM_COPYDATA messages.
+const OPEN_TAG: usize = 0x5349_4654;
+/// Without focus for this long, the app gives back memory it can rebuild.
+const TRIM_AFTER: f64 = 20.0;
+
+struct Win {
+    hwnd: Cell<HWND>,
+    app: RefCell<App>,
+    screen: RefCell<Screen>,
+    start: Instant,
+    dirty: Cell<bool>,
+    /// The window's own pixels were lost and have to be painted in full.
+    all: Cell<bool>,
+    /// Click counting, since Windows stops at two.
+    last_click: Cell<(u32, i32, i32, u8, u32)>,
+    /// The next character belongs to a key press that was already used.
+    swallow: Cell<bool>,
+    tracking: Cell<bool>,
+    /// Inside Windows' own loop for moving or resizing.
+    modal: Cell<bool>,
+    left_at: Cell<Option<f64>>,
+    before_full: Cell<Option<(WINDOWPLACEMENT, isize)>>,
+    quit: Cell<bool>,
+}
+
+thread_local! {
+    static WIN: RefCell<Option<std::rc::Rc<Win>>> = const { RefCell::new(None) };
+}
+
+fn win() -> Option<std::rc::Rc<Win>> {
+    WIN.with(|w| w.try_borrow().ok().and_then(|w| w.clone()))
+}
+
+/// Hands a request to a window that is already open. Returns whether one took it.
+fn hand_over(places: &[String], tab: bool) -> bool {
+    unsafe {
+        let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) else { return false };
+        let body = serde_json::json!({ "places": places, "tab": tab }).to_string();
+        let data = COPYDATASTRUCT { dwData: OPEN_TAG, cbData: body.len() as u32, lpData: body.as_ptr() as *mut _ };
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let _ = AllowSetForegroundWindow(pid);
+        let mut took = 0usize;
+        let sent = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), LPARAM(&data as *const _ as isize), SMTO_ABORTIFHUNG, 3000, Some(&mut took));
+        sent.0 != 0 && took == 1
+    }
+}
+
+/// Opens the window and runs until it closes. `new_window` keeps it from becoming a tab in a
+/// window that is already open.
+pub fn run(places: Vec<String>, new_window: bool) {
+    let cfg = Config::load(&Config::file());
+    if !new_window && hand_over(&places, cfg.open_in_tab) {
+        return;
+    }
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let module = GetModuleHandleW(None).unwrap_or_default();
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(proc),
+            hInstance: module.into(),
+            hIcon: LoadIconW(Some(module.into()), PCWSTR(1 as *const u16)).unwrap_or_default(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+
+        let target = Arc::new(AtomicIsize::new(0));
+        let t = target.clone();
+        let place = cfg.window.clone();
+        let mut app = App::new(
+            cfg,
+            move || {
+                let h = t.load(Ordering::Relaxed);
+                if h != 0 {
+                    let _ = PostMessageW(Some(HWND(h as *mut _)), WM_WAKE, WPARAM(0), LPARAM(0));
+                }
+            },
+            false,
+        );
+        open_first(&mut app, &places);
+
+        let w = std::rc::Rc::new(Win {
+            hwnd: Cell::new(HWND::default()),
+            app: RefCell::new(app),
+            screen: RefCell::new(Screen::new()),
+            start: Instant::now(),
+            dirty: Cell::new(true),
+            all: Cell::new(true),
+            last_click: Cell::new((0, 0, 0, 0, 0)),
+            swallow: Cell::new(false),
+            tracking: Cell::new(false),
+            modal: Cell::new(false),
+            left_at: Cell::new(None),
+            before_full: Cell::new(None),
+            quit: Cell::new(false),
+        });
+        WIN.with(|c| *c.borrow_mut() = Some(w.clone()));
+        let (x, y, cx, cy) = placement(&place);
+        let Ok(hwnd) = CreateWindowExW(WS_EX_APPWINDOW, CLASS, w!("Sift"), WS_OVERLAPPEDWINDOW, x, y, cx, cy, None, None, Some(module.into()), None) else { return };
+        w.hwnd.set(hwnd);
+        // Creation came before the app could answer, so ask again for the frame without a title bar.
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        target.store(hwnd.0 as isize, Ordering::Relaxed);
+        w.style();
+        // Paint while the window is composed but not yet visible, so it never flashes white.
+        cloak(hwnd, true);
+        let _ = ShowWindow(hwnd, if place.maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
+        w.paint();
+        cloak(hwnd, false);
+        let _ = SetForegroundWindow(hwnd);
+        w.pump();
+        WIN.with(|c| c.borrow_mut().take());
+    }
+}
+
+/// The tabs a new window starts with.
+fn open_first(app: &mut App, places: &[String]) {
+    let asked: Vec<Place> = places.iter().filter_map(|p| Place::typed(p, None)).collect();
+    if asked.is_empty() && app.cfg.restore_tabs {
+        let (tabs, active) = (app.cfg.tabs.clone(), app.cfg.active_tab);
+        for t in tabs.iter().take(30) {
+            let v: Vec<Place> = t.iter().filter_map(|s| Place::parse(s)).collect();
+            if !v.is_empty() {
+                app.add_tab(v, true);
+            }
+        }
+        if !app.tabs.is_empty() {
+            app.show_tab(active);
+        }
+    }
+    open_all(app, asked);
+    if app.tabs.is_empty() {
+        app.add_tab(vec![Place::Home], true);
+    }
+}
+
+fn open_all(app: &mut App, places: Vec<Place>) {
+    for p in places {
+        match &p {
+            // A file, as when another program asks to show one.
+            Place::Folder(f) if f.is_file() => {
+                let dir = Place::Folder(f.parent().map(PathBuf::from).unwrap_or_default());
+                app.add_tab(vec![dir], true);
+                app.here_mut().want = f.file_name().map(|n| n.to_os_string()).into_iter().collect();
+            }
+            _ => app.add_tab(vec![p], true),
+        }
+    }
+}
+
+unsafe fn cloak(hwnd: HWND, on: bool) {
+    let v = BOOL::from(on);
+    let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &v as *const _ as *const _, 4);
+}
+
+/// The last position when it is still on a screen, otherwise a comfortable size in the middle.
+unsafe fn placement(p: &crate::config::WindowPlace) -> (i32, i32, i32, i32) {
+    let r = RECT { left: p.x, top: p.y, right: p.x + p.w, bottom: p.y + p.h };
+    let known = p.w >= 400 && p.h >= 300;
+    let m = if known { MonitorFromRect(&r, MONITOR_DEFAULTTONULL) } else { HMONITOR::default() };
+    if !m.is_invalid() {
+        return (p.x, p.y, p.w, p.h);
+    }
+    let mut at = POINT::default();
+    let _ = GetCursorPos(&mut at);
+    let m = MonitorFromPoint(at, MONITOR_DEFAULTTOPRIMARY);
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = GetMonitorInfoW(m, &mut info);
+    let (mut dx, mut dy) = (96, 96);
+    let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+    let (rw, rh) = (info.rcWork.right - info.rcWork.left, info.rcWork.bottom - info.rcWork.top);
+    let k = dx as f32 / 96.0;
+    let (w, h) = (((1220.0 * k) as i32).min(rw * 9 / 10), ((780.0 * k) as i32).min(rh * 9 / 10));
+    (info.rcWork.left + (rw - w) / 2, info.rcWork.top + (rh - h) / 2, w, h)
+}
+
+fn mods() -> Mods {
+    let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+    Mods { ctrl: down(VK_CONTROL), shift: down(VK_SHIFT), alt: down(VK_MENU) }
+}
+
+impl Win {
+    fn now(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+    fn dpi(&self) -> f32 {
+        unsafe { GetDpiForWindow(self.hwnd.get()) as f32 / 96.0 }
+    }
+
+    /// Runs something on the app, unless this is a message that arrived while it was busy.
+    fn with<R>(&self, f: impl FnOnce(&mut App) -> R) -> Option<R> {
+        let r = self.app.try_borrow_mut().ok().map(|mut a| f(&mut a));
+        if r.is_some() {
+            self.dirty.set(true);
+        }
+        r
+    }
+
+    /// Colours of the parts Windows draws.
+    fn style(&self) {
+        let Ok(app) = self.app.try_borrow() else { return };
+        let (h, t) = (self.hwnd.get(), &app.ui.t);
+        let bgr = |c: gfx::Color| c.r() | c.g() << 8 | c.b() << 16;
+        let (dark, edge, round) = (BOOL::from(t.dark), bgr(t.border), DWMWCP_ROUND);
+        unsafe {
+            let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
+            let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &edge as *const _ as *const _, 4);
+            let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
+        }
+    }
+
+    fn paint(&self) {
+        let (Ok(mut app), Ok(mut screen)) = (self.app.try_borrow_mut(), self.screen.try_borrow_mut()) else { return };
+        let h = self.hwnd.get();
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetClientRect(h, &mut r);
+            if r.right <= 0 || r.bottom <= 0 || IsIconic(h).as_bool() {
+                return;
+            }
+            self.dirty.set(false);
+            let name = app.ui.t.name.clone();
+            app.frame(r.right, r.bottom, self.dpi(), self.now());
+            let restyled = name != app.ui.t.name;
+            let dc = GetDC(Some(h));
+            screen.present(&mut app.ui.c, dc, self.all.replace(false));
+            ReleaseDC(Some(h), dc);
+            drop(app);
+            if restyled {
+                self.style();
+            }
+        }
+    }
+
+    fn pump(&self) {
+        let mut msg = MSG::default();
+        while !self.quit.get() {
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        return;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                self.act();
+                let moving = self.app.borrow().ui.moving;
+                if self.dirty.get() || moving {
+                    self.paint();
+                    if self.app.borrow().ui.moving {
+                        // Wait for the next refresh of the screen, and not for a fixed time.
+                        let _ = DwmFlush();
+                    }
+                    continue;
+                }
+                let (events, due) = {
+                    let app = self.app.borrow();
+                    let events: Vec<HANDLE> = app.tabs.iter().flat_map(|t| &t.panes).filter_map(|p| p.watch.as_ref()?.event()).take(60).collect();
+                    let trim = self.left_at.get().map(|t| t + TRIM_AFTER);
+                    (events, app.next_due().into_iter().chain(trim).min_by(f64::total_cmp))
+                };
+                let ms = due.map_or(u32::MAX, |d| (((d - self.now()) * 1000.0).ceil().max(0.0) as u32).min(3_600_000));
+                let r = MsgWaitForMultipleObjectsEx(if events.is_empty() { None } else { Some(&events) }, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                if r == WAIT_TIMEOUT {
+                    if self.left_at.get().is_some_and(|t| t + TRIM_AFTER <= self.now()) {
+                        self.left_at.set(None);
+                        self.trim();
+                    }
+                    self.dirty.set(true);
+                } else if (r.0 as usize) < events.len() {
+                    self.with(|a| a.check_watches());
+                }
+            }
+        }
+    }
+
+    /// Gives back what can be rebuilt while nobody is looking.
+    fn trim(&self) {
+        if let (Ok(mut app), Ok(mut screen)) = (self.app.try_borrow_mut(), self.screen.try_borrow_mut()) {
+            app.trim();
+            screen.trim();
+            self.all.set(true);
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(windows::Win32::System::Threading::GetCurrentProcess(), usize::MAX, usize::MAX);
+            }
+        }
+    }
+
+    /// Does what only the window can do.
+    fn act(&self) {
+        let acts = match self.app.try_borrow_mut() {
+            Ok(mut a) if !a.acts.is_empty() => std::mem::take(&mut a.acts),
+            _ => return,
+        };
+        let h = self.hwnd.get();
+        for a in acts {
+            unsafe {
+                match a {
+                    Act::Minimize => {
+                        let _ = ShowWindow(h, SW_MINIMIZE);
+                    }
+                    Act::Maximize => {
+                        let _ = ShowWindow(h, if IsZoomed(h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
+                    }
+                    Act::Close => {
+                        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    Act::FullScreen => self.full_screen(),
+                    Act::NewWindow(places) => {
+                        if let Ok(exe) = std::env::current_exe() {
+                            let _ = std::process::Command::new(exe).arg("--new-window").args(places).spawn();
+                        }
+                    }
+                    Act::Drag(_) => {}
+                }
+            }
+        }
+    }
+
+    unsafe fn full_screen(&self) {
+        let h = self.hwnd.get();
+        let full = match self.before_full.take() {
+            Some((place, style)) => {
+                SetWindowLongPtrW(h, GWL_STYLE, style);
+                let _ = SetWindowPlacement(h, &place);
+                let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+                false
+            }
+            None => {
+                let mut place = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                let _ = GetWindowPlacement(h, &mut place);
+                let style = GetWindowLongPtrW(h, GWL_STYLE);
+                let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut info);
+                self.before_full.set(Some((place, style)));
+                SetWindowLongPtrW(h, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as isize));
+                let m = info.rcMonitor;
+                let _ = SetWindowPos(h, Some(HWND_TOP), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_FRAMECHANGED);
+                true
+            }
+        };
+        self.with(|a| a.full = full);
+    }
+
+    /// Client pixels as the app's own units.
+    fn units(&self, x: i32, y: i32) -> (f32, f32) {
+        let k = self.dpi() * self.app.try_borrow().map(|a| a.cfg.zoom).unwrap_or(1.0);
+        (x as f32 / k, y as f32 / k)
+    }
+
+    fn at(&self, x: i32, y: i32) -> Wid {
+        let (x, y) = self.units(x, y);
+        self.app.try_borrow().map(|a| a.ui.at(x, y)).unwrap_or_default()
+    }
+
+    unsafe fn button(&self, b: Mouse, down: bool, x: i32, y: i32) {
+        let (ux, uy) = self.units(x, y);
+        if down {
+            let (time, last) = (GetMessageTime() as u32, self.last_click.get());
+            let near = (x - last.1).abs() <= GetSystemMetrics(SM_CXDOUBLECLK) && (y - last.2).abs() <= GetSystemMetrics(SM_CYDOUBLECLK);
+            let quick = time.wrapping_sub(last.0) <= GetDoubleClickTime() && near && last.4 == b as u32;
+            let n = if quick && last.3 < 3 { last.3 + 1 } else { 1 };
+            self.last_click.set((time, x, y, n, b as u32));
+            SetCapture(self.hwnd.get());
+            self.with(|a| a.mouse_down(b, ux, uy, n, mods()));
+        } else {
+            let _ = ReleaseCapture();
+            self.with(|a| a.mouse_up(b, ux, uy, mods()));
+        }
+        self.act();
+    }
+
+    fn remember_place(&self) {
+        let h = self.hwnd.get();
+        let mut p = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if self.before_full.get().is_some() || unsafe { GetWindowPlacement(h, &mut p) }.is_err() {
+            return;
+        }
+        let r = p.rcNormalPosition;
+        let maximized = p.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+        self.with(|a| a.cfg.window = crate::config::WindowPlace { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top, maximized });
+    }
+
+    unsafe fn message(&self, h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
+        let done = Some(LRESULT(0));
+        match m {
+            WM_WAKE => {
+                self.dirty.set(true);
+                done
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                BeginPaint(h, &mut ps);
+                let _ = EndPaint(h, &ps);
+                self.all.set(true);
+                self.paint();
+                done
+            }
+            WM_ERASEBKGND => Some(LRESULT(1)),
+            WM_SIZE => {
+                let max = IsZoomed(h).as_bool();
+                self.with(|a| a.maximized = max);
+                if wp.0 as u32 != SIZE_MINIMIZED {
+                    self.all.set(true);
+                    self.paint();
+                }
+                done
+            }
+            WM_GETMINMAXINFO => {
+                let info = &mut *(lp.0 as *mut MINMAXINFO);
+                let k = GetDpiForWindow(h) as f32 / 96.0;
+                info.ptMinTrackSize = POINT { x: (420.0 * k) as i32, y: (300.0 * k) as i32 };
+                done
+            }
+            WM_ENTERSIZEMOVE => {
+                // The loop above doesn't run while the window is being moved, so a timer does.
+                self.modal.set(true);
+                SetTimer(Some(h), 1, 16, None);
+                done
+            }
+            WM_EXITSIZEMOVE => {
+                self.modal.set(false);
+                let _ = KillTimer(Some(h), 1);
+                self.remember_place();
+                done
+            }
+            WM_TIMER => {
+                if self.dirty.get() || self.app.try_borrow().is_ok_and(|a| a.ui.moving) {
+                    self.paint();
+                }
+                done
+            }
+            WM_NCCALCSIZE if wp.0 != 0 => {
+                // The app draws its own title bar. The other edges stay Windows' business, so
+                // resizing and snapping work as everywhere else.
+                if self.before_full.get().is_some() {
+                    return done;
+                }
+                let p = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
+                let top = p.rgrc[0].top;
+                DefWindowProcW(h, m, wp, lp);
+                p.rgrc[0].top = top;
+                if IsZoomed(h).as_bool() {
+                    let dpi = GetDpiForWindow(h);
+                    p.rgrc[0].top += GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                }
+                done
+            }
+            WM_NCHITTEST => {
+                let r = DefWindowProcW(h, m, wp, lp);
+                if r.0 != HTCLIENT as isize {
+                    return Some(r);
+                }
+                let mut p = POINT { x, y };
+                let _ = ScreenToClient(h, &mut p);
+                let id = self.at(p.x, p.y);
+                let k = self.dpi();
+                let edge = !IsZoomed(h).as_bool() && self.before_full.get().is_none() && p.y < (5.0 * k) as i32;
+                Some(LRESULT(match id {
+                    Wid::Maximize => HTMAXBUTTON,
+                    _ if edge => HTTOP,
+                    Wid::Drag => HTCAPTION,
+                    _ => HTCLIENT,
+                } as isize))
+            }
+            // Over the maximise button Windows shows its snap layouts, and sends these in place
+            // of the usual mouse messages.
+            WM_NCMOUSEMOVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONUP | WM_NCLBUTTONDBLCLK if wp.0 == HTMAXBUTTON as usize => {
+                let mut p = POINT { x, y };
+                let _ = ScreenToClient(h, &mut p);
+                let (ux, uy) = self.units(p.x, p.y);
+                match m {
+                    WM_NCMOUSEMOVE => {
+                        self.track(true);
+                        self.with(|a| a.mouse_move(ux, uy));
+                    }
+                    WM_NCLBUTTONUP => {
+                        self.with(|a| a.mouse_up(Mouse::Left, ux, uy, Mods::default()));
+                        self.act();
+                    }
+                    _ => {
+                        self.with(|a| a.mouse_down(Mouse::Left, ux, uy, 1, Mods::default()));
+                    }
+                }
+                done
+            }
+            WM_NCRBUTTONUP if wp.0 == HTCAPTION as usize => {
+                let menu = GetSystemMenu(h, false);
+                let max = IsZoomed(h).as_bool();
+                for (id, on) in [(SC_RESTORE, max), (SC_MOVE, !max), (SC_SIZE, !max), (SC_MAXIMIZE, !max), (SC_MINIMIZE, true), (SC_CLOSE, true)] {
+                    let _ = EnableMenuItem(menu, id, MF_BYCOMMAND | if on { MF_ENABLED } else { MF_GRAYED });
+                }
+                let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, h, None);
+                if pick.0 != 0 {
+                    let _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(pick.0 as usize), LPARAM(0));
+                }
+                done
+            }
+            WM_MOUSEMOVE => {
+                self.track(false);
+                let (ux, uy) = self.units(x, y);
+                self.with(|a| a.mouse_move(ux, uy));
+                self.act();
+                done
+            }
+            WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
+                self.tracking.set(false);
+                self.with(|a| a.mouse_leave());
+                done
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
+                let b = match m {
+                    WM_LBUTTONDOWN | WM_LBUTTONUP => Mouse::Left,
+                    WM_RBUTTONDOWN | WM_RBUTTONUP => Mouse::Right,
+                    WM_MBUTTONDOWN | WM_MBUTTONUP => Mouse::Middle,
+                    _ if wp.0 >> 16 & 0xffff == 1 => Mouse::Back,
+                    _ => Mouse::Forward,
+                };
+                self.button(b, matches!(m, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN), x, y);
+                done
+            }
+            WM_CAPTURECHANGED => {
+                // Another window took the mouse: whatever was being dragged is over.
+                if HWND(lp.0 as *mut _) != h {
+                    self.with(|a| a.drop_grab());
+                }
+                done
+            }
+            WM_MOUSEWHEEL => {
+                let mut p = POINT { x, y };
+                let _ = ScreenToClient(h, &mut p);
+                let (ux, uy) = self.units(p.x, p.y);
+                let turn = -((wp.0 >> 16 & 0xffff) as i16 as f32) / 120.0;
+                self.with(|a| a.wheel(ux, uy, turn, mods()));
+                done
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                self.swallow.set(false);
+                let k = mods();
+                // AltGr arrives as Ctrl+Alt but is there for typing characters.
+                let alt_gr = k.ctrl && GetKeyState(VK_RMENU.0 as i32) < 0;
+                let key = Key { code: wp.0 as u16, ctrl: k.ctrl, shift: k.shift, alt: k.alt };
+                if matches!(key.code, 0x10..=0x12 | 0x5b | 0x5c) || alt_gr {
+                    return None;
+                }
+                let used = self.with(|a| a.key(key)).unwrap_or(false);
+                self.act();
+                if used {
+                    self.swallow.set(true);
+                    done
+                } else {
+                    None
+                }
+            }
+            WM_CHAR => {
+                if !self.swallow.replace(false) {
+                    if let Some(c) = char::from_u32(wp.0 as u32) {
+                        self.with(|a| a.typed(c));
+                    } else {
+                        self.half_char(wp.0 as u16);
+                    }
+                }
+                done
+            }
+            WM_SYSCHAR if self.swallow.replace(false) => done,
+            WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
+                let c = self.app.try_borrow().map(|a| a.ui.cursor()).unwrap_or_default();
+                let id = match c {
+                    Cursor::Arrow => IDC_ARROW,
+                    Cursor::Text => IDC_IBEAM,
+                    Cursor::SizeH => IDC_SIZEWE,
+                    Cursor::Hand => IDC_HAND,
+                };
+                SetCursor(LoadCursorW(None, id).ok());
+                Some(LRESULT(1))
+            }
+            WM_ACTIVATE => {
+                let on = wp.0 & 0xffff != 0;
+                let now = self.now();
+                self.left_at.set((!on).then_some(now));
+                self.with(|a| a.focus_changed(on));
+                None
+            }
+            WM_DPICHANGED => {
+                let r = *(lp.0 as *const RECT);
+                let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                self.all.set(true);
+                self.dirty.set(true);
+                done
+            }
+            WM_SETTINGCHANGE => {
+                let dark = reg::apps_use_dark();
+                self.with(|a| {
+                    if a.system_dark != dark {
+                        a.system_dark = dark;
+                        a.restyle();
+                    }
+                });
+                None
+            }
+            WM_DEVICECHANGE => {
+                self.with(|a| a.look_around());
+                None
+            }
+            WM_COPYDATA => {
+                let d = &*(lp.0 as *const COPYDATASTRUCT);
+                if d.dwData != OPEN_TAG || d.cbData > 1 << 20 || d.lpData.is_null() {
+                    return done;
+                }
+                let body = std::slice::from_raw_parts(d.lpData as *const u8, d.cbData as usize);
+                let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else { return done };
+                let places: Vec<String> = v["places"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default();
+                if v["tab"] == false {
+                    self.with(|a| a.acts.push(Act::NewWindow(places)));
+                } else {
+                    let asked = places.iter().filter_map(|p| Place::typed(p, None)).collect::<Vec<_>>();
+                    self.with(|a| if asked.is_empty() { a.add_tab(vec![Place::Home], true) } else { open_all(a, asked) });
+                    if IsIconic(h).as_bool() {
+                        let _ = ShowWindow(h, SW_RESTORE);
+                    }
+                    let _ = SetForegroundWindow(h);
+                }
+                Some(LRESULT(1))
+            }
+            WM_QUERYENDSESSION => {
+                self.remember_place();
+                self.with(|a| a.save());
+                Some(LRESULT(1))
+            }
+            WM_CLOSE => {
+                self.remember_place();
+                self.with(|a| a.save());
+                let _ = DestroyWindow(h);
+                done
+            }
+            WM_DESTROY => {
+                self.quit.set(true);
+                PostQuitMessage(0);
+                done
+            }
+            _ => None,
+        }
+    }
+
+    /// Characters outside the basic plane, such as emoji, arrive in two halves.
+    fn half_char(&self, u: u16) {
+        thread_local!(static HIGH: Cell<u16> = const { Cell::new(0) });
+        if (0xd800..0xdc00).contains(&u) {
+            HIGH.set(u);
+        } else if let Some(Ok(c)) = char::decode_utf16([HIGH.replace(0), u]).next() {
+            self.with(|a| a.typed(c));
+        }
+    }
+
+    /// Asks Windows to say when the mouse leaves.
+    unsafe fn track(&self, frame: bool) {
+        if !self.tracking.replace(true) {
+            let flags = if frame { TME_LEAVE | TME_NONCLIENT } else { TME_LEAVE };
+            let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: flags, hwndTrack: self.hwnd.get(), dwHoverTime: 0 });
+        }
+    }
+}
+
+unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(w) = win() {
+        if w.hwnd.get() == h {
+            if let Some(r) = w.message(h, m, wp, lp) {
+                return r;
+            }
+        }
+    }
+    DefWindowProcW(h, m, wp, lp)
+}
+
+/// How long the app has been running, for measuring startup.
+#[allow(dead_code)]
+pub fn uptime() -> Option<Duration> {
+    win().map(|w| w.start.elapsed())
+}
