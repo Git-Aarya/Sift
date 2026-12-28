@@ -20,7 +20,7 @@ use windows::Win32::UI::Shell::PropertiesSystem::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{read, Ask, Classic, Failure, Handler, Out, Outcome, Tell};
+use super::{read, Ask, Classic, Failure, Handler, Out, Outcome, Tell, Wish};
 
 type Res<T> = windows::core::Result<T>;
 
@@ -351,9 +351,45 @@ fn act(ask: Ask) -> Tell {
                 done(r, p)
             }
             Ask::Eject(p) => done(verb(std::slice::from_ref(&p), "eject"), p),
+            Ask::Windows(w) => windows_side(w),
             _ => Tell::Done(Outcome::default()),
         }
     }
+}
+
+/// Where Windows keeps programs, menus and settings. A home of its own, as tests have, keeps its
+/// hands off all of them.
+fn places() -> Result<integrate::Places, String> {
+    let Some(home) = std::env::var_os("SIFT_HOME").map(PathBuf::from) else { return integrate::Places::real() };
+    Ok(integrate::Places {
+        programs: home.join("Programs"),
+        start_menu: home.join("Start menu"),
+        desktop: home.join("Desktop"),
+        settings: home.clone(),
+        data: home,
+        registry: "Software\\Sift test\\".into(),
+    })
+}
+
+/// Tells Windows about this program, or takes that back.
+fn windows_side(wish: Wish) -> Tell {
+    let places = match places() {
+        Ok(p) => p,
+        Err(e) => return Tell::Windows { state: Default::default(), wrong: Some(e) },
+    };
+    let me = std::env::current_exe().unwrap_or_default();
+    let install = || integrate::install(&places, &me, env!("CARGO_PKG_VERSION"));
+    // Windows remembers where the program is, so that has to be a place where it stays.
+    let there = || integrate::state(&places).installed.map_or_else(install, Ok);
+    let r = match wish {
+        Wish::Look => Ok(()),
+        Wish::Turn(way, true) => there().and_then(|exe| integrate::turn(&places, way, true, &exe)),
+        Wish::Turn(way, false) => integrate::turn(&places, way, false, &me),
+        Wish::Keys(k) => there().and_then(|exe| integrate::set_hotkey(&places, k, &exe)),
+        Wish::Install => install().map(|_| ()),
+        Wish::Remove { settings } => integrate::remove(&places, settings),
+    };
+    Tell::Windows { state: integrate::state(&places), wrong: r.err() }
 }
 
 /// An error without the code Windows adds to it.
