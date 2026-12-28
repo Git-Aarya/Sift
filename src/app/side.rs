@@ -4,8 +4,9 @@ use connect::Service;
 use gfx::{Color, Rect};
 
 use super::place::{drive_glyph, service_glyph, Names, Place};
-use super::{App, Grab};
-use crate::cmd::Cmd;
+use super::input::Mods;
+use super::{App, Focus, Grab};
+use crate::cmd::{Cmd, Key};
 use crate::config::Config;
 use crate::sys::fmt;
 use crate::ui::theme::TAGS;
@@ -77,11 +78,14 @@ pub struct Side {
     pub stale: bool,
     pub scroll: Scroll,
     pub area: Rect,
+    /// The row the keyboard is on, and whether it has to be scrolled to.
+    pub at: usize,
+    see: bool,
 }
 
 impl Default for Side {
     fn default() -> Self {
-        Self { rows: Vec::new(), stale: true, scroll: Scroll::default(), area: Rect::default() }
+        Self { rows: Vec::new(), stale: true, scroll: Scroll::default(), area: Rect::default(), at: 0, see: false }
     }
 }
 
@@ -182,6 +186,109 @@ pub fn draw_mark(ui: &mut Ui, r: Rect) {
 }
 
 impl App {
+    /// Gives the keyboard to the sidebar.
+    pub fn focus_side(&mut self) {
+        if !self.cfg.sidebar {
+            self.cfg.sidebar = true;
+            self.changed();
+        }
+        self.leave_fields();
+        let here = &self.here().place;
+        // On the open place, or where the keyboard was the last time.
+        if let Some(at) = self.side.rows.iter().position(|r| r.place() == Some(here)) {
+            self.side.at = at;
+        }
+        self.side.see = true;
+        self.focus = Focus::Side;
+    }
+
+    /// Moves the keyboard on: from the files to the other side of a split view, to the sidebar,
+    /// and back again.
+    pub fn next_focus(&mut self, back: bool) {
+        if self.focus == Focus::Filter && !back {
+            self.focus = Focus::Files;
+            return;
+        }
+        let t = &self.tabs[self.tab];
+        let stops = t.panes.len() + (self.side.area.h > 0.0) as usize;
+        let at = if self.focus == Focus::Side { t.panes.len() } else { t.active };
+        let to = (at + if back { stops - 1 } else { 1 }) % stops;
+        if to == t.panes.len() {
+            return self.focus_side();
+        }
+        self.leave_fields();
+        self.activate(to as u8);
+        self.focus = Focus::Files;
+        self.ui.show_focus = true;
+    }
+
+    /// A key while the sidebar has the keyboard. Returns whether it meant something there.
+    pub fn side_key(&mut self, k: Key) -> bool {
+        let n = self.side.rows.len();
+        let named = |r: &Row| !r.title.is_empty();
+        let at = self.side.at.min(n.max(1) - 1);
+        let Some(row) = self.side.rows.get(at) else { return false };
+        let folded = if let What::Head { folded } = row.what { Some(folded) } else { None };
+        let rows = &self.side.rows;
+        let to = match k.code {
+            _ if k.alt => return false,
+            0x26 => (0..at).rev().find(|&i| named(&rows[i])),
+            0x28 => (at + 1..n).find(|&i| named(&rows[i])),
+            0x24 | 0x21 => Some(0),
+            0x23 | 0x22 => (0..n).rev().find(|&i| named(&rows[i])),
+            0x25 if folded == Some(false) => {
+                self.click_side(at, Mods::default());
+                None
+            }
+            0x25 => (0..at).rev().find(|&i| rows[i].section == row.section && matches!(rows[i].what, What::Head { .. }) && named(&rows[i])),
+            0x27 if folded == Some(true) => {
+                self.click_side(at, Mods::default());
+                None
+            }
+            0x27 if folded.is_some() => Some(at + 1),
+            // Enter goes on in the files. With space, the keyboard stays here.
+            0x0d | 0x20 => {
+                if k.code == 0x0d && folded.is_none() {
+                    self.focus = Focus::Files;
+                }
+                self.click_side(at, Mods { ctrl: k.ctrl, ..Default::default() });
+                None
+            }
+            0x5d | 0x79 if k.code == 0x5d || k.shift => {
+                let (id, items) = if folded.is_some() { (Wid::SideFold(at as u16), self.section_items()) } else { (Wid::Side(at as u16), self.side_items(at)) };
+                let from = self.ui.rect_of(id).unwrap_or_default();
+                self.open_menu(items, from, Wid::None);
+                None
+            }
+            // What is on the right has nothing to do with this key while the keyboard is here.
+            0x1b => {
+                self.focus = Focus::Files;
+                None
+            }
+            0x27 | 0x2e | 0x71 => None,
+            _ => return false,
+        };
+        if let Some(to) = to.filter(|&t| t < n) {
+            self.side.at = to;
+        }
+        self.side.see = true;
+        true
+    }
+
+    fn click_side(&mut self, at: usize, m: Mods) {
+        let head = matches!(self.side.rows.get(at).map(|r| &r.what), Some(What::Head { .. }));
+        self.click(if head { Wid::SideFold(at as u16) } else { Wid::Side(at as u16) }, m);
+    }
+
+    /// Goes to the next row that starts with a letter.
+    pub fn side_jump(&mut self, ch: char) {
+        let (n, at) = (self.side.rows.len(), self.side.at);
+        let starts = |r: &Row| r.title.chars().next().is_some_and(|c| c.to_lowercase().eq(ch.to_lowercase()));
+        if let Some(to) = (1..=n).map(|d| (at + d) % n).find(|&i| starts(&self.side.rows[i])) {
+            (self.side.at, self.side.see) = (to, true);
+        }
+    }
+
     pub fn draw_side(&mut self, mut r: Rect) {
         if std::mem::take(&mut self.side.stale) {
             self.side.rows = make(&self.cfg, Names { cfg: &self.cfg, world: &self.world });
@@ -231,9 +338,15 @@ impl App {
 
         r.cut_top(4.0);
         self.side.area = r;
-        let App { ui, side, tabs, tab, grab, .. } = self;
+        let App { ui, side, tabs, tab, grab, focus, .. } = self;
         let here = &tabs[*tab].pane().place;
         let total: f32 = side.rows.iter().map(Row::height).sum::<f32>() + 8.0;
+        let keyed = (*focus == Focus::Side).then_some(side.at);
+        if std::mem::take(&mut side.see) {
+            let above = side.rows.iter().take(side.at).map(Row::height).sum();
+            (side.scroll.content, side.scroll.view) = (total, r.h);
+            side.scroll.reveal(above, side.rows.get(side.at).map_or(0.0, Row::height), 6.0);
+        }
         side.scroll.step(ui, total, r.h);
         ui.c.push_clip(r);
         ui.hit(Wid::SideBlank, r);
@@ -254,6 +367,10 @@ impl App {
                 let id = Wid::SideFold(i as u16);
                 let hit = Rect::new(b.x, b.y + 8.0, b.w, 24.0);
                 ui.hit(id, hit);
+                if keyed == Some(i) {
+                    let c = ui.t.link;
+                    ui.c.stroke(hit, 7.0, c);
+                }
                 let g = ui.glow(id);
                 let f = ui.f.tiny;
                 let c = c3.mix(c2, g);
@@ -273,6 +390,10 @@ impl App {
                 ui.c.round(r, 7.0, c);
             } else {
                 ui.wash(id, r, 7.0);
+            }
+            if keyed == Some(i) {
+                let c = ui.t.link;
+                ui.c.stroke_w(r, 7.0, 1.5, gfx::Corners::ALL, c);
             }
             let alpha = if lifted { 0.35 } else { 1.0 };
             let quiet = matches!(row.what, What::Do(_));
