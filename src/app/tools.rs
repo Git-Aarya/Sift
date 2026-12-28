@@ -72,13 +72,30 @@ impl App {
 
     fn pack(&mut self, from: Vec<PathBuf>, to: PathBuf, level: u8, password: Option<String>, erase: bool) {
         let what = format!("compressing {}", things(&from));
+        let since = fileops::now();
         self.start(capital(&what), glyph::ZIP, Ask::Compress { from: from.clone(), to, level, password }, move |app, o| {
             let fine = o.failed.is_empty() && !o.stopped;
             let made = app.made(&what, "That couldn't be compressed", &o);
             if fine && erase && !made.is_empty() {
-                app.bin(from);
+                app.bin_packed(from, since);
             }
         });
+    }
+
+    /// Puts originals in the Recycle Bin after they were packed, except for those that somebody
+    /// worked on meanwhile. What is in the archive is out of date then.
+    fn bin_packed(&mut self, from: Vec<PathBuf>, since: u64) {
+        self.work.run(
+            move || from.into_iter().partition(|p| fileops::touched_since(p, since, &Default::default()).is_none()),
+            |app, (same, changed): (Vec<PathBuf>, Vec<PathBuf>)| {
+                if !changed.is_empty() {
+                    app.warn(format!("{} changed while being packed and wasn\u{2019}t deleted", capital(&things(&changed))));
+                }
+                if !same.is_empty() {
+                    app.bin(same);
+                }
+            },
+        );
     }
 
     pub fn compress_as(&mut self) {
