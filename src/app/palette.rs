@@ -53,11 +53,19 @@ const CHIPS: [(Only, &str, &str); 7] = [
     (Only::Commands, "Commands", ""),
 ];
 
-/// Choosing a folder in place of opening something.
+/// Choosing a folder in place of opening something, or a file with one of a few endings.
 struct Pick {
     title: String,
     glyph: char,
+    ends: Ends,
     then: Rc<dyn Fn(&mut App, PathBuf)>,
+}
+
+/// Endings in lower case. Empty when a folder is wanted.
+type Ends = &'static [&'static str];
+
+fn ends_with(p: &Path, ends: Ends) -> bool {
+    p.extension().is_some_and(|e| ends.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 pub struct Palette {
@@ -192,7 +200,7 @@ struct Look {
     typed: Option<PathBuf>,
     recent: Vec<Opened>,
     visits: std::collections::BTreeMap<String, u32>,
-    picking: bool,
+    picking: Option<Ends>,
     /// The app knows the programs, so their links in the start menu aren't needed.
     programs: bool,
     index: super::search::Opened,
@@ -226,7 +234,10 @@ impl Look {
             self.address(p, &mut got);
             return got;
         }
-        let filter = CHIPS.iter().find(|c| c.0 == self.only).map_or("", |c| c.2);
+        let filter = match self.picking {
+            Some(ends) if !ends.is_empty() => format!("ext:{} ", ends.join(",")),
+            _ => CHIPS.iter().find(|c| c.0 == self.only).map_or("", |c| c.2).to_string(),
+        };
         let q = super::parse_query(&format!("{filter}{}", self.text));
         if q.words.is_empty() && q.exts.is_empty() && q.path.is_empty() && q.text.is_none() && self.text.trim().is_empty() {
             return got;
@@ -281,11 +292,16 @@ impl Look {
         got
     }
 
+    /// Whether something can be chosen, or leads to what can be.
+    fn wanted(&self, p: &Path, dir: bool) -> bool {
+        self.picking.is_none_or(|e| dir || ends_with(p, e))
+    }
+
     /// Before anything is typed: what was opened last, and where someone goes the most.
     fn habits(&self, got: &mut Got) {
         let near = |p: &Path| !p.as_os_str().as_encoded_bytes().starts_with(b"\\\\");
-        if matches!(self.only, Only::All | Only::Files) && !self.picking {
-            for o in self.recent.iter().filter(|o| near(&o.path)) {
+        if matches!(self.only, Only::All | Only::Files) && self.picking.is_none_or(|e| !e.is_empty()) {
+            for o in self.recent.iter().filter(|o| near(&o.path) && self.picking.is_none_or(|e| ends_with(&o.path, e))) {
                 if got.rows.len() >= if self.only == Only::All { 6 } else { 30 } {
                     break;
                 }
@@ -296,10 +312,10 @@ impl Look {
                 }
             }
         }
-        if matches!(self.only, Only::All | Only::Folders) || self.picking {
+        if matches!(self.only, Only::All | Only::Folders) || self.picking.is_some() {
             let mut often: Vec<(&String, &u32)> = self.visits.iter().filter(|v| near(Path::new(v.0))).collect();
             often.sort_by_key(|v| std::cmp::Reverse(v.1));
-            let most = if self.only == Only::All && !self.picking { 6 } else { 20 };
+            let most = if self.only == Only::All && self.picking.is_none() { 6 } else { 20 };
             let folders = often.into_iter().take(most * 2).filter(|v| Path::new(v.0).is_dir()).take(most);
             got.rows.extend(folders.map(|v| file_row(list::real_name(Path::new(v.0)), true, 0, "Folders you use a lot")));
         }
@@ -314,7 +330,7 @@ impl Look {
             let mut r = file_row(p.to_path_buf(), super::search::is_folder(m.attrs), m.modified, "Go to");
             r.title = text.to_string();
             r.note.clear();
-            if !self.picking || matches!(r.what, What::Folder(_)) {
+            if self.wanted(p, matches!(r.what, What::Folder(_))) {
                 got.rows.push(r);
             }
         }
@@ -324,13 +340,13 @@ impl Look {
         };
         let l = list::read(dir, &mut |_| !self.stop.load(Ordering::Relaxed)).unwrap_or_default();
         let mut below: Vec<Row> = (0..l.len())
-            .filter(|&i| !l.entries[i].is_hidden() && (l.entries[i].is_dir() || !self.picking) && l.name(i).to_lowercase().starts_with(&start))
+            .filter(|&i| !l.entries[i].is_hidden() && self.wanted(&l.path(i), l.entries[i].is_dir()) && l.name(i).to_lowercase().starts_with(&start))
             .map(|i| file_row(l.path(i), l.entries[i].is_dir(), l.entries[i].modified, "In this folder"))
             .collect();
         below.sort_by_cached_key(|r| (matches!(r.what, What::File(_)), r.title.to_lowercase()));
         below.retain(|r| !matches!(&r.what, What::Folder(q) | What::File(q) if q == p));
         below.truncate(MOST);
-        if there.is_none() && self.picking && below.is_empty() && dir.is_dir() {
+        if there.is_none() && self.picking.is_some_and(|e| e.is_empty()) && below.is_empty() && dir.is_dir() {
             got.rows.push(Row::new(What::Make(p.to_path_buf()), format!("Create {text}"), glyph::NEW_FOLDER, "New folder"));
         }
         got.rows.append(&mut below);
@@ -349,14 +365,22 @@ impl App {
 
     /// Lets the person choose a folder.
     pub fn pick_folder(&mut self, title: impl Into<String>, glyph: char, then: impl Fn(&mut App, PathBuf) + 'static) {
-        self.show_palette(Some(Pick { title: title.into(), glyph, then: Rc::new(then) }));
+        self.show_palette(Some(Pick { title: title.into(), glyph, ends: &[], then: Rc::new(then) }));
+    }
+    /// Lets the person choose a file with one of these endings.
+    pub fn pick_file(&mut self, title: impl Into<String>, glyph: char, ends: Ends, then: impl Fn(&mut App, PathBuf) + 'static) {
+        self.show_palette(Some(Pick { title: title.into(), glyph, ends, then: Rc::new(then) }));
     }
 
     fn show_palette(&mut self, pick: Option<Pick>) {
         self.menu = None;
         self.palette = Some(Box::new(Palette {
             field: Field::new(""),
-            only: if pick.is_some() { Only::Folders } else { Only::All },
+            only: match &pick {
+                Some(p) if p.ends.is_empty() => Only::Folders,
+                Some(_) => Only::Files,
+                None => Only::All,
+            },
             pick,
             near: Vec::new(),
             far: Vec::new(),
@@ -454,7 +478,7 @@ impl App {
         }
         let typed = if is_path(&text) { Place::typed(&text, here.as_deref()) } else { None };
         let typed = typed.and_then(|t| if let Place::Folder(f) = t { Some(f) } else { None });
-        let look = Look { text, only: p.only, typed, recent, visits, picking: p.pick.is_some(), programs, index, stop: p.stop.clone() };
+        let look = Look { text, only: p.only, typed, recent, visits, picking: p.pick.as_ref().map(|p| p.ends), programs, index, stop: p.stop.clone() };
         let run = p.run;
         p.waiting = true;
         self.merge();
@@ -723,9 +747,16 @@ impl App {
         let Some(p) = &self.palette else { return };
         let Some(what) = p.rows.get(i).map(|r| r.what.clone()) else { return };
         if let Some(pick) = &p.pick {
-            let then = pick.then.clone();
+            let (then, ends) = (pick.then.clone(), pick.ends);
             match what {
-                What::Folder(f) => {
+                // The file is somewhere in here.
+                What::Folder(f) if !ends.is_empty() => {
+                    if let Some(p) = &mut self.palette {
+                        p.field.set(&format!("{}\\", f.to_string_lossy().trim_end_matches('\\')));
+                    }
+                    self.palette_changed();
+                }
+                What::File(f) | What::Folder(f) => {
                     self.close_palette();
                     then(self, f);
                 }
@@ -912,7 +943,8 @@ impl App {
             }
         } else {
             // What this is for has to stay in sight once something is typed.
-            let hint = "Type part of a folder\u{2019}s name, or a path. A folder that isn\u{2019}t there yet can be made.";
+            let file = p.pick.as_ref().is_some_and(|k| !k.ends.is_empty());
+            let hint = if file { "Type part of the file\u{2019}s name, or a path." } else { "Type part of a folder\u{2019}s name, or a path. A folder that isn\u{2019}t there yet can be made." };
             let text = p.pick.as_ref().filter(|_| !p.field.text.is_empty()).map_or(hint, |k| &k.title);
             ui.small(text, Rect::new(row.x + 2.0, row.y, row.w, 24.0), if text == hint { c3 } else { c2 });
         }
@@ -957,6 +989,8 @@ impl App {
         ui.c.line_h(r.x, foot.y, r.w, line);
         let what = p.rows.get(p.at).map(|r| &r.what);
         let hints: &[(&str, &str)] = match (&p.pick, what) {
+            (Some(k), Some(What::Folder(_))) if !k.ends.is_empty() => &[("Enter", "Look in here"), ("Esc", "Cancel")],
+            (Some(k), _) if !k.ends.is_empty() => &[("Enter", "Choose this file"), ("Esc", "Cancel")],
             (Some(_), _) => &[("Enter", "Choose this folder"), ("Esc", "Cancel")],
             (None, Some(What::Program(_))) => &[("Enter", "Open"), ("Ctrl+Shift+Enter", "Run as administrator"), ("Alt+Enter", "All results"), ("Tab", "Filter")],
             (None, Some(What::File(_) | What::Folder(_))) => &[("Enter", "Open"), ("Ctrl+Enter", "Show in its folder"), ("Alt+Enter", "All results"), ("Tab", "Filter")],
@@ -1151,16 +1185,18 @@ mod tests {
         std::fs::create_dir_all(dir.join("Reports")).unwrap();
         std::fs::create_dir_all(dir.join("Recipes")).unwrap();
         std::fs::write(dir.join("Readme.txt"), "x").unwrap();
-        let find = |text: &str, picking: bool| {
+        let find = |text: &str, picking: Option<Ends>| {
             let p = dir.join(text);
             let text = p.to_string_lossy().into_owned();
             let look = Look { text, only: Only::All, typed: Some(p), recent: Vec::new(), visits: Default::default(), picking, programs: false, index: Default::default(), stop: Default::default() };
             look.find().rows.into_iter().map(|r| r.title.trim_start_matches(&*dir.to_string_lossy()).to_string()).collect::<Vec<_>>()
         };
-        assert_eq!(find("re", false), ["Recipes", "Reports", "Readme.txt"]);
-        assert_eq!(find("re", true), ["Recipes", "Reports"]);
-        assert_eq!(find("Reports", false), ["\\Reports"]);
-        let new = find("New one", true);
+        assert_eq!(find("re", None), ["Recipes", "Reports", "Readme.txt"]);
+        assert_eq!(find("re", Some(&[])), ["Recipes", "Reports"]);
+        assert_eq!(find("re", Some(&["md"])), ["Recipes", "Reports"]);
+        assert_eq!(find("re", Some(&["md", "txt"])), ["Recipes", "Reports", "Readme.txt"]);
+        assert_eq!(find("Reports", None), ["\\Reports"]);
+        let new = find("New one", Some(&[]));
         assert!(new.len() == 1 && new[0].starts_with("Create ") && new[0].ends_with("New one"), "{new:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
