@@ -271,6 +271,8 @@ config! {
     workspaces: Vec<Workspace> = Vec::new(),
     /// How often each folder is opened, for ranking suggestions. Never leaves this PC.
     visits: BTreeMap<String, u32> = BTreeMap::new(),
+    /// The same for programs that were started from the search.
+    launches: BTreeMap<String, u32> = BTreeMap::new(),
     recent: Vec<Opened> = Vec::new(),
     keys: BTreeMap<String, String> = BTreeMap::new(),
 
@@ -394,13 +396,22 @@ impl Config {
         self.recent.truncate(80);
     }
 
-    /// Notes a visit. The list is halved when it gets long, which slowly forgets old habits.
+    /// Notes a visit to a folder.
     pub fn visited(&mut self, key: &str) {
-        *self.visits.entry(key.to_string()).or_insert(0) += 1;
-        if self.visits.len() > 400 {
-            self.visits.values_mut().for_each(|v| *v /= 2);
-            self.visits.retain(|_, v| *v > 0);
-        }
+        count(&mut self.visits, key);
+    }
+    /// Notes that a program was started.
+    pub fn launched(&mut self, name: &str) {
+        count(&mut self.launches, name);
+    }
+}
+
+/// Counts one more. The list is halved when it gets long, which slowly forgets old habits.
+fn count(all: &mut BTreeMap<String, u32>, key: &str) {
+    *all.entry(key.to_string()).or_insert(0) += 1;
+    if all.len() > 400 {
+        all.values_mut().for_each(|v| *v /= 2);
+        all.retain(|_, v| *v > 0);
     }
 }
 
