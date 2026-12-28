@@ -221,7 +221,8 @@ fn open_first(app: &mut App, places: &[String]) {
     }
     open_all(app, asked);
     if app.tabs.is_empty() {
-        app.add_tab(vec![Place::Home], true);
+        let p = app.start_place();
+        app.add_tab(vec![p], true);
     }
 }
 
@@ -760,7 +761,10 @@ impl Win {
                     self.with(|a| a.acts.push(Act::NewWindow(places)));
                 } else {
                     let asked = places.iter().filter_map(|p| Place::typed(p, None)).collect::<Vec<_>>();
-                    self.with(|a| if asked.is_empty() { a.add_tab(vec![Place::Home], true) } else { open_all(a, asked) });
+                    self.with(|a| {
+                        let asked = if asked.is_empty() { vec![a.start_place()] } else { asked };
+                        open_all(a, asked);
+                    });
                     self.come_back();
                 }
                 Some(LRESULT(1))
