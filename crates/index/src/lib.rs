@@ -289,8 +289,8 @@ impl Mapping {
     }
 }
 const HEADER: usize = 80;
-const MAGIC: &[u8; 8] = b"FILEIDX4";
-const WIDTH: usize = 41;
+const MAGIC: &[u8; 8] = b"FILEIDX5";
+const WIDTH: usize = 45;
 fn word(data: &[u8], i: usize) -> u64 {
     let mut b = [0; 8];
     b.copy_from_slice(&data[i..i + 8]);
@@ -328,9 +328,427 @@ fn os(bytes: &[u8]) -> Option<OsString> {
     }
     Some(OsString::from_wide(&out))
 }
+
+const ADD_LIMIT: usize = 4 << 20;
+const ROW_LIMIT: usize = 20000;
+#[cfg(test)]
+thread_local! {static MERGE_AT:std::cell::Cell<usize>=const{std::cell::Cell::new(ROW_LIMIT)};}
+fn limit() -> usize {
+    #[cfg(test)]
+    {
+        MERGE_AT.get()
+    }
+    #[cfg(not(test))]
+    {
+        ROW_LIMIT
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Values {
+    size: u64,
+    modified: u64,
+    attrs: u32,
+    count: u32,
+    hint: u8,
+}
+struct Added {
+    name: OsString,
+    parent: usize,
+    id: u64,
+    values: Values,
+}
+#[derive(Default)]
+struct Delta {
+    // None marks a removed base row. Appended rows have their own values.
+    edits: HashMap<usize, Option<Values>>,
+    bits: Vec<u64>,
+    added: Vec<Added>,
+    removed: usize,
+    stamp: Option<(u64, u64)>,
+}
+impl Delta {
+    fn touched(&self, i: usize) -> bool {
+        self.bits
+            .get(i / 64)
+            .is_some_and(|word| word & (1u64 << (i % 64)) != 0)
+    }
+    fn set(&mut self, i: usize, value: Option<Values>, base: usize) {
+        if i >= base {
+            if let Some(v) = value {
+                self.added[i - base].values = v;
+                return;
+            }
+        }
+        if self.bits.len() <= i / 64 {
+            self.bits.resize((base + self.added.len()).div_ceil(64), 0)
+        }
+        self.bits[i / 64] |= 1u64 << (i % 64);
+        if value.is_none() && !self.edits.get(&i).is_some_and(Option::is_none) {
+            self.removed += 1
+        }
+        self.edits.insert(i, value);
+    }
+    fn rows(&self) -> usize {
+        self.edits.len() + self.added.len()
+    }
+}
+fn valid_name(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.len() <= 131072
+        && bytes != b".."
+        && bytes != b"."
+        && !bytes.iter().any(|v| matches!(v, 0 | b'/' | b'\\' | b':'))
+        && (bytes.is_ascii() || os(bytes).is_some())
+}
+
+impl Drive {
+    fn end(&self) -> usize {
+        self.n + self.delta.added.len()
+    }
+    fn len(&self) -> usize {
+        self.end() - 1 - self.delta.removed
+    }
+    fn parent(&self, i: usize) -> usize {
+        if i < self.n {
+            self.parents()[i] as usize
+        } else {
+            self.delta.added[i - self.n].parent
+        }
+    }
+    fn file_id(&self, i: usize) -> u64 {
+        if i < self.n {
+            self.ids()[i]
+        } else {
+            self.delta.added[i - self.n].id
+        }
+    }
+    fn values(&self, i: usize) -> Option<Values> {
+        if self.delta.touched(i) {
+            return self.delta.edits[&i];
+        }
+        if i >= self.n {
+            return self.delta.added.get(i - self.n).map(|r| r.values);
+        }
+        Some(Values {
+            size: self.sizes()[i],
+            modified: self.times()[i],
+            attrs: self.attrs()[i],
+            count: self.counts()[i],
+            hint: self.array::<u8>(44)[i],
+        })
+    }
+    fn alive(&self, i: usize) -> bool {
+        !self.delta.touched(i) || self.delta.edits[&i].is_some()
+    }
+    fn root_stats(&self, stats: &mut Stats) {
+        let files = self.values(0).map_or(0, |v| v.count as u64);
+        stats.files += files;
+        stats.folders += (self.len() as u64).saturating_sub(files);
+    }
+    fn encode(&self, j: &Journal) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        out.extend(b"FILEADD1");
+        for n in [
+            self.meta(64),
+            self.meta(32),
+            self.meta(40),
+            timestamp() as u64,
+            j.data.NextUsn as u64,
+            self.delta.added.len() as u64,
+            self.delta.edits.len() as u64,
+        ] {
+            out.extend(n.to_le_bytes())
+        }
+        let put = |out: &mut Vec<u8>, v: Values| {
+            out.extend(v.size.to_le_bytes());
+            out.extend(v.modified.to_le_bytes());
+            out.extend(v.attrs.to_le_bytes());
+            out.extend(v.count.to_le_bytes());
+            out.push(v.hint)
+        };
+        for a in &self.delta.added {
+            out.extend((a.parent as u32).to_le_bytes());
+            out.extend(a.id.to_le_bytes());
+            put(&mut out, a.values);
+            let name = a.name.as_encoded_bytes();
+            out.extend((name.len() as u32).to_le_bytes());
+            out.extend(name);
+            if out.len() > ADD_LIMIT {
+                return Err(invalid());
+            }
+        }
+        for (&i, &edit) in &self.delta.edits {
+            out.extend((i as u32).to_le_bytes());
+            out.push(edit.is_some() as u8);
+            if let Some(v) = edit {
+                put(&mut out, v)
+            }
+        }
+        out.extend(hash(&out).to_le_bytes());
+        Ok(out)
+    }
+    fn read_delta(&self, path: &Path) -> Option<Delta> {
+        use std::io::Read;
+        let f = File::open(path.with_extension("add")).ok()?;
+        let mut bytes = Vec::new();
+        f.take(ADD_LIMIT as u64 + 1).read_to_end(&mut bytes).ok()?;
+        if !(72..=ADD_LIMIT).contains(&bytes.len()) {
+            return None;
+        }
+        let end = bytes.len() - 8;
+        let b = &bytes[..end];
+        if &b[..8] != b"FILEADD1"
+            || word(b, 8) != self.meta(64)
+            || word(b, 16) != self.meta(32)
+            || word(b, 24) != self.meta(40)
+            || word(b, 40) < self.meta(48)
+            || hash(b) != word(&bytes, end)
+        {
+            return None;
+        }
+        let n = usize::try_from(word(b, 48)).ok()?;
+        let m = usize::try_from(word(b, 56)).ok()?;
+        if n.checked_add(m)? > ROW_LIMIT {
+            return None;
+        }
+        let mut delta = Delta {
+            stamp: Some((word(b, 32), word(b, 40))),
+            ..Default::default()
+        };
+        let mut rest = &b[64..];
+        fn take<const N: usize>(rest: &mut &[u8]) -> Option<[u8; N]> {
+            let (a, b) = rest.split_at_checked(N)?;
+            *rest = b;
+            a.try_into().ok()
+        }
+        fn u32le(rest: &mut &[u8]) -> Option<u32> {
+            Some(u32::from_le_bytes(take(rest)?))
+        }
+        fn values(rest: &mut &[u8]) -> Option<Values> {
+            Some(Values {
+                size: u64::from_le_bytes(take(rest)?),
+                modified: u64::from_le_bytes(take(rest)?),
+                attrs: u32le(rest)?,
+                count: u32le(rest)?,
+                hint: take::<1>(rest)?[0],
+            })
+        }
+        for i in self.n..self.n + n {
+            let parent = u32le(&mut rest)? as usize;
+            if parent >= i {
+                return None;
+            }
+            let attrs = if parent < self.n {
+                self.attrs()[parent]
+            } else {
+                delta.added[parent - self.n].values.attrs
+            };
+            if attrs & 0x410 != 16 {
+                return None;
+            }
+            let id = u64::from_le_bytes(take(&mut rest)?);
+            let values = values(&mut rest)?;
+            let length = u32le(&mut rest)? as usize;
+            let (bytes, tail) = rest.split_at_checked(length)?;
+            rest = tail;
+            if !valid_name(bytes) {
+                return None;
+            }
+            delta.added.push(Added {
+                name: os(bytes)?,
+                parent,
+                id,
+                values,
+            });
+        }
+        for _ in 0..m {
+            let i = u32le(&mut rest)? as usize;
+            if i >= self.n + n || delta.touched(i) {
+                return None;
+            }
+            let edit = match take::<1>(&mut rest)?[0] {
+                0 if i != 0 => None,
+                1 if i < self.n => {
+                    let v = values(&mut rest)?;
+                    if (v.attrs ^ self.attrs()[i]) & 0x410 != 0 {
+                        return None;
+                    }
+                    Some(v)
+                }
+                _ => return None,
+            };
+            delta.set(i, edit, self.n);
+        }
+        rest.is_empty().then_some(delta)
+    }
+}
+
+impl Drive {
+    fn adjust(&mut self, mut parent: usize, old: (u64, u32), new: (u64, u32)) -> io::Result<()> {
+        if old == new {
+            return Ok(());
+        }
+        loop {
+            let mut v = self.values(parent).ok_or_else(invalid)?;
+            v.size = v.size.saturating_sub(old.0).saturating_add(new.0);
+            v.count = v.count.saturating_sub(old.1).saturating_add(new.1);
+            self.delta.set(parent, Some(v), self.n);
+            if parent == 0 {
+                return Ok(());
+            }
+            parent = self.parent(parent)
+        }
+    }
+    fn append(&mut self, parent: usize, row: Row, pending: &mut Vec<usize>) -> io::Result<()> {
+        let dir = row.attrs & 16 != 0;
+        let prior = self.values(parent).ok_or_else(invalid)?.hint;
+        let hint = hint(prior, &row, false);
+        let values = Values {
+            size: if dir { 0 } else { row.size },
+            count: u32::from(!dir),
+            modified: row.modified,
+            attrs: row.attrs,
+            hint,
+        };
+        self.adjust(parent, (0, 0), (values.size, values.count))?;
+        if row.attrs & 0x410 == 16 {
+            pending.push(self.end())
+        }
+        self.delta.added.push(Added {
+            name: row.name,
+            id: row.id,
+            parent,
+            values,
+        });
+        Ok(())
+    }
+    // Parents always precede children, so a deleted branch only needs one forward pass.
+    fn update_rows(
+        &mut self,
+        dirty: &[usize],
+        root: &Row,
+        policy: &Policy,
+        c: &AtomicBool,
+    ) -> io::Result<Option<u64>> {
+        let mut pending = Vec::new();
+        let mut buf = vec![0; 8192];
+        let mut reread = 0;
+        let mut orphaned = false;
+        let mut v = self.values(0).ok_or_else(invalid)?;
+        if v.modified != root.modified || v.attrs != root.attrs {
+            v.modified = root.modified;
+            v.attrs = root.attrs;
+            self.delta.set(0, Some(v), self.n);
+        }
+        for &i in dirty {
+            if c.load(Ordering::Relaxed) {
+                return Err(cancelled());
+            }
+            let mut p = i;
+            while p != 0 && self.alive(p) {
+                p = self.parent(p)
+            }
+            if p != 0 {
+                continue;
+            }
+            let dir = self.path(i);
+            if dir.as_os_str().is_empty() {
+                return Err(invalid());
+            }
+            let current = match read(&dir, &mut buf, c) {
+                Ok(rows) => rows,
+                Err(e) if i == 0 => return Err(e),
+                Err(_) => Vec::new(),
+            };
+            reread += 1;
+            let mut rows: HashMap<OsString, Row> = current
+                .into_iter()
+                .filter(|v| !policy.skip(&dir, v))
+                .map(|row| (row.name.clone(), row))
+                .collect();
+            let prior = self.values(i).ok_or_else(invalid)?.hint;
+            for child in self.child_rows(i) {
+                let old = self.values(child).ok_or_else(invalid)?;
+                let name = os(self.name(child)).ok_or_else(invalid)?;
+                if let Some(row) = rows
+                    .get(&name)
+                    .filter(|r| r.id == self.file_id(child) && (r.attrs ^ old.attrs) & 0x410 == 0)
+                {
+                    let updated = Values {
+                        modified: row.modified,
+                        attrs: row.attrs,
+                        hint: hint(prior, row, false),
+                        size: if row.attrs & 16 != 0 {
+                            old.size
+                        } else {
+                            row.size
+                        },
+                        ..old
+                    };
+                    // A directory hidden or revealed by an attribute change also reranks its descendants.
+                    if old.attrs & 16 != 0 && old.hint != updated.hint {
+                        return Ok(None);
+                    }
+                    if old != updated {
+                        self.adjust(i, (old.size, old.count), (updated.size, updated.count))?;
+                        self.delta.set(child, Some(updated), self.n);
+                    }
+                    rows.remove(&name);
+                } else {
+                    self.adjust(i, (old.size, old.count), (0, 0))?;
+                    self.delta.set(child, None, self.n);
+                    orphaned |= old.attrs & 16 != 0;
+                }
+                if self.delta.rows() > limit() {
+                    return Ok(None);
+                }
+            }
+            for row in rows.into_values() {
+                self.append(i, row, &mut pending)?;
+                if self.delta.rows() > limit() {
+                    return Ok(None);
+                }
+            }
+        }
+        if orphaned {
+            for i in 1..self.end() {
+                if i % 4096 == 0 && c.load(Ordering::Relaxed) {
+                    return Err(cancelled());
+                }
+                if !self.alive(self.parent(i)) && self.alive(i) {
+                    self.delta.set(i, None, self.n);
+                    if self.delta.rows() > limit() {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        while let Some(parent) = pending.pop() {
+            if c.load(Ordering::Relaxed) {
+                return Err(cancelled());
+            }
+            let dir = self.path(parent);
+            reread += 1;
+            if let Ok(rows) = read(&dir, &mut buf, c) {
+                for row in rows {
+                    if !policy.skip(&dir, &row) {
+                        self.append(parent, row, &mut pending)?;
+                        if self.delta.rows() > limit() {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(reread))
+    }
+}
+
 struct Drive {
     map: Mapping,
     n: usize,
+    delta: Delta,
 }
 impl Drive {
     fn open(path: &Path) -> io::Result<Self> {
@@ -346,41 +764,44 @@ impl Drive {
         {
             return Err(invalid());
         }
-        let d = Self { map, n };
+        let mut d = Self {
+            map,
+            n,
+            delta: Delta::default(),
+        };
         let offsets = d.offsets();
         let parents = d.parents();
         let names = d.names();
         if offsets[0] != 0 || parents[0] != 0 {
             return Err(invalid());
         }
-        for i in 0..n {
-            let a = offsets[i] as usize;
-            let b = offsets.get(i + 1).map_or(names.len(), |v| *v as usize);
-            if b <= a + 1
-                || b > names.len()
-                || names[b - 1] != 0
-                || b - a > 131073
-                || i > 0 && parents[i] as usize >= i
-            {
-                return Err(invalid());
-            }
-            let bytes = &names[a..b - 1];
-            if bytes.contains(&0)
-                || i > 0
-                    && (bytes == b".."
-                        || bytes == b"."
-                        || bytes.iter().any(|v| matches!(v, b'/' | b'\\' | b':')))
-                || !bytes.is_ascii() && std::str::from_utf8(bytes).is_err() && os(bytes).is_none()
-            {
-                return Err(invalid());
-            }
-        }
-        if !d.path(0).is_absolute() {
+        // A branch-free reduction lets the compiler compare several rows together.
+        let bad = offsets.windows(2).zip(&parents[1..]).enumerate().fold(
+            false,
+            |bad, (i, (pair, &parent))| {
+                bad | (pair[1] <= pair[0])
+                    | !(2..=131073).contains(&pair[1].wrapping_sub(pair[0]))
+                    | (parent as usize > i)
+            },
+        );
+        if bad || !(2..=131073).contains(&names.len().saturating_sub(offsets[n - 1] as usize)) {
             return Err(invalid());
         }
+        // Validate lengths and parent order at open. Validate components before using them as paths.
+        if d.name(0).contains(&0) || !d.path(0).is_absolute() || d.attrs()[0] & 0x410 != 16 {
+            return Err(invalid());
+        }
+        d.delta = d.read_delta(path).unwrap_or_default();
         Ok(d)
     }
     fn meta(&self, i: usize) -> u64 {
+        if let Some((time, usn)) = self.delta.stamp {
+            match i {
+                24 => return time,
+                48 => return usn,
+                _ => (),
+            }
+        }
         word(self.map.bytes(), i)
     }
     fn names(&self) -> &[u8] {
@@ -418,6 +839,9 @@ impl Drive {
         self.array(36)
     }
     fn name(&self, i: usize) -> &[u8] {
+        if i >= self.n {
+            return self.delta.added[i - self.n].name.as_encoded_bytes();
+        }
         let a = self.offsets()[i] as usize;
         let b = self
             .offsets()
@@ -425,11 +849,42 @@ impl Drive {
             .map_or(self.names().len(), |v| *v as usize);
         &self.names()[a..b - 1]
     }
+
+    fn child_rows(&self, i: usize) -> Vec<usize> {
+        if i >= self.end() || !self.alive(i) {
+            return Vec::new();
+        }
+        let mut result = Vec::new();
+        if i < self.n {
+            let start = self.array::<u32>(40)[i] as usize;
+            let parents = self.parents();
+            if start == u32::MAX as usize {
+                result.extend((1..self.n).filter(|&k| parents[k] as usize == i && self.alive(k)))
+            } else if start > 0 {
+                for (k, &parent) in parents.iter().enumerate().skip(start) {
+                    if parent as usize != i {
+                        break;
+                    }
+                    if self.alive(k) {
+                        result.push(k)
+                    }
+                }
+            }
+        }
+        result.extend((self.n..self.end()).filter(|&k| self.parent(k) == i && self.alive(k)));
+        result
+    }
     fn path(&self, mut i: usize) -> PathBuf {
         let mut parts = vec![];
+        let mut bytes = 0;
         while i > 0 {
+            let name = self.name(i);
+            bytes += name.len() + 1;
+            if bytes > 131072 || !valid_name(name) {
+                return PathBuf::new();
+            }
             parts.push(i);
-            i = self.parents()[i] as usize
+            i = self.parent(i)
         }
         let mut p = PathBuf::from(os(self.name(0)).unwrap_or_default());
         for i in parts.into_iter().rev() {
@@ -484,6 +939,36 @@ struct Row {
     attrs: u32,
     id: u64,
 }
+fn hint(prior: u8, row: &Row, root: bool) -> u8 {
+    let dir = row.attrs & 16 != 0;
+    let name = row.name.as_encoded_bytes();
+    // Where programs keep their own things. The start menu is in there too, and is what people
+    // mean when they type the name of a program.
+    let hidden = !(root || dir && name.eq_ignore_ascii_case(b"start menu"))
+        && (prior & 128 != 0
+            || row.attrs & 6 != 0
+            || dir
+                && (name.starts_with(b".")
+                    || [
+                        b"appdata".as_slice(),
+                        b"windows",
+                        b"program files",
+                        b"program files (x86)",
+                        b"programdata",
+                        b"node_modules",
+                        b"site-packages",
+                        b"target",
+                        b"__pycache__",
+                        b"venv",
+                        b"build",
+                        b"dist",
+                        b"obj",
+                        b"onedrivetemp",
+                    ]
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(name))));
+    ((prior & 127) + 1).min(127) | (u8::from(hidden) << 7)
+}
 impl Builder {
     fn new(dir: &Path, n: usize) -> io::Result<Self> {
         Ok(Self {
@@ -510,34 +995,7 @@ impl Builder {
         self.names.0.write_all(&[0])?;
         self.used += name.len() + 1;
         let prior = self.hints.get(parent as usize).copied().unwrap_or(0);
-        // Where programs keep their own things. The start menu is in there too, and is what people
-        // mean when they type the name of a program.
-        let hidden = index != 0
-            && !(dir && name.eq_ignore_ascii_case(b"start menu"))
-            && (prior & 128 != 0
-                || row.attrs & 6 != 0
-                || dir
-                    && (name.starts_with(b".")
-                        || [
-                            b"appdata".as_slice(),
-                            b"windows",
-                            b"program files",
-                            b"program files (x86)",
-                            b"programdata",
-                            b"node_modules",
-                            b"site-packages",
-                            b"target",
-                            b"__pycache__",
-                            b"venv",
-                            b"build",
-                            b"dist",
-                            b"obj",
-                            b"onedrivetemp",
-                        ]
-                        .iter()
-                        .any(|s| s.eq_ignore_ascii_case(name))));
-        self.hints
-            .push(((prior & 127) + 1).min(127) | (u8::from(hidden) << 7));
+        self.hints.push(hint(prior, row, index == 0));
         if self.used + self.parents.len() * WIDTH > u32::MAX as usize - HEADER - WIDTH {
             return Err(invalid());
         }
@@ -557,7 +1015,15 @@ impl Builder {
         skip: u64,
         c: &AtomicBool,
     ) -> io::Result<()> {
+        // Normally siblings are contiguous. A merge may add a second run to a parent.
+        let mut first = vec![0u32; self.parents.len()];
         for i in (1..self.parents.len()).rev() {
+            let slot = &mut first[self.parents[i] as usize];
+            *slot = if *slot == 0 || *slot as usize == i + 1 {
+                i as u32
+            } else {
+                u32::MAX
+            };
             let parent = self.parents[i] as usize;
             self.sizes[parent] = self.sizes[parent].saturating_add(self.sizes[i]);
             self.counts[parent] = self.counts[parent].saturating_add(self.counts[i])
@@ -572,7 +1038,12 @@ impl Builder {
             j.map_or(0, |j| j.data.UsnJournalID),
             j.map_or(0, |j| j.data.NextUsn as u64),
             skip,
-            0,
+            hash((
+                std::process::id(),
+                SystemTime::now(),
+                self.parents.len(),
+                serial,
+            )),
             0,
         ] {
             w.write_all(&n.to_le_bytes())?
@@ -595,6 +1066,7 @@ impl Builder {
         self.offsets.emit(&mut w)?;
         self.attrs.emit(&mut w)?;
         array!(self.counts);
+        array!(first);
         array!(self.hints);
         self.names.emit(&mut w)?;
         w.flush()?;
@@ -913,12 +1385,23 @@ fn changed(d: &Drive, j: &Journal, c: &AtomicBool) -> Option<Vec<usize>> {
     }
     let mut affected = vec![];
     let mut total = 0;
-    for (i, &a) in d.attrs().iter().enumerate() {
-        if a & 0x410 != 16 {
+    if parents.is_empty() {
+        return Some(affected);
+    }
+    for i in 0..d.end() {
+        if i % 8192 == 0 && c.load(Ordering::Relaxed) {
+            return None;
+        }
+        let attrs = if i < d.n {
+            d.attrs()[i]
+        } else {
+            d.delta.added[i - d.n].values.attrs
+        };
+        if attrs & 0x410 != 16 || !d.alive(i) {
             continue;
         }
         total += 1;
-        if parents.contains(&d.ids()[i]) {
+        if parents.contains(&d.file_id(i)) {
             affected.push(i)
         }
     }
@@ -927,7 +1410,7 @@ fn changed(d: &Drive, j: &Journal, c: &AtomicBool) -> Option<Vec<usize>> {
     }
     // Listing children does not report the directory's own modification time.
     for i in 0..affected.len() {
-        affected.push(d.parents()[affected[i]] as usize)
+        affected.push(d.parent(affected[i]))
     }
     affected.sort_unstable();
     affected.dedup();
@@ -948,6 +1431,9 @@ fn merge(
     let mut buf = vec![0; 8192];
     for &i in dirty {
         let dir = d.path(i);
+        if dir.as_os_str().is_empty() {
+            return Err(invalid());
+        }
         let mut replacement = HashMap::new();
         stats.reread += 1;
         match read(&dir, &mut buf, c) {
@@ -963,33 +1449,37 @@ fn merge(
         }
         updates.insert(i, replacement);
     }
-    let mut ids = vec![u32::MAX; d.n];
+    let mut ids = vec![u32::MAX; d.end()];
     ids[0] = 0;
-    for i in 1..d.n {
+    for i in 1..d.end() {
         if i % 4096 == 0 && c.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        let parent = d.parents()[i] as usize;
+        let Some(values) = d.values(i) else { continue };
+        let parent = d.parent(i);
         let mapped = ids[parent];
         if mapped == u32::MAX {
             continue;
+        }
+        if !valid_name(d.name(i)) {
+            return Err(invalid());
         }
         let row = if let Some(items) = updates.get_mut(&parent) {
             let name = os(d.name(i)).ok_or_else(invalid)?;
             let Some(entry) = items.get(&name) else {
                 continue;
             };
-            if entry.id != d.ids()[i] || (entry.attrs ^ d.attrs()[i]) & 0x410 != 0 {
+            if entry.id != d.file_id(i) || (entry.attrs ^ values.attrs) & 0x410 != 0 {
                 continue;
             }
             items.remove(&name).ok_or_else(invalid)?
         } else {
             Row {
                 name: os(d.name(i)).ok_or_else(invalid)?,
-                size: d.sizes()[i],
-                modified: d.times()[i],
-                attrs: d.attrs()[i],
-                id: d.ids()[i],
+                size: values.size,
+                modified: values.modified,
+                attrs: values.attrs,
+                id: d.file_id(i),
             }
         };
         ids[i] = b.add(mapped, &row)?;
@@ -1025,14 +1515,42 @@ fn install(tmp: &Path, path: &Path) -> io::Result<()> {
     if fs::rename(tmp, path).is_ok() {
         return Ok(());
     }
-    let backup = path.with_extension(format!("{}.old", std::process::id()));
-    fs::rename(path, &backup)?;
-    if let Err(e) = fs::rename(tmp, path) {
-        let _ = fs::rename(&backup, path);
-        return Err(e);
+    // Keep a mapped previous generation reachable by its readers without a gap in the file name.
+    let file = File::options().access_mode(DELETE.0).open(tmp)?;
+    let dest = std::path::absolute(path)?;
+    let name: Vec<u16> = dest.as_os_str().encode_wide().collect();
+    let size = size_of::<FILE_RENAME_INFO>() + name.len() * 2;
+    let mut buffer = vec![0u64; size.div_ceil(8)];
+    unsafe {
+        let p = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        (*p).Anonymous.Flags = 3; // Replace if present, using POSIX rename semantics.
+        (*p).FileNameLength = (name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            std::ptr::addr_of_mut!((*p).FileName).cast(),
+            name.len(),
+        );
+        SetFileInformationByHandle(handle(&file), FileRenameInfoEx, p.cast(), size as u32)?;
     }
-    let _ = fs::remove_file(backup);
     Ok(())
+}
+
+fn write_delta(path: &Path, tmp: &Path, data: &[u8], c: &AtomicBool) -> io::Result<()> {
+    let save = || {
+        let mut f = File::create_new(tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        if c.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        install(tmp, &path.with_extension("add"))
+    };
+    let result = save();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 pub fn update(o: &Options, c: &AtomicBool, progress: &mut dyn FnMut(Stats)) -> io::Result<Stats> {
     let mut stats = Stats::default();
@@ -1071,20 +1589,31 @@ pub fn update(o: &Options, c: &AtomicBool, progress: &mut dyn FnMut(Stats)) -> i
         let path = o.dir.join(filename(&root));
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let journal = Journal::open(&root);
-        let old = Drive::open(&path).ok().filter(|v| {
+        let mut old = Drive::open(&path).ok().filter(|v| {
             v.meta(32) == serial && v.meta(56) == skip && v.ids()[0] == row.id && v.path(0) == root
         });
         let changes = old
             .as_ref()
             .zip(journal.as_ref())
             .and_then(|(d, j)| changed(d, j, c));
-        if let (Some(d), Some(changed)) = (&old, &changes) {
-            if changed.is_empty() {
-                let files = d.counts()[0] as u64;
-                stats.files += files;
-                stats.folders += ((d.n - 1) as u64).saturating_sub(files);
+        if let (Some(d), Some(dirty), Some(j)) = (&mut old, &changes, &journal) {
+            if dirty.is_empty() && d.meta(48) == j.data.NextUsn as u64 {
+                d.root_stats(&mut stats);
                 continue;
             }
+            if let Some(reread) = d.update_rows(dirty, &row, &policy, c)? {
+                if let Ok(data) = d.encode(j) {
+                    if data.len() <= ADD_LIMIT && d.delta.rows() <= limit() {
+                        write_delta(&path, &tmp, &data, c)?;
+                        d.root_stats(&mut stats);
+                        stats.reread += reread;
+                        progress(stats);
+                        continue;
+                    }
+                }
+            }
+            // The partial edits above have never been published. Merge from the original snapshot.
+            old = Some(Drive::open(&path)?);
         }
         let mut b = Builder::new(&o.dir, old.as_ref().map_or(0, |d| d.n + d.n / 20))?;
         b.add(0, &row)?;
@@ -1116,6 +1645,7 @@ pub fn update(o: &Options, c: &AtomicBool, progress: &mut dyn FnMut(Stats)) -> i
             let _ = fs::remove_file(&tmp);
         }
         result?;
+        let _ = fs::remove_file(path.with_extension("add"));
         progress(stats)
     }
     Ok(stats)
@@ -1151,7 +1681,7 @@ impl Index {
         self.len() == 0
     }
     pub fn len(&self) -> usize {
-        self.drives.iter().map(|d| d.n - 1).sum()
+        self.drives.iter().map(Drive::len).sum()
     }
     pub fn updated(&self) -> i64 {
         self.drives
@@ -1163,37 +1693,47 @@ impl Index {
     pub fn info(&self, id: Id) -> Option<Info> {
         let d = self.drives.get(id.drive as usize)?;
         let i = id.at as usize;
-        if i >= d.n {
+        let v = d.values(i)?;
+        let path = d.path(i);
+        if path.as_os_str().is_empty() {
             return None;
         }
         Some(Info {
-            path: d.path(i),
-            size: d.sizes()[i],
-            files: d.counts()[i] as u64,
-            modified: d.times()[i],
-            attrs: d.attrs()[i],
+            path,
+            size: v.size,
+            files: v.count as u64,
+            modified: v.modified,
+            attrs: v.attrs,
         })
     }
     pub fn find(&self, path: &Path) -> Option<Id> {
-        for (drive, d) in self.drives.iter().enumerate() {
+        'drive: for (drive, d) in self.drives.iter().enumerate() {
             let root = d.path(0);
-            if root.as_os_str().eq_ignore_ascii_case(path.as_os_str()) {
-                return Some(Id {
-                    drive: drive as u8,
-                    at: 0,
-                });
-            }
-            let name = path.file_name()?.as_encoded_bytes();
-            for i in 1..d.n {
-                if d.name(i).eq_ignore_ascii_case(name)
-                    && d.path(i).as_os_str().eq_ignore_ascii_case(path.as_os_str())
+            let mut pieces = path.components();
+            for part in root.components() {
+                if !pieces
+                    .next()
+                    .is_some_and(|v| v.as_os_str().eq_ignore_ascii_case(part.as_os_str()))
                 {
-                    return Some(Id {
-                        drive: drive as u8,
-                        at: i as u32,
-                    });
+                    continue 'drive;
                 }
             }
+            let mut at = 0;
+            for component in pieces {
+                let name = component.as_os_str().as_encoded_bytes();
+                let Some(child) = d
+                    .child_rows(at)
+                    .into_iter()
+                    .find(|&i| d.name(i).eq_ignore_ascii_case(name))
+                else {
+                    continue 'drive;
+                };
+                at = child;
+            }
+            return Some(Id {
+                drive: drive as u8,
+                at: at as u32,
+            });
         }
         None
     }
@@ -1201,19 +1741,14 @@ impl Index {
         let Some(d) = self.drives.get(folder.drive as usize) else {
             return vec![];
         };
-        let mut ids: Vec<_> = d
-            .parents()
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter(|(_, v)| **v == folder.at)
-            .map(|(i, _)| Id {
-                at: i as u32,
+        let mut ids = d.child_rows(folder.at as usize);
+        ids.sort_unstable_by_key(|&i| std::cmp::Reverse(d.values(i).map_or(0, |v| v.size)));
+        ids.into_iter()
+            .map(|at| Id {
                 drive: folder.drive,
+                at: at as u32,
             })
-            .collect();
-        ids.sort_unstable_by_key(|v| std::cmp::Reverse(d.sizes()[v.at as usize]));
-        ids
+            .collect()
     }
     pub fn search(&self, q: &Query, limit: usize, c: &AtomicBool) -> Found {
         let mut all = vec![];
@@ -1236,14 +1771,20 @@ impl Index {
             let step = d.n.div_ceil(workers);
             thread::scope(|scope| {
                 let mut threads = vec![];
-                for start in (1..d.n).step_by(step) {
+                for start in (1..d.n.max(2)).step_by(step) {
                     let end = (start + step).min(d.n);
                     threads.push(scope.spawn(move || {
                         let mut heap = std::collections::BinaryHeap::new();
                         let mut count = 0;
                         let simple = word.is_some() && q.is_plain() && q.words.len() == 1;
                         let mut consider = |i: usize| {
+                            if !d.alive(i) {
+                                return;
+                            }
                             let name = d.name(i);
+                            if simple && i >= d.n && !q.matches(name, &[], 0, 0, 0) {
+                                return;
+                            }
                             if simple {
                                 count += 1;
                                 if limit == 0 {
@@ -1260,15 +1801,16 @@ impl Index {
                                     return;
                                 }
                             }
-                            let attrs = d.attrs()[i];
-                            let time = d.times()[i];
+                            let Some(values) = d.values(i) else { return };
+                            let attrs = values.attrs;
+                            let time = values.modified;
                             let dot = memchr::memrchr(b'.', name);
                             let ext = dot.map_or(&[][..], |v| &name[v + 1..]);
-                            if !simple && !q.matches(name, ext, d.sizes()[i], time, attrs) {
+                            if !simple && !q.matches(name, ext, values.size, time, attrs) {
                                 return;
                             }
                             if !q.path.is_empty() || q.within.is_some() {
-                                let path = d.path(d.parents()[i] as usize);
+                                let path = d.path(d.parent(i));
                                 if let Some(dir) = &q.within {
                                     if !path.starts_with(dir) {
                                         return;
@@ -1290,7 +1832,7 @@ impl Index {
                             let score = if q.words.is_empty() {
                                 0
                             } else {
-                                rank(d, i, q, name, dot, today)
+                                rank(values, q, name, dot, today)
                             };
                             let key = std::cmp::Reverse((score, time, std::cmp::Reverse(i)));
                             if heap.len() < limit {
@@ -1300,7 +1842,7 @@ impl Index {
                                 heap.push(key)
                             }
                         };
-                        if let Some(w) = word {
+                        if let Some(w) = word.filter(|_| start < end) {
                             let offsets = d.offsets();
                             let from = offsets[start] as usize;
                             let to = offsets.get(end).map_or(d.names().len(), |v| *v as usize);
@@ -1325,6 +1867,14 @@ impl Index {
                             });
                         } else {
                             for i in start..end {
+                                if i % 512 == 0 && c.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                consider(i)
+                            }
+                        }
+                        if start == 1 {
+                            for i in d.n..d.end() {
                                 if i % 512 == 0 && c.load(Ordering::Relaxed) {
                                     break;
                                 }
@@ -1374,7 +1924,7 @@ const LIFT: i32 = 200;
 const DAY: u64 = 864_000_000_000;
 /// How likely it is that this is the one that is meant. How well the name fits comes first, but
 /// something in a program's own folders only counts when hardly anything else fits.
-fn rank(d: &Drive, i: usize, q: &Query, name: &[u8], dot: Option<usize>, today: i64) -> i32 {
+fn rank(values: Values, q: &Query, name: &[u8], dot: Option<usize>, today: i64) -> i32 {
     let mut score: i32 = 0;
     for word in &q.words {
         let needle = word.as_bytes();
@@ -1406,19 +1956,17 @@ fn rank(d: &Drive, i: usize, q: &Query, name: &[u8], dot: Option<usize>, today: 
         };
         score = score.saturating_add(tier * 10000).min(2_000_000_000)
     }
-    let penalty = d.array::<u8>(40)[i];
+    let penalty = values.hint;
     let buried = penalty & 128 != 0;
     score -= i32::from(penalty & 127) * 6;
     // What was changed lately is looked for more often.
-    let fresh = match today - (d.times()[i] / DAY) as i64 {
+    let fresh = match today - (values.modified / DAY) as i64 {
         ..=7 => 180,
         8..=30 => 120,
         31..=180 => 60,
         _ => 0,
     };
-    score - (name.len().min(256) as i32) * 10
-        + i32::from(d.attrs()[i] & 16 != 0) * 20
-        + fresh
+    score - (name.len().min(256) as i32) * 10 + i32::from(values.attrs & 16 != 0) * 20 + fresh
         - i32::from(buried) * 35000 * q.words.len().max(1) as i32
 }
 // Fold ASCII case in parallel. NUL separators and the full comparison in
@@ -1578,7 +2126,9 @@ mod tests {
                 .map(|h| i.info(h.id).unwrap())
                 .collect();
             // Windows notes a folder's own change a moment after it happened.
-            v.iter_mut().filter(|f| f.attrs & 16 != 0).for_each(|f| f.modified = 0);
+            v.iter_mut()
+                .filter(|f| f.attrs & 16 != 0)
+                .for_each(|f| f.modified = 0);
             v.sort_by(|a, b| a.path.cmp(&b.path));
             v
         };
@@ -1587,6 +2137,178 @@ mod tests {
             .search(&q(""), 1, &AtomicBool::new(true))
             .hits
             .is_empty());
+    }
+
+    fn compare_indexes(a: &Index, b: &Index, root: &Path) {
+        fn snapshot(index: &Index, text: &str) -> Vec<(Info, i32)> {
+            let results = index.search(&q(text), usize::MAX, &RUN);
+            assert_eq!(results.hits.len(), results.total);
+            let mut rows: Vec<_> = results
+                .hits
+                .into_iter()
+                .map(|hit| {
+                    let mut info = index.info(hit.id).unwrap();
+                    if info.attrs & 16 != 0 {
+                        info.modified = 0
+                    }
+                    (info, hit.score)
+                })
+                .collect();
+            rows.sort_by(|x, y| x.0.path.cmp(&y.0.path));
+            rows
+        }
+        assert_eq!(a.len(), b.len());
+        for term in [
+            "",
+            "hit",
+            "txt",
+            "is:folder",
+            "ext:txt",
+            "in:area0 hit",
+            "size:>10",
+            "é",
+        ] {
+            assert_eq!(snapshot(a, term), snapshot(b, term), "{term}");
+        }
+        let list = |idx: &Index, p: &Path| {
+            let id = idx.find(p).expect("missing path");
+            let info = idx.info(id).unwrap();
+            let mut children = idx
+                .children(id)
+                .into_iter()
+                .map(|v| idx.info(v).unwrap().path)
+                .collect::<Vec<_>>();
+            children.sort();
+            (info.files, info.size, children)
+        };
+        assert_eq!(list(a, root), list(b, root));
+        for (info, _) in snapshot(b, "") {
+            assert_eq!(list(a, &info.path), list(b, &info.path));
+        }
+        assert!(a
+            .info(Id {
+                drive: 0,
+                at: u32::MAX
+            })
+            .is_none());
+    }
+
+    #[test]
+    fn repeated_changes() {
+        let tmp = Temp::new();
+        let root = tmp.0.join("root");
+        let o = Options {
+            dir: tmp.0.join("main"),
+            drives: vec![root.clone()],
+            skip: vec![],
+        };
+        for n in 0..6 {
+            let path = root.join(format!("area{n}"));
+            fs::create_dir_all(path.join("box/sub")).unwrap();
+            fs::write(path.join("box/sub/hit.txt"), [n; 5]).unwrap();
+            fs::write(path.join("é.txt"), [n; 1]).unwrap();
+        }
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        let base = o.dir.join(filename(&root));
+        let add = base.with_extension("add");
+        let original = Index::open(&o.dir);
+        let initial = fs::read(&base).unwrap();
+        let journal = Journal::open(&root).is_some();
+        let mut seed = 1234u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) % 6
+        };
+        let mut boxes: Vec<_> = (0..6).map(|i| root.join(format!("area{i}/box"))).collect();
+        let mut cached = None;
+        for round in 0..12 {
+            let a = next() as usize;
+            let dir = root.join(format!("area{}", next()));
+            let moved = dir.join(format!("hit-box{round}"));
+            fs::rename(&boxes[a], &moved).unwrap();
+            boxes[a] = moved;
+            fs::write(boxes[a].join("sub/hit.txt"), vec![7; round + 9]).unwrap();
+            fs::write(dir.join("é.txt"), vec![7; round + 12]).unwrap();
+            let extra = dir.join(format!("added{round}/child"));
+            fs::create_dir_all(&extra).unwrap();
+            fs::write(extra.join("hit.txt"), vec![0; round + 1]).unwrap();
+            if let Some(p) = cached.take() {
+                fs::remove_dir_all(p).unwrap()
+            }
+            cached = extra.parent().map(Path::to_path_buf);
+            let stats = update(&o, &RUN, &mut |_| {}).unwrap();
+            let current = Index::open(&o.dir);
+            assert_eq!(current.len(), (stats.files + stats.folders) as usize);
+            if journal {
+                assert!(!stats.rebuilt);
+                assert!(add.exists());
+                assert_eq!(fs::read(&base).unwrap(), initial);
+                assert!(current.drives[0].delta.stamp.is_some());
+            }
+            let other = Options {
+                dir: tmp.0.join(format!("fresh{round}")),
+                ..o.clone()
+            };
+            update(&other, &RUN, &mut |_| {}).unwrap();
+            compare_indexes(&current, &Index::open(&other.dir), &root);
+            assert_eq!(
+                original.info(original.find(&root).unwrap()).unwrap().size,
+                36
+            );
+        }
+        if !journal {
+            return;
+        }
+        let old = Index::open(&o.dir);
+        let valid = fs::read(&add).unwrap();
+        for at in [0, 8, 16, 41, 60, valid.len() - 1] {
+            let mut corrupt = valid.clone();
+            corrupt[at] ^= 255;
+            fs::write(&add, corrupt).unwrap();
+            compare_indexes(&Index::open(&o.dir), &original, &root);
+        }
+        // Exercise the record checks independently of the checksum.
+        for at in [64, 101, 105] {
+            let mut damaged = valid.clone();
+            let end = valid.len() - 8;
+            if at == 105 {
+                damaged[at] = b'/'
+            } else {
+                damaged[at..at + 4].fill(255)
+            }
+            let sum = hash(&damaged[..end]);
+            damaged[end..].copy_from_slice(&sum.to_le_bytes());
+            fs::write(&add, damaged).unwrap();
+            assert!(Index::open(&o.dir).drives[0].delta.stamp.is_none());
+        }
+        fs::write(&add, &valid[..valid.len() / 2]).unwrap();
+        assert!(Index::open(&o.dir).drives[0].delta.stamp.is_none());
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        compare_indexes(&Index::open(&o.dir), &old, &root);
+        MERGE_AT.set(1);
+        fs::write(root.join("new.txt"), [7; 13]).unwrap();
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        MERGE_AT.set(ROW_LIMIT);
+        assert_ne!(fs::read(&base).unwrap(), initial);
+        assert!(old.find(&root.join("new.txt")).is_none());
+        // Simulate a crash after installing a fresh base but before cleaning up the previous side file.
+        fs::write(&add, valid).unwrap();
+        let merged = Index::open(&o.dir);
+        assert!(merged.drives[0].delta.stamp.is_none());
+        let final_options = Options {
+            dir: tmp.0.join("final"),
+            ..o.clone()
+        };
+        update(&final_options, &RUN, &mut |_| {}).unwrap();
+        compare_indexes(&merged, &Index::open(&final_options.dir), &root);
+        fs::write(root.join("area0/post-merge.txt"), [4; 18]).unwrap();
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        let new = Options {
+            dir: tmp.0.join("after"),
+            ..o.clone()
+        };
+        update(&new, &RUN, &mut |_| {}).unwrap();
+        compare_indexes(&Index::open(&o.dir), &Index::open(&new.dir), &root);
     }
     #[test]
     fn own_files_come_first() {
@@ -1600,7 +2322,10 @@ mod tests {
             ("Documents/Old", "Yearly report.docx"),
             ("Documents", "Notepad tips.txt"),
             ("Windows/System32", "notepad.exe"),
-            ("ProgramData/Microsoft/Windows/Start Menu/Programs", "Notepad.lnk"),
+            (
+                "ProgramData/Microsoft/Windows/Start Menu/Programs",
+                "Notepad.lnk",
+            ),
         ] {
             fs::create_dir_all(root.join(dir)).unwrap();
             fs::write(root.join(dir).join(name), [1]).unwrap()
@@ -1615,11 +2340,21 @@ mod tests {
         let find = |text: &str, n: usize| {
             let found = index.search(&q(text), n, &RUN);
             let path = |h: &Hit| index.info(h.id).unwrap().path;
-            found.hits.iter().map(|h| path(h).file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()
+            found
+                .hits
+                .iter()
+                .map(|h| path(h).file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
         };
-        assert_eq!(find("report", 2), ["Report 2024.docx", "Yearly report.docx"]);
+        assert_eq!(
+            find("report", 2),
+            ["Report 2024.docx", "Yearly report.docx"]
+        );
         assert_eq!(find("report", 10).len(), 6);
-        assert_eq!(find("notepad", 3), ["Notepad.lnk", "Notepad tips.txt", "notepad.exe"]);
+        assert_eq!(
+            find("notepad", 3),
+            ["Notepad.lnk", "Notepad tips.txt", "notepad.exe"]
+        );
     }
     #[test]
     fn corrupt() {
@@ -1696,8 +2431,17 @@ mod tests {
             .unwrap()
             .len();
         println!("build {stats:?} {elapsed:?}, {bytes} bytes, sampled private {peak} MiB");
+        let sample = t.0.clone();
+        let start = Instant::now();
         let index = Index::open(&o.dir);
+        println!("open {:?}", start.elapsed());
         assert!(!index.is_empty());
+        let start = Instant::now();
+        let folder = index.find(&sample).expect("sample folder");
+        println!("find {:?}", start.elapsed());
+        let start = Instant::now();
+        std::hint::black_box(index.children(folder));
+        println!("children {:?}", start.elapsed());
         for s in ["report", "e", "ext:pdf", "invoice 2024"] {
             let query = q(s);
             let mut times = vec![];
@@ -1717,7 +2461,26 @@ mod tests {
             "update {stats:?} {:?}, sampled private {peak} MiB",
             start.elapsed()
         );
+        let path = o.dir.join(filename(&o.drives[0]));
+        let written = fs::metadata(path.with_extension("add"))
+            .or_else(|_| fs::metadata(&path))
+            .unwrap()
+            .len();
+        println!("update bytes {written}");
+        let start = Instant::now();
         let newer = Index::open(&o.dir);
+        println!("open with changes {:?}", start.elapsed());
         assert!(newer.find(&t.0.join("new.txt")).is_some());
+        for s in ["report", "e"] {
+            let query = q(s);
+            let mut times = vec![];
+            for _ in 0..7 {
+                let start = Instant::now();
+                std::hint::black_box(newer.search(&query, 100, &RUN));
+                times.push(start.elapsed());
+            }
+            times.sort();
+            println!("with changes {s} median {:?}", times[3]);
+        }
     }
 }
