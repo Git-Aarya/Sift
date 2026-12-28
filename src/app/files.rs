@@ -75,7 +75,7 @@ pub fn columns(p: &Pane, cfg: &Config, width: f32) -> Vec<Col> {
 }
 
 /// What a cell says.
-fn cell(c: Column, p: &Pane, i: usize, cfg: &Config, today: Ticks) -> Cow<'static, str> {
+pub fn cell(c: Column, p: &Pane, i: usize, cfg: &Config, today: Ticks) -> Cow<'static, str> {
     let e = &p.list.entries[i];
     let date = |t: Ticks| if cfg.friendly_dates { fmt::friendly_date(t, today) } else { fmt::date(t) };
     match c {
@@ -92,29 +92,31 @@ fn cell(c: Column, p: &Pane, i: usize, cfg: &Config, today: Ticks) -> Cow<'stati
 }
 
 /// Everything needed to draw rows, apart from the pane.
-struct Pen<'a> {
-    ui: &'a mut Ui,
-    icons: &'a mut Icons,
-    cfg: &'a Config,
-    world: &'a World,
-    cut: &'a FxSet<PathBuf>,
-    thumbs: &'a mut Thumbs,
-    rename: Option<&'a mut Rename>,
-    today: Ticks,
+pub struct Pen<'a> {
+    pub ui: &'a mut Ui,
+    pub icons: &'a mut Icons,
+    pub cfg: &'a Config,
+    pub world: &'a World,
+    pub cut: &'a FxSet<PathBuf>,
+    pub thumbs: &'a mut Thumbs,
+    pub rename: Option<&'a mut Rename>,
+    pub today: Ticks,
     /// The pane has the keyboard.
-    active: bool,
-    side: u8,
+    pub active: bool,
+    pub side: u8,
+    /// The number of a column that stands beside the open list.
+    pub strip: Option<u8>,
 }
 
 impl Pen<'_> {
     /// Hidden files are paler, and so are those that wait to be moved.
-    fn alpha(&self, p: &Pane, i: usize) -> f32 {
+    pub fn alpha(&self, p: &Pane, i: usize) -> f32 {
         let a = if p.list.entries[i].is_hidden() { 0.55 } else { 1.0 };
         if !self.cut.is_empty() && self.cut.contains(&p.list.path(i)) { a * 0.45 } else { a }
     }
 
     /// What a file looks like, as large as fits into `r`, or else its icon at size `s`.
-    fn art(&mut self, p: &Pane, i: usize, r: Rect, s: f32, large: bool) {
+    pub fn art(&mut self, p: &Pane, i: usize, r: Rect, s: f32, large: bool) {
         let e = &p.list.entries[i];
         let Some(want) = thumbs::want(e.kind, p.list.ext(i), large, self.cfg.system_icons).filter(|w| *w != Want::TypeIcon || !p.extra.colors.contains_key(&(i as u32))) else {
             return self.icon(p, i, r, s);
@@ -189,14 +191,14 @@ impl Pen<'_> {
 
     /// Selection, hover and keyboard highlight behind an item.
     fn back(&mut self, p: &Pane, pos: usize, r: Rect, radius: f32) {
-        let id = Wid::Row(self.side, pos as u32);
+        let id = self.strip.map_or(Wid::Row(self.side, pos as u32), |n| Wid::Strip(self.side, n, pos as u32));
         self.ui.hit(id, r);
         let g = self.ui.glow(id);
         let t = &self.ui.t;
         if p.is_picked(pos) {
             let c = if self.active { t.select.mix(t.select_hover, g) } else { t.select_dim };
             // Rows selected next to each other read as one block.
-            let joined = |q: usize| p.flow.cols == 1 && p.flow.mode == Mode::Details && q < p.len() && p.is_picked(q) && (p.flow.rect(q).y - p.flow.rect(pos).y).abs() < p.flow.step.1 * 1.5;
+            let joined = |q: usize| p.flow.cols == 1 && matches!(p.flow.mode, Mode::Details | Mode::Columns) && q < p.len() && p.is_picked(q) && (p.flow.rect(q).y - p.flow.rect(pos).y).abs() < p.flow.step.1 * 1.5;
             let (up, down) = (pos > 0 && joined(pos - 1), joined(pos + 1));
             let corners = match (up, down) {
                 (false, false) => Corners::ALL,
@@ -222,11 +224,19 @@ impl Pen<'_> {
         self.ui.field(Wid::RenameField, &mut re.field, r.inset(6.0, 1.0), "", true, style);
     }
 
-    fn details(&mut self, p: &Pane, pos: usize, r: Rect, cols: &[Col]) {
+    pub fn details(&mut self, p: &Pane, pos: usize, r: Rect, cols: &[Col]) {
         let i = p.row(pos);
         self.back(p, pos, r, 6.0);
         let mut b = r.inset(10.0, 0.0);
-        if self.cfg.checkboxes {
+        if p.flow.mode == Mode::Columns {
+            // Folders lead to the next column.
+            let q = b.cut_right(12.0);
+            if p.list.entries[i].is_dir() {
+                let c = self.ui.t.text3;
+                self.ui.c.icon(glyph::RIGHT, q, 8.5, c);
+            }
+        }
+        if self.cfg.checkboxes && self.strip.is_none() {
             self.checkbox(p, pos, b.cut_left(24.0));
         }
         let s = self.cfg.density.icon();
@@ -424,10 +434,16 @@ impl App {
         if self.tabs[self.tab].panes[side as usize].place.is_page() {
             return self.draw_page(side, r);
         }
+        if self.tabs[self.tab].panes[side as usize].view.mode == Mode::Columns {
+            return self.draw_columns(side, r);
+        }
         self.draw_list(side, r);
+        if active {
+            self.draw_actions(r);
+        }
     }
 
-    fn draw_list(&mut self, side: u8, mut r: Rect) {
+    pub fn draw_list(&mut self, side: u8, mut r: Rect) {
         let App { ui, icons, thumbs, tabs, tab, cfg, world, cut, rename, focus, grab, index, .. } = self;
         let t = &mut tabs[*tab];
         let active = t.active == side as usize;
@@ -483,15 +499,22 @@ impl App {
         // Room at the end for the bar that floats over the list.
         let bar = if cfg.action_bar && p.picked.count > 0 { 58.0 } else { 0.0 };
         let content = p.flow.height + bar;
+        if let Some(at_once) = p.see.take() {
+            (p.scroll.content, p.scroll.view) = (content, r.h);
+            p.reveal();
+            if at_once {
+                p.scroll.at = p.scroll.to;
+            }
+        }
         p.scroll.step(ui, content, r.h);
         let top = p.scroll.at;
         ui.c.push_clip(r);
         let rename = rename.as_mut().filter(|re| re.pane == p.id && *focus == Focus::Rename);
-        let mut pen = Pen { ui, icons, thumbs, cfg, world, cut, rename, today, active: active && ui_has_files(*focus), side };
+        let mut pen = Pen { ui, icons, thumbs, cfg, world, cut, rename, today, active: active && ui_has_files(*focus), side, strip: None };
         for pos in p.flow.range(top, top + r.h) {
             let q = p.flow.rect(pos).offset(r.x, r.y - top);
             match p.flow.mode {
-                Mode::Details => pen.details(p, pos, q, &cols),
+                Mode::Details | Mode::Columns => pen.details(p, pos, q, &cols),
                 Mode::Tiles => pen.tile(p, pos, q),
                 Mode::Grid => pen.grid(p, pos, q),
             }
@@ -532,13 +555,10 @@ impl App {
         }
         ui.c.pop_clip();
         p.scroll.bar(ui, Wid::Bar(Bar::Pane(side)), r);
-        if active {
-            self.draw_actions(r);
-        }
     }
 
     /// Common actions for what is selected, floating over the bottom of the list.
-    fn draw_actions(&mut self, r: Rect) {
+    pub fn draw_actions(&mut self, r: Rect) {
         let p = self.here();
         let n = p.picked.count;
         // It makes room for a menu, unless that is one of its own, and for things being dragged.
