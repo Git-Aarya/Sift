@@ -35,6 +35,75 @@ fn powershell(script: &str, input: &Path, out: &Path) -> bool {
     .success()
 }
 #[test]
+fn nested_junction() {
+    let d = temp();
+    let (zip, out, other) = (d.0.join("x.zip"), d.0.join("out"), d.0.join("other"));
+    fs::create_dir(&out).unwrap();
+    fs::create_dir(&other).unwrap();
+    let link = out.join("folder");
+    assert!(powershell("New-Item -ItemType Junction -Path $env:ARCHIVE_OUT -Target $env:ARCHIVE_IN | Out-Null", &other, &link));
+    fs::write(&zip, by_hand(&[odd("folder/file", b"new")])).unwrap();
+    let got = unpack(&zip, &out);
+    fs::remove_dir(&link).unwrap();
+    assert!(!other.join("file").exists());
+    assert!(got.is_err() || out.join("folder (2)/file").is_file());
+}
+#[test]
+fn growing_source() {
+    let d = temp();
+    for format in [Format::SevenZ, Format::Tar, Format::Zip] {
+        let (file, zip) = (d.0.join("work"), d.0.join(format!("x.{}", format.ext())));
+        fs::write(&file, "first").unwrap();
+        let ctl = Control { cancel: &CANCEL, progress: &|_, _, _| fs::write(&file, "first and more").unwrap() };
+        // As a program that runs does with its log. That is no reason to have no archive at all.
+        let got = create(&zip, std::slice::from_ref(&file), format, Level::Store, None, &ctl).unwrap();
+        assert_eq!(got.changed, [file.clone()], "{format:?}");
+        let out = d.0.join(format!("{format:?}"));
+        unpack(&zip, &out).unwrap();
+        assert_eq!(fs::read_to_string(out.join("work")).unwrap(), "first", "{format:?}");
+    }
+}
+#[test]
+fn zip_changed_during_edit() {
+    let d = temp();
+    let zip = d.0.join("work.zip");
+    fs::write(&zip, by_hand(&[odd("old", b"old")])).unwrap();
+    let later = by_hand(&[odd("later", b"another version")]);
+    let ctl = Control { cancel: &CANCEL, progress: &|_, _, _| fs::write(&zip, &later).unwrap() };
+    let got = change_zip(&zip, &Change::Rename(vec![("old".into(), "new".into())]), &ctl);
+    assert_eq!(fs::read(&zip).unwrap(), later);
+    assert!(got.is_err());
+}
+#[test]
+fn zip_invalid_folder() {
+    let d = temp();
+    let zip = d.0.join("work.zip");
+    let before = by_hand(&[odd("letter", b"letter")]);
+    fs::write(&zip, &before).unwrap();
+    let got = change_zip(&zip, &Change::NewFolder("../outside".into()), &CTL);
+    assert!(list(&zip, &CTL).is_ok());
+    assert!(got.is_err() && fs::read(&zip).unwrap() == before);
+}
+#[test]
+fn zip_case_collision() {
+    let d = temp();
+    let zip = d.0.join("case.zip");
+    let before = by_hand(&[odd("A", b"one"), odd("a", b"two")]);
+    fs::write(&zip, &before).unwrap();
+    let got = change_zip(&zip, &Change::Rename(vec![("A".into(), "a".into())]), &CTL);
+    assert!(got.is_err() && fs::read(&zip).unwrap() == before);
+}
+#[test]
+fn merged_folder_reports_only_new_files() {
+    let d = temp();
+    let (zip, out) = (d.0.join("x.zip"), d.0.join("out"));
+    fs::create_dir_all(out.join("folder")).unwrap();
+    fs::write(out.join("folder/old"), "old").unwrap();
+    fs::write(&zip, by_hand(&[odd("folder/new", b"new")])).unwrap();
+    let got = unpack(&zip, &out).unwrap();
+    assert_eq!(got.paths, [out.join("folder/new")]);
+}
+#[test]
 fn zip_roundtrip() {
     let d = temp();
     let dir = d.0.join("夏");
@@ -166,7 +235,7 @@ fn every_format() {
         for level in [Level::Store, Level::Fast, Level::Normal, Level::Smallest] {
             let what = format!("{format:?} {level:?}");
             let file = d.0.join(format!("{level:?}.{}", format.ext()));
-            assert_eq!(create(&file, std::slice::from_ref(&src), format, level, None, &CTL), Ok(0), "{what}");
+            assert_eq!(create(&file, std::slice::from_ref(&src), format, level, None, &CTL), Ok(Packed::default()), "{what}");
             assert_eq!(is_zip(&file), format == Format::Zip);
             let mut all = list(&file, &CTL).unwrap_or_else(|e| panic!("{what}: {e}"));
             all.sort_by(|a, b| a.path.cmp(&b.path));
@@ -384,7 +453,7 @@ fn from_other_programs() {
     // Adding something leaves everything that was there as it is.
     let new = d.0.join("new.txt");
     fs::write(&new, b"new").unwrap();
-    assert_eq!(add_to_zip(&path, "", std::slice::from_ref(&new), Conflict::KeepBoth, &CTL), Ok(Added { paths: vec!["new.txt".into()], links: 0 }));
+    assert_eq!(add_to_zip(&path, "", std::slice::from_ref(&new), Conflict::KeepBoth, &CTL), Ok(Added { paths: vec!["new.txt".into()], links: 0, changed: vec![] }));
     let got = unpack(&path, &d.0.join("again")).unwrap();
     assert_eq!((got.paths.len(), got.links), (5, 2));
     // A program in front of it that unpacks it, and a comment behind it that nobody announced.
@@ -720,7 +789,7 @@ fn links_of_this_pc() {
     assert!(powershell("New-Item -ItemType Junction -Path $env:ARCHIVE_OUT -Target $env:ARCHIVE_IN | Out-Null", &other, &src.join("j")));
     for format in [Format::Zip, Format::Tar] {
         let file = d.0.join(format!("x.{}", format.ext()));
-        assert_eq!(create(&file, std::slice::from_ref(&src), format, Level::Fast, None, &CTL), Ok(1));
+        assert_eq!(create(&file, std::slice::from_ref(&src), format, Level::Fast, None, &CTL), Ok(Packed { links: 1, changed: vec![] }));
         assert_eq!(names(&file), ["src", "src/a"]);
     }
     // Unpacking through one is fine, since it was chosen.
@@ -877,7 +946,7 @@ fn speed_of_many() {
             f();
             now.elapsed().as_millis()
         };
-        let made = ms(&mut || assert_eq!(create(&file, std::slice::from_ref(&src), format, Level::Normal, None, &CTL), Ok(0)));
+        let made = ms(&mut || assert_eq!(create(&file, std::slice::from_ref(&src), format, Level::Normal, None, &CTL), Ok(Packed::default())));
         let listed = ms(&mut || assert_eq!(list(&file, &CTL).unwrap().len(), 5051));
         let unpacked = ms(&mut || assert_eq!(unpack(&file, &d.0.join(format!("{format:?}"))).unwrap().paths.len(), 1));
         let some = ms(&mut || assert_eq!(extract(&file, &["many/folder 1".into()], &d.0.join(format!("{format:?} some")), Conflict::KeepBoth, None, &CTL).unwrap().paths.len(), 1));
