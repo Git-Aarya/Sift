@@ -366,7 +366,8 @@ impl App {
         let pick = small.or_else(|| all.iter().position(|t| !t.again)).unwrap_or(0);
         let side = if small.is_some() { SIDES.iter().position(|s| s.0 == "1920").unwrap_or(0) } else { 0 };
         let say = Rc::new(RefCell::new(Say { pick, quality: 1, side, strip: false, more: all.len() <= first + 2 || pick >= first }));
-        let pictures = exts.iter().all(|e| kind::of(e.as_bytes()) == Kind::Image);
+        // Drawings and the like don't say where they come from.
+        let photos = exts.iter().all(|e| kind::of(e.as_bytes()) == Kind::Image) && exts.iter().any(|e| !matches!(&**e, "svg" | "gif" | "bmp" | "ico"));
         let all: Rc<[convert::Target]> = all.into();
         let (s, list) = (say.clone(), all.clone());
         let title = match (small, files.len()) {
@@ -409,7 +410,7 @@ impl App {
                 let t = s.clone();
                 app.f_choice("Longest side", "", &SIDES.map(|s| s.0), now.side, move |_, i| t.borrow_mut().side = i);
             }
-            if pictures && picture {
+            if photos && picture {
                 let t = s.clone();
                 app.f_check("Leave out where and with what it was taken", now.strip, move |_| {
                     let mut t = t.borrow_mut();
