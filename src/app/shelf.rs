@@ -39,6 +39,8 @@ struct Fact {
 
 #[derive(Default)]
 pub struct Shelf {
+    /// The newest look at the files. What older ones found doesn't count any more.
+    run: u32,
     facts: FxMap<PathBuf, Fact>,
     /// Goes sideways, so its heights are widths.
     scroll: Scroll,
@@ -114,6 +116,8 @@ impl App {
 
     /// Finds out what the files on the shelf are, and which are gone.
     pub fn look_at_shelf(&mut self) {
+        let run = self.id();
+        self.shelf.run = run;
         if !self.cfg.show_shelf || self.cfg.shelf.is_empty() {
             self.shelf.facts = FxMap::default();
             return;
@@ -127,7 +131,10 @@ impl App {
                 };
                 all.into_iter().map(|p| (look(&p, size), p)).collect::<Vec<_>>()
             },
-            |app, found| {
+            move |app, found| {
+                if app.shelf.run != run || !app.cfg.show_shelf || app.cfg.shelf.is_empty() {
+                    return;
+                }
                 let gone: Vec<PathBuf> = found.iter().filter(|f| matches!(f.0, Found::Gone)).map(|f| f.1.clone()).collect();
                 app.shelf.facts = found.into_iter().filter_map(|(f, p)| if let Found::Is(f) = f { Some((p, f)) } else { None }).collect();
                 if !gone.is_empty() {
@@ -214,12 +221,23 @@ impl App {
             return self.menu_at_mouse(items);
         };
         let (a, b, c) = (p.clone(), p.clone(), p);
-        let i = n as usize;
+        let remove = a.clone();
         let items = vec![
-            Item::new("Open", glyph::OPEN, move |app| if a.is_dir() { app.go(Place::Folder(a.clone())) } else { app.open_one(&a) }),
+            Item::new("Open", glyph::OPEN, move |app| {
+                let run = super::load::Run::current(app.here());
+                let path = a.clone();
+                app.work.run(move || (path.is_dir(), path), move |app, (dir, path)| {
+                    if !run.is_of(app.here()) { return; }
+                    if dir { app.go(Place::Folder(path)) } else { app.open_one(&path) }
+                });
+            }),
             Item::new("Show in its folder", glyph::FOLDER, move |app| app.reveal(&b)),
             Item::new("Copy path", glyph::LINK, move |app| app.copy_said(&c.to_string_lossy(), "the path")),
-            Item::new("Take off the shelf", glyph::CLOSE, move |app| app.take_off(i)).line(),
+            Item::new("Take off the shelf", glyph::CLOSE, move |app| {
+                if let Some(i) = app.cfg.shelf.iter().position(|p| *p == remove) {
+                    app.take_off(i);
+                }
+            }).line(),
         ];
         self.menu_at_mouse(items);
     }
@@ -421,6 +439,43 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shifted_shelf() {
+        let mut s = super::super::stage::Stage::new("shifted-shelf", &["a", "b", "c"]);
+        s.0.cfg.shelf = ["a", "b", "c"].map(|n| s.1.join(n)).into();
+        s.0.shelf_menu(1);
+        s.0.take_off(0);
+        s.0.menu_click(Wid::Menu(0, 3));
+        assert_eq!(s.0.cfg.shelf, [s.1.join("c")]);
+    }
+
+    #[test]
+    fn stale_shelf() {
+        let mut s = super::super::stage::Stage::new("stale-shelf", &[]);
+        s.settle();
+        let p = s.1.join("back");
+        s.0.put_on_shelf(vec![p.clone()]);
+        let late = s.0.work.wait(std::time::Duration::from_secs(5)).unwrap();
+        s.0.empty_shelf();
+        std::fs::write(&p, "back").unwrap();
+        s.0.put_on_shelf(vec![p.clone()]);
+        late(&mut s.0);
+        s.settle();
+        assert_eq!(s.0.cfg.shelf, [p]);
+    }
+
+    #[test]
+    fn late_open() {
+        let mut s = super::super::stage::Stage::new("shelf-open", &["dir/file"]);
+        s.0.cfg.shelf = vec![s.1.join("dir")];
+        s.0.shelf_menu(0);
+        s.0.menu_click(Wid::Menu(0, 0));
+        assert_eq!(s.0.here().place, Place::Folder(s.1.clone()));
+        s.0.go(Place::Home);
+        s.settle();
+        assert_eq!(s.0.here().place, Place::Home);
+    }
 
     #[test]
     fn missing_files_are_told_from_missing_drives() {
