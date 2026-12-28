@@ -720,17 +720,8 @@ fn is_there(command: &str) -> bool {
 }
 
 /// Everything that is part of the program and was made by someone else.
-const LICENCES: &str = "Sift, by Aarya Chaurasia (PolyForm Noncommercial 1.0.0)\n\
-Required Notice: Copyright 2026 Aarya Chaurasia (https://github.com/Git-Aarya)\n\
-\n\
-windows, windows-core and windows-future, by Microsoft (MIT or Apache 2.0)\n\
-serde and serde_json, by Erick Tryzelaar and David Tolnay (MIT or Apache 2.0)\n\
-memchr, by Andrew Gallant and bluss (Unlicense or MIT)\n\
-regex-lite, by the Rust project developers (MIT or Apache 2.0)\n\
-flate2 and miniz_oxide, by Alex Crichton, Frommi and oyvindln (MIT or Apache 2.0)\n\
-schannel, by Steven Fackler and Steffen Butzer (MIT)\n\
-\n\
-Icons come from the symbol font that is part of Windows.";
+/// What other people made, and on which terms.
+const LICENCES: &str = include_str!("../../THIRD-PARTY.txt");
 
 #[cfg(test)]
 mod tests {
