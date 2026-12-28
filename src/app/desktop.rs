@@ -213,11 +213,19 @@ impl App {
         new.tabs.clone_from(&self.cfg.tabs);
         new.active_tab = self.cfg.active_tab;
         new.window = self.cfg.window.clone();
+        if self.keeper.on_duty() && new.put_away != self.cfg.put_away {
+            // Only this window adds to it, so the other one has written down an older one.
+            new.put_away.clone_from(&self.cfg.put_away);
+            self.changed();
+        }
         if new == self.cfg {
             return;
         }
         // Where people went and what they opened changes all the time and redraws nothing.
         let old = std::mem::replace(&mut self.cfg, new);
+        if old.tidy != self.cfg.tidy {
+            self.keeper.again(self.ui.now);
+        }
         let n = &mut self.cfg;
         let same = Config { visits: n.visits.clone(), launches: n.launches.clone(), recent: n.recent.clone(), sent: n.sent.clone(), ..old.clone() } == *n;
         self.side.stale = true;
