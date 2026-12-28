@@ -117,6 +117,10 @@ commands! {
     Note, "Note\u{2026}", g::NOTE, "Ctrl+Shift+J", "write comment to-do todo list markdown remember";
     Shelve, "Add to shelf", g::SHELF, "Ctrl+B", "collect stash basket";
     ShowShelf, "Shelf", g::SHELF, "Ctrl+Shift+B", "collected basket show open";
+    ShelfMove, "Move the shelf here", g::MOVE, "Alt+B", "collected basket everything";
+    ShelfCopy, "Copy the shelf here", g::COPY, "Alt+Shift+B", "collected basket everything";
+    ShelfZip, "Compress the shelf", g::ZIP, "", "collected basket zip archive";
+    ShelfClear, "Empty the shelf", g::BROOM, "", "collected basket clear";
     Tidy, "Tidy up this folder\u{2026}", g::BROOM, "", "organise organize sort clean by type date";
     Duplicates, "Find duplicates here", g::STACK, "", "same identical copies";
     Space, "See what's taking up space", g::CHART, "Ctrl+U", "disk usage size treemap analyse storage";
