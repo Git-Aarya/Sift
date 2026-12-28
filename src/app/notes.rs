@@ -190,9 +190,9 @@ impl App {
 
     pub fn set_note(&mut self, path: &Path, text: &str) {
         let key = path_key(path);
-        let text = text.trim_end();
-        let old = if text.trim().is_empty() { self.cfg.notes.remove(&key) } else { self.cfg.notes.insert(key.clone(), text.to_string()) };
-        if let (true, Some(old)) = (text.trim().is_empty(), old) {
+        let text = note::without_empty_end(text);
+        let old = if text.is_empty() { self.cfg.notes.remove(&key) } else { self.cfg.notes.insert(key.clone(), text.to_string()) };
+        if let (true, Some(old)) = (text.is_empty(), old) {
             self.cfg.folded.retain(|f| f.strip_prefix(FOLDED) != Some(&key));
             let path = path.to_path_buf();
             self.toast_with(glyph::NOTE, "Note removed", "Undo", move |app| {
