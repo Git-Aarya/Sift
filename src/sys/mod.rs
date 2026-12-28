@@ -14,3 +14,12 @@ pub mod reg;
 pub mod sort;
 pub mod watch;
 pub mod wide;
+
+/// Bytes that only this process uses.
+pub fn memory() -> u64 {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = std::mem::size_of_val(&m) as u32;
+    let _ = unsafe { GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size) };
+    m.PrivateUsage as u64
+}
