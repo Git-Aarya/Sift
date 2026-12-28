@@ -292,6 +292,10 @@ impl Pen<'_> {
                 }
                 continue;
             }
+            if c.id == Column::Folder {
+                self.folder(p, pos, q);
+                continue;
+            }
             let s = cell(c.id, p, i, self.cfg, self.today);
             // Where the contents are kept, for files synced with a cloud drive.
             let attrs = p.list.entries[i].attrs;
@@ -304,6 +308,15 @@ impl Pen<'_> {
             let align = if c.id == Column::Size { Align::Right } else { Align::Left };
             self.ui.c.text(&s, q, small, align, text2);
         }
+    }
+
+    /// Where a file is. The end of it tells more than the beginning, so that part stays.
+    fn folder(&mut self, p: &Pane, pos: usize, q: Rect) {
+        let Some(dir) = p.list.dirs.get(p.list.entries[p.row(pos)].dir as usize) else { return };
+        let s = super::sieve::whereabouts(p, self.world, dir);
+        let (small, ink) = (self.ui.f.small, self.ui.t.text2);
+        self.ui.hit_with(Wid::Row(self.side, pos as u32), q, Cursor::Arrow, Some(&dir.to_string_lossy()));
+        self.ui.c.text_keep_end(&s, s.rfind('\\').map_or(0, |a| s.len() - a), q, small, ink);
     }
 
     fn checkbox(&mut self, p: &Pane, pos: usize, r: Rect) {
@@ -459,6 +472,8 @@ impl App {
             let used = self.draw_note(side, &dir, r, (r.h * 0.42).min(300.0));
             r.cut_top(used);
         }
+        let used = self.draw_sieve(side, r);
+        r.cut_top(used);
         if self.tabs[self.tab].panes[side as usize].view.mode == Mode::Columns {
             return self.draw_columns(side, r);
         }
@@ -511,7 +526,9 @@ impl App {
                         Place::Search { .. } => "Searching\u{2026}".into(),
                         _ => "Loading\u{2026}".into(),
                     };
-                    ui.c.text(&say, r, f, Align::Center, c);
+                    let w = (r.w - 32.0).clamp(80.0, 520.0);
+                    let lines = ui.c.wrap(&say, f, w, 4).len() as f32;
+                    ui.para(&say, r.center(w, lines * 19.0), f, 19.0, 4, Align::Center, c);
                 }
                 return;
             }
@@ -699,7 +716,8 @@ fn draw_empty(ui: &mut Ui, side: u8, p: &Pane, r: Rect) {
         Place::Bin => (glyph::DELETE, "The Recycle Bin is empty", "Deleted files wait here until you empty it."),
         Place::Recent => (glyph::RECENT, "Nothing recent yet", "Files you open will show up here."),
         Place::Tag(_) => (glyph::TAG, "Nothing has this tag", "Select files and press Ctrl+J to tag them."),
-        Place::Search { .. } => (glyph::SEARCH, "Nothing found", "Try fewer or different words."),
+        Place::Search { text, within: None } if text.is_empty() => (glyph::SEARCH, "What are you looking for?", "Choose a filter above, or click the address to type something."),
+        Place::Search { .. } => (glyph::SEARCH, "Nothing found", "Try fewer or different words, or another filter."),
         Place::Twins(_) => (glyph::STACK, "No duplicates", "Every file here is different."),
         Place::Archive { .. } => (glyph::ZIP, "Nothing in here", ""),
         Place::Net(host) if host.is_empty() => (glyph::NETWORK, "No other computers found", "Type the name of one, such as \\\\nas. Windows only shows the others when network discovery is on."),
