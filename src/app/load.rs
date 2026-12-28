@@ -581,6 +581,7 @@ impl App {
     /// Asks every watched folder whether it changed.
     pub fn check_watches(&mut self) {
         let now = self.ui.now.max(0.0);
+        self.keeper.check_watches(now);
         for p in self.tabs.iter_mut().flat_map(Tab::lists_mut) {
             if p.watch.as_mut().is_some_and(|w| w.changed()) {
                 // Programs often change many files in a row, so give them a moment to finish.
