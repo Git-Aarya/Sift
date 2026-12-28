@@ -215,7 +215,11 @@ macro_rules! config {
     };
 }
 
+/// Goes up when something in the settings file changes its meaning.
+const VERSION: u32 = 1;
+
 config! {
+    version: u32 = VERSION,
     theme_mode: ThemeMode = ThemeMode::Dark,
     dark_theme: String = "Studio".into(),
     light_theme: String = "Studio Light".into(),
@@ -252,7 +256,7 @@ config! {
     views: BTreeMap<String, View> = BTreeMap::new(),
 
     /// What is on the start page, in order. Leaving a part out hides it.
-    home: Vec<String> = ["pins", "recent", "often", "drives", "accounts", "workspaces"].map(String::from).to_vec(),
+    home: Vec<String> = ["pins", "todo", "recent", "often", "drives", "accounts", "workspaces"].map(String::from).to_vec(),
     /// The row above the files: names of commands, "address" and "filter", in order.
     toolbar: Vec<String> = ["Back", "Forward", "Up", "address", "filter", "SortMenu", "ViewMenu", "Split", "TogglePreview", "NewMenu"].map(String::from).to_vec(),
 
@@ -282,6 +286,8 @@ config! {
     folder_colors: BTreeMap<String, u8> = BTreeMap::new(),
     /// What people wrote about a file or folder, by path.
     notes: BTreeMap<String, String> = BTreeMap::new(),
+    /// Shows the note on a folder above what is in it.
+    show_notes: bool = true,
     searches: Vec<SavedSearch> = Vec::new(),
     workspaces: Vec<Workspace> = Vec::new(),
     /// How often each folder is opened, for ranking suggestions. Never leaves this PC.
@@ -342,7 +348,14 @@ impl Config {
     }
 
     pub fn from_value(v: &serde_json::Value) -> Self {
-        Self::from_json(v).sane()
+        let mut c = Self::from_json(v);
+        // Files from before there were versions.
+        let old = v.get("version").and_then(|n| n.as_u64()).unwrap_or(0);
+        if old < 1 && !c.home.is_empty() && !c.home.iter().any(|h| h == "todo") {
+            c.home.insert(1, "todo".into());
+        }
+        c.version = VERSION;
+        c.sane()
     }
 
     pub fn load(path: &Path) -> Self {
@@ -479,6 +492,14 @@ mod tests {
         assert_eq!(c.columns, Config::default().columns);
         assert_eq!(c.corner, 16.0);
         assert!(c.show_hidden);
+    }
+
+    #[test]
+    fn older_files_get_what_is_new() {
+        let read = |s: &str| Config::from_value(&serde_json::from_str(s).unwrap());
+        assert_eq!(read(r#"{"home": ["pins", "drives"]}"#).home, ["pins", "todo", "drives"]);
+        assert!(read(r#"{"home": []}"#).home.is_empty(), "somebody wants it empty");
+        assert_eq!(read(r#"{"version": 1, "home": ["pins", "drives"]}"#).home, ["pins", "drives"], "hidden on purpose");
     }
 
     #[test]

@@ -17,8 +17,9 @@ use crate::sys::kind::{self, Kind};
 use crate::ui::{glyph, Button};
 
 /// Every part of the page, with the name it has in the settings file.
-pub const PARTS: [(&str, &str, char); 6] = [
+pub const PARTS: [(&str, &str, char); 7] = [
     ("pins", "Quick access", glyph::PIN),
+    ("todo", "To do", glyph::TASKS),
     ("recent", "Recent files", glyph::RECENT),
     ("often", "Folders you use most", glyph::FOLDER),
     ("drives", "Drives", glyph::DRIVE),
@@ -37,6 +38,8 @@ pub struct Home {
     read: bool,
     /// How high the first steps came out the last time.
     welcome: f32,
+    /// Whether the whole list of what is left to do is open.
+    all_to_do: bool,
 }
 
 /// Services that can be connected, in the order they are offered.
@@ -105,6 +108,7 @@ impl App {
         for id in self.cfg.home.clone() {
             match id.as_str() {
                 "pins" => self.home_pins(),
+                "todo" => self.home_to_do(),
                 "recent" => self.home_recent(),
                 "often" => self.home_often(),
                 "drives" => self.home_drives(),
@@ -255,6 +259,24 @@ impl App {
             let size = app.home.sizes.get(&p.path).map(|&s| fmt::size(s)).unwrap_or_default();
             app.folder_tile(&p.path, &title, &size, r);
         });
+    }
+
+    /// What is left to do in the notes on files and folders.
+    fn home_to_do(&mut self) {
+        const MOST: usize = 6;
+        let mut list = self.all_to_do();
+        if list.is_empty() {
+            return;
+        }
+        let more = list.len().saturating_sub(MOST);
+        self.part("todo", "To do", None);
+        if !self.home.all_to_do {
+            list.truncate(MOST);
+        }
+        self.draw_to_do(&list);
+        if more > 0 && !self.home.all_to_do {
+            self.f_link(&format!("Show {more} more"), |app| app.home.all_to_do = true);
+        }
     }
 
     fn home_recent(&mut self) {
