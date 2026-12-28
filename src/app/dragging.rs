@@ -33,6 +33,8 @@ pub enum Target {
     Program(PathBuf),
     /// A new pin at this position.
     Pins(usize),
+    /// Where files are collected.
+    Shelf,
 }
 
 /// Something that is being dragged over the window right now.
@@ -72,8 +74,8 @@ fn effect(paths: &[PathBuf], inner: bool, to: &Target, near: bool, held: Held) -
         Target::Nowhere => Effect::None,
         Target::Bin if inner || paths.is_empty() => Effect::None,
         Target::Bin => Effect::Move,
-        Target::Pins(_) | Target::Program(_) if inner || paths.is_empty() => Effect::None,
-        Target::Pins(_) | Target::Program(_) => Effect::Link,
+        Target::Pins(_) | Target::Program(_) | Target::Shelf if inner || paths.is_empty() => Effect::None,
+        Target::Pins(_) | Target::Program(_) | Target::Shelf => Effect::Link,
         Target::Zip { file, .. } if inner || paths.is_empty() || paths.contains(file) => Effect::None,
         Target::Cloud { .. } if inner || paths.is_empty() => Effect::None,
         Target::Zip { .. } | Target::Cloud { .. } => Effect::Copy,
@@ -162,6 +164,7 @@ impl App {
             Wid::Crumb(s, i) => panes.get(s as usize).and_then(|p| p.place.trail().get(i as usize).cloned()).map(|p| self.target_of(&p)).unwrap_or_default(),
             Wid::Tab(i) => self.tabs.get(i as usize).map(|t| self.target_of(&t.pane().place)).unwrap_or_default(),
             Wid::Act(_) => self.place_of(id).map(|p| self.target_of(p)).unwrap_or_default(),
+            Wid::Shelf(_) if self.is_shelf(id, paths) => Target::Shelf,
             _ => Target::Nowhere,
         };
         let id = match id {
@@ -222,6 +225,7 @@ impl App {
                 self.launch(&p.to_string_lossy(), &args, dir, |app, o| app.say_failures("That program didn't start", &o));
             }
             (_, Target::Pins(at)) => self.pin_dropped(paths, at),
+            (_, Target::Shelf) => self.put_on_shelf(paths),
         }
         e
     }
@@ -338,6 +342,7 @@ impl App {
             (Target::Bin, _) => (glyph::DELETE, format!("Delete {what}")),
             (Target::Program(p), _) => (glyph::OPEN, format!("Open {what} with {}", p.file_stem().unwrap_or_default().to_string_lossy())),
             (Target::Pins(_), _) => (glyph::PIN, "Pin to the sidebar".to_string()),
+            (Target::Shelf, _) => (glyph::SHELF, self.shelf_say(&o.paths)),
             (Target::Nowhere, _) => (glyph::CLOSE, String::new()),
         };
         // From here, there is nothing else that shows what is being dragged.
@@ -348,6 +353,7 @@ impl App {
         let ring = match o.wid {
             _ if o.effect == Effect::None => None,
             Wid::SideBlank => None,
+            Wid::Shelf(_) => self.shelf_ring(),
             Wid::Blank(s) => self.tabs[self.tab].panes.get(s as usize).map(|p| (p.area.inset(2.0, 2.0), self.ui.corner - 2.0)),
             id => self.ui.rect_of(id).map(|r| (r.inset(1.0, 1.0), 7.0)),
         };

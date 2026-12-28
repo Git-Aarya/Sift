@@ -98,6 +98,8 @@ pub struct Ui {
     pub now: f64,
     hot_since: f64,
     tip_shown: bool,
+    /// While something is dragged, tips would only cover where it could go.
+    pub no_tips: bool,
     /// When to draw again even if nothing happens.
     pub wake: Option<f64>,
     pub window_active: bool,
@@ -137,6 +139,7 @@ impl Ui {
             now: 0.0,
             hot_since: 0.0,
             tip_shown: false,
+            no_tips: false,
             wake: None,
             window_active: true,
         }
@@ -465,7 +468,7 @@ impl Ui {
     }
 
     fn draw_tip(&mut self) {
-        if self.hot == Wid::None || self.down != Wid::None {
+        if self.hot == Wid::None || self.down != Wid::None || self.no_tips {
             return;
         }
         let Some((r, tip)) = self.hits.iter().rev().find(|h| h.id == self.hot).and_then(|h| h.tip.as_ref().map(|t| (h.r, t.clone()))) else { return };
