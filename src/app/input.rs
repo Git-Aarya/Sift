@@ -54,12 +54,12 @@ impl App {
     /// Finishes whatever was being typed when attention moves elsewhere.
     fn leave_fields(&mut self) {
         // A dialog keeps the keyboard until it is closed.
-        if !self.dialogs.is_empty() {
+        if !self.dialogs.is_empty() || self.palette.is_some() {
             return;
         }
         match self.focus {
             Focus::Rename => self.finish_rename(true),
-            Focus::Path | Focus::Filter | Focus::Form => self.focus = Focus::Files,
+            Focus::Path | Focus::Filter | Focus::Form | Focus::Palette => self.focus = Focus::Files,
             Focus::Files => {}
         }
     }
@@ -193,6 +193,7 @@ impl App {
             Bar::Pane(s) => self.side_pane(s).map(|p| (&mut p.scroll, p.area)),
             Bar::Menu(l) => self.menu_scroll(l),
             Bar::Dialog => self.dialog_scroll(),
+            Bar::Palette => self.palette.as_mut().map(|p| (&mut p.scroll, p.area)),
             _ => None,
         }
     }
@@ -202,6 +203,7 @@ impl App {
             Wid::SearchBox => &mut self.tabs[self.tab].pane_mut().filter,
             Wid::PathField => &mut self.path.field,
             Wid::RenameField => &mut self.rename.as_mut()?.field,
+            Wid::PaletteField => &mut self.palette.as_mut()?.field,
             Wid::Field(name) => self.form.fields.get_mut(name)?,
             _ => return None,
         };
@@ -210,11 +212,14 @@ impl App {
 
     /// The field that is being typed in.
     fn typing_in(&self) -> Option<Wid> {
+        if self.palette.is_some() {
+            return Some(Wid::PaletteField);
+        }
         if self.in_form() {
             return Some(self.ui.focus).filter(|f| matches!(f, Wid::Field(_)));
         }
         match self.focus {
-            Focus::Files | Focus::Form => None,
+            Focus::Files | Focus::Form | Focus::Palette => None,
             Focus::Filter => Some(Wid::SearchBox),
             Focus::Path => Some(Wid::PathField),
             Focus::Rename => Some(Wid::RenameField),
@@ -241,7 +246,7 @@ impl App {
         self.ui.hot = id;
         match b {
             Mouse::Back | Mouse::Forward => {
-                if self.dialogs.is_empty() {
+                if self.dialogs.is_empty() && self.palette.is_none() {
                     self.go_back(b == Mouse::Forward);
                 }
                 return;
@@ -337,7 +342,7 @@ impl App {
                 self.grab = Grab::Slide(i);
                 self.slide_to(i, x);
             }
-            Wid::SearchBox | Wid::PathField | Wid::RenameField | Wid::Field(_) => {
+            Wid::SearchBox | Wid::PathField | Wid::RenameField | Wid::PaletteField | Wid::Field(_) => {
                 match id {
                     Wid::SearchBox => self.focus = Focus::Filter,
                     Wid::Field(_) => {
@@ -458,7 +463,7 @@ impl App {
                         self.add_tab(vec![p], false);
                     }
                 }
-                Wid::Do(Cmd::Back) | Wid::Do(Cmd::Up) => {}
+                Wid::PaletteRow(i) => self.palette_open(i as usize, Mods { shift: true, ..m }),
                 _ => {}
             },
             Mouse::Right => self.right_click(id),
@@ -468,6 +473,7 @@ impl App {
 
     fn right_click(&mut self, id: Wid) {
         match id {
+            Wid::PaletteRow(i) => self.palette_menu(i as usize),
             Wid::Row(..) => {
                 let items = self.file_items();
                 self.menu_at_mouse(items);
@@ -580,6 +586,9 @@ impl App {
             }
             Wid::PageButton(side, n) => self.page_button(side, n),
             Wid::Menu(..) | Wid::Swatch(..) => self.menu_click(id),
+            Wid::PaletteRow(i) => self.palette_open(i as usize, m),
+            Wid::PaletteChip(i) => self.palette_chip(i as usize),
+            Wid::Scrim if self.palette.is_some() => self.close_palette(),
             Wid::Act(_) => self.form_click(id),
             Wid::DialogOk => self.accept_dialog(),
             Wid::DialogCancel => self.dismiss_dialog(),
@@ -599,7 +608,7 @@ impl App {
         if self.menu.is_some() {
             return self.menu_wheel(dy * 60.0);
         }
-        if m.ctrl && self.dialogs.is_empty() {
+        if m.ctrl && self.dialogs.is_empty() && self.palette.is_none() {
             return self.run(if dy < 0.0 { Cmd::Bigger } else { Cmd::Smaller });
         }
         let smooth = dy.fract() == 0.0;
@@ -611,6 +620,9 @@ impl App {
                 s.jump(to);
             }
         };
+        if let Some(p) = &mut self.palette {
+            return push(&mut p.scroll, 92.0);
+        }
         if let Some((s, _)) = self.dialog_scroll() {
             return push(s, 60.0);
         }
@@ -631,6 +643,10 @@ impl App {
         if self.menu.is_some() {
             self.menu_key(k);
             return true;
+        }
+        if self.palette.is_some() {
+            // Everything else has to wait, but plain letters still have to arrive as text.
+            return self.palette_key(k) || self.field_key(Wid::PaletteField, k) || k.ctrl || k.alt;
         }
         if k.code == 0x1b && self.grab == Grab::Carry {
             self.drop_grab();
@@ -666,7 +682,7 @@ impl App {
     fn escape(&mut self) -> bool {
         match self.focus {
             Focus::Rename => self.finish_rename(false),
-            Focus::Path | Focus::Form => self.focus = Focus::Files,
+            Focus::Path | Focus::Form | Focus::Palette => self.focus = Focus::Files,
             _ if !self.here().filter.text.is_empty() => {
                 let App { tabs, tab, cfg, .. } = self;
                 let p = tabs[*tab].pane_mut();
@@ -831,6 +847,7 @@ impl App {
                 }
             }
             Wid::PathField => self.path_changed(),
+            Wid::PaletteField => self.palette_changed(),
             Wid::RenameField => {
                 if let Some(r) = &mut self.rename {
                     r.problem = fileops::name_problem(&r.field.text);
