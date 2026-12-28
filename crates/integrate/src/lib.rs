@@ -35,6 +35,7 @@ use windows::Win32::UI::Shell::{
 
 pub mod jump;
 pub mod shares;
+pub mod winkey;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -150,6 +151,10 @@ pub struct State {
     pub hotkey: u16,
     /// The installed copy, if it is there: programs\Sift\Sift.exe
     pub installed: Option<PathBuf>,
+    /// Win+E only gets here while Sift is running, because Windows knows a shorter way to File
+    /// Explorer. See [`winkey`].
+    #[serde(default)]
+    pub direct: bool,
 }
 
 pub fn state(p: &Places) -> State {
@@ -187,6 +192,7 @@ pub fn state(p: &Places) -> State {
         desktop,
         hotkey,
         installed,
+        direct: winkey::known(p),
     }
 }
 
@@ -194,6 +200,7 @@ pub fn turn(p: &Places, way: Way, on: bool, exe: &Path) -> Result<()> {
     match way {
         Way::WinE => {
             set_wine(p, on, exe)?;
+            winkey::clear(p);
             notify_shell_assoc(p);
         }
         Way::Folders => {
@@ -1355,14 +1362,14 @@ mod tests {
 
     static TEST_COUNTER: AtomicU32 = AtomicU32::new(1);
 
-    struct TestEnv {
-        places: Places,
+    pub(crate) struct TestEnv {
+        pub(crate) places: Places,
         root_dir: PathBuf,
         reg_root: String,
     }
 
     impl TestEnv {
-        fn new(suffix: &str) -> Self {
+        pub(crate) fn new(suffix: &str) -> Self {
             let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             let pid = std::process::id();
             let reg_root = format!(r"Software\Sift test {pid} {n}");
@@ -1418,7 +1425,7 @@ mod tests {
             subkeys == 0 && values == 0
         }
 
-        fn make_dummy_exe(&self, name: &str) -> PathBuf {
+        pub(crate) fn make_dummy_exe(&self, name: &str) -> PathBuf {
             let path = self.root_dir.join(name);
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).expect("create dummy exe parent");
