@@ -363,34 +363,57 @@ impl App {
 
     /// Gives something in the sidebar another name. The folder or account behind it keeps its own.
     pub fn name_row(&mut self, i: usize) {
-        let Some(row) = self.side.rows.get(i) else { return };
+        if let Some(rename) = self.row_rename(i) {
+            rename(self);
+        }
+    }
+    /// The menu can stay open while the rows move.
+    pub fn row_rename(&self, i: usize) -> Option<impl Fn(&mut App) + 'static> {
+        use std::rc::Rc;
+        let row = self.side.rows.get(i)?;
         let title = row.title.clone();
-        let old = title.clone();
-        let put: Box<dyn Fn(&mut Config, String)> = match (&row.what, row.section, row.own) {
+        let put: Rc<dyn Fn(&mut Config, String)> = match (&row.what, row.section, row.own) {
             (What::Go(Place::Tag(t)), ..) => {
                 let t = *t as usize;
-                Box::new(move |c, s| {
+                Rc::new(move |c, s| {
                     c.tag_names.resize(c.tag_names.len().max(TAGS.len()), String::new());
                     c.tag_names[t] = if s == TAGS[t].0 { String::new() } else { s };
                 })
             }
             (_, "pinned", Some(n)) => {
-                let Some(path) = self.cfg.pins.get(n).map(|p| p.path.clone()) else { return };
+                let path = self.cfg.pins.get(n)?.path.clone();
                 let real = self.names().title(&Place::at(path.clone()));
-                Box::new(move |c, s| c.pins.iter_mut().filter(|p| p.path == path).for_each(|p| p.name = if s == real { String::new() } else { s.clone() }))
+                Rc::new(move |c, s| c.pins.iter_mut().filter(|p| p.path == path).for_each(|p| p.name = if s == real { String::new() } else { s.clone() }))
             }
             (What::Go(Place::Cloud { account, .. }), ..) => {
                 let id = account.clone();
-                Box::new(move |c, s| c.accounts.iter_mut().filter(|a| a.id == id).for_each(|a| a.name = if s == a.label { String::new() } else { s.clone() }))
+                Rc::new(move |c, s| c.accounts.iter_mut().filter(|a| a.id == id).for_each(|a| a.name = if s == a.label { String::new() } else { s.clone() }))
             }
-            (_, "smart", Some(_)) => Box::new(move |c, s| c.searches.iter_mut().filter(|q| q.name == old).for_each(|q| q.name = s.clone())),
-            (What::Workspace(_), ..) => Box::new(move |c, s| c.workspaces.iter_mut().filter(|w| w.name == old).for_each(|w| w.name = s.clone())),
-            _ => return,
+            (_, "smart", Some(n)) => {
+                let old = self.cfg.searches.get(n)?.clone();
+                Rc::new(move |c, s| {
+                    if let Some(q) = c.searches.iter_mut().find(|q| **q == old) {
+                        q.name = s;
+                    }
+                })
+            }
+            (What::Workspace(n), ..) => {
+                let old = self.cfg.workspaces.get(*n)?.clone();
+                Rc::new(move |c, s| {
+                    if let Some(w) = c.workspaces.iter_mut().find(|w| **w == old) {
+                        w.name = s;
+                    }
+                })
+            }
+            _ => return None,
         };
-        self.prompt("Rename in the sidebar", glyph::RENAME, "Name", &title, "Rename", move |app, s| {
-            put(&mut app.cfg, s);
-            app.changed();
-        });
+        Some(move |app: &mut App| {
+            let put = put.clone();
+            app.prompt("Rename in the sidebar", glyph::RENAME, "Name", &title, "Rename", move |app, s| {
+                put(&mut app.cfg, s);
+                app.changed();
+            });
+        })
     }
 
     /// Goes to the next row that starts with a letter.
@@ -580,6 +603,26 @@ mod tests {
     use super::*;
     use crate::config::{Pin, SavedSearch};
 
+    #[test]
+    fn rename_one_of_two_matching_titles() {
+        use crate::config::Workspace;
+        let mut s = Stage::new("side-matching-titles", &[]);
+        s.0.cfg.sections = vec!["smart".into(), "workspaces".into()];
+        for text in ["one", "two"] {
+            s.0.cfg.searches.push(SavedSearch { name: "Files".into(), text: text.into(), within: None });
+            s.0.cfg.workspaces.push(Workspace { name: "Work".into(), tabs: vec![vec![text.into()]] });
+        }
+        s.0.changed();
+        for section in ["smart", "workspaces"] {
+            s.frame();
+            let i = s.0.side.rows.iter().position(|r| r.section == section && r.own == Some(1)).unwrap();
+            s.0.name_row(i);
+            s.0.form.set("text", "Second");
+            s.0.accept_dialog();
+        }
+        let c = &s.0.cfg;
+        assert_eq!([&*c.searches[0].name, &c.searches[1].name, &c.workspaces[0].name, &c.workspaces[1].name], ["Files", "Second", "Work", "Second"]);
+    }
     #[test]
     fn own_rows_can_be_moved_and_named() {
         let mut s = Stage::new("side-rows", &["One/1", "Two/2"]);
