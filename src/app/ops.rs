@@ -235,7 +235,11 @@ impl App {
     pub fn touch(&mut self, dirs: &[PathBuf]) {
         let keys: FxSet<String> = dirs.iter().map(|d| path_key(d)).collect();
         let now = self.ui.now;
+        let mut counted = false;
         for p in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+            if let Place::Space(d) = &p.place {
+                counted |= dirs.iter().any(|t| t.starts_with(d));
+            }
             let hit = match &p.place {
                 Place::Folder(f) => keys.contains(&path_key(f)),
                 Place::Bin | Place::Search { .. } | Place::Tag(_) | Place::Twins(_) => true,
@@ -244,6 +248,11 @@ impl App {
             if hit {
                 p.stale = Some(now);
             }
+        }
+        if counted {
+            // Those pages show what the index says, and are read again once it is up to date.
+            self.index.is_old();
+            self.update_index();
         }
     }
 
@@ -694,7 +703,7 @@ pub fn can_browse(p: &Path) -> bool {
 
 /// A command as people type it, as the program and what to pass to it. A program with spaces in
 /// its path is in quotes, or ends at ".exe".
-fn split_command(text: &str) -> (&str, &str) {
+pub fn split_command(text: &str) -> (&str, &str) {
     let t = text.trim();
     if let Some((p, rest)) = t.strip_prefix('"').and_then(|r| r.split_once('"')) {
         return (p, rest.trim());
