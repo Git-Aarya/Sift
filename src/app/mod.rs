@@ -537,6 +537,7 @@ impl App {
         }
         if self.save_at.is_some_and(|s| s <= now) {
             self.save();
+            self.tell_taskbar();
         }
         if self.keeper.next.is_some_and(|t| t <= now) {
             self.keep_tidy();

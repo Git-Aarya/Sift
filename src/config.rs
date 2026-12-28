@@ -331,6 +331,8 @@ config! {
 
     pins: Vec<Pin> = Vec::new(),
     pins_ready: bool = false,
+    /// Stands for the pins that the taskbar has been told about.
+    pins_told: u64 = 0,
     /// Colour tags by path.
     tags: BTreeMap<String, Vec<u8>> = BTreeMap::new(),
     tag_names: Vec<String> = Vec::new(),

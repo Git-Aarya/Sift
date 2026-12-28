@@ -477,6 +477,13 @@ fn act(ask: Ask) -> Tell {
                 done(WNetCancelConnection2W(&HSTRING::from(name), CONNECT_UPDATE_PROFILE, false).ok(), p)
             }
             Ask::Windows(w) => windows_side(w),
+            Ask::Taskbar(list) => {
+                // One with a home of its own isn't the one in the taskbar.
+                if crate::config::Config::home().is_none() {
+                    taskbar(list);
+                }
+                Tell::Done(Outcome::default())
+            }
             _ => Tell::Done(Outcome::default()),
         }
     }
@@ -515,6 +522,19 @@ fn windows_side(wish: Wish) -> Tell {
         Wish::Remove { settings } => integrate::remove(&places, settings),
     };
     Tell::Windows { state: integrate::state(&places), wrong: r.err() }
+}
+
+/// Fills the menu that opens with a right click on the program's button in the taskbar.
+fn taskbar(list: Vec<(String, String, i32)>) {
+    use integrate::jump::{quoted, set, Entry};
+    let me = std::env::current_exe().unwrap_or_default();
+    let icons = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32\\imageres.dll");
+    let tasks = [
+        Entry { title: "New window".into(), args: "--new-window".into(), icon: None, tip: String::new() },
+        Entry { title: "Recent files".into(), args: "app:recent".into(), icon: None, tip: String::new() },
+    ];
+    let pins = list.into_iter().map(|(title, place, icon)| Entry { title, args: quoted(Path::new(&place)), icon: Some((icons.clone(), icon)), tip: place }).collect();
+    let _ = set(&me, &tasks, &[("Pinned".into(), pins)]);
 }
 
 /// An error without the code Windows adds to it.

@@ -3,14 +3,17 @@
 
 use std::path::Path;
 
+use gfx::hash_of;
 use integrate::{State, Way};
 
 use super::dialog::Dialog;
 use super::keys::Recorder;
+use super::place::Place;
 use super::{Act, App};
 use crate::cmd::Key;
 use crate::config::Config;
 use crate::helper::{Ask, Role, Tell, Wish};
+use crate::sys::drives::Known;
 use crate::ui::{glyph, Button};
 
 /// What Windows knows about Sift, as far as this window knows.
@@ -46,7 +49,43 @@ fn same_file(a: &Path, b: &Path) -> bool {
     a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
 }
 
+/// The picture Windows has for a folder.
+fn icon_of(k: Option<Known>) -> i32 {
+    match k {
+        Some(Known::Desktop) => -183,
+        Some(Known::Documents) => -112,
+        Some(Known::Downloads) => -184,
+        Some(Known::Pictures) => -113,
+        Some(Known::Music) => -108,
+        Some(Known::Videos) => -189,
+        Some(Known::Home) => -123,
+        None => -3,
+    }
+}
+
 impl App {
+    /// Keeps the menu of the button in the taskbar in step with the pinned folders.
+    pub fn tell_taskbar(&mut self) {
+        let list: Vec<(String, String, i32)> = self
+            .cfg
+            .pins
+            .iter()
+            .map(|p| {
+                let place = Place::at(p.path.clone());
+                let title = if p.name.is_empty() { self.names().title(&place) } else { p.name.clone() };
+                (title, place.to_text(), icon_of(self.world.known.iter().find(|k| k.1 == p.path).map(|k| k.0)))
+            })
+            .collect();
+        // Another copy of the program has a button of its own.
+        let key = hash_of(&(std::env::current_exe().ok(), &list));
+        if self.headless || self.cfg.pins_told == key || Config::home().is_some() {
+            return;
+        }
+        self.cfg.pins_told = key;
+        self.changed();
+        self.ask(Role::Shell, Ask::Taskbar(list), |_, _, _| false);
+    }
+
     /// Asks Windows something, or tells it. What it says back is what the page shows.
     fn windows_side(&mut self, wish: Wish, then: impl FnOnce(&mut App) + 'static) {
         (self.desktop.busy, self.desktop.fresh) = (true, true);

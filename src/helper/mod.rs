@@ -126,6 +126,9 @@ pub enum Ask {
     Unmap(PathBuf),
     /// What Windows knows about this program, and what it should know.
     Windows(Wish),
+    /// Folders for the menu of the program's button in the taskbar: a name, a place, and the
+    /// number of one of Windows' icons.
+    Taskbar(Vec<(String, String, i32)>),
 }
 
 /// What Windows should do about this program.
