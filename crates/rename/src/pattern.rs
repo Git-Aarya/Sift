@@ -10,6 +10,8 @@ pub struct Context<'a> {
     pub ext: &'a str,
     pub number: i128,
     pub width: usize,
+    /// The first detail that this file turned out not to have.
+    pub missing: Cell<Option<Detail>>,
 }
 pub struct Pattern<'a> {
     parts: Vec<Piece<'a>>,
@@ -112,7 +114,7 @@ impl<'a> Pattern<'a> {
                 let valid = match key {
                     "name" => format.is_none_or(|f| bounds(f).is_some()),
                     "n" | "track" => format.is_none_or(|f| positive(f).is_some_and(|v| v <= 255)),
-                    "date" | "taken" | "created" => {
+                    "date" | "taken" | "created" | "today" => {
                         format.is_none_or(|f| !f.is_empty() && !f.contains('{'))
                     }
                     "folder" | "ext" | "size" => format.is_none(),
@@ -158,6 +160,11 @@ impl<'a> Pattern<'a> {
                 None
             }
         })
+    }
+    pub fn uses(&self, name: &str) -> bool {
+        self.parts
+            .iter()
+            .any(|part| matches!(part, Piece::Value(key, ..) if *key == name))
     }
     pub fn render(&self, ctx: &Context<'_>, cap: Option<&Captures<'_>>) -> String {
         let mut out = String::new();
@@ -240,8 +247,9 @@ impl Context<'_> {
                     self.number.unsigned_abs()
                 )
             }
-            "date" | "created" | "taken" => {
+            "date" | "created" | "taken" | "today" => {
                 let d = match key {
+                    "today" => self.details.today(),
                     "created" => self.file.created,
                     "taken" => self.details.taken(self.index).unwrap_or(self.file.modified),
                     _ => self.file.modified,
@@ -250,10 +258,15 @@ impl Context<'_> {
             }
             "size" => size(self.file.size),
             _ => {
-                let text = detail(key)
-                    .and_then(|d| self.details.text(self.index, d))
-                    .unwrap_or_default();
-                if key == "track" && !text.is_empty() {
+                let Some(what) = detail(key) else {
+                    return String::new();
+                };
+                let text = self.details.text(self.index, what).unwrap_or_default();
+                if text.trim().is_empty() {
+                    self.missing.set(self.missing.get().or(Some(what)));
+                    return String::new();
+                }
+                if key == "track" {
                     if let Some(width) = format.and_then(positive) {
                         return format!("{text:0>width$}").replace(invalid, "-");
                     }

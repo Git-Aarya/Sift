@@ -1,6 +1,14 @@
 use super::*;
 struct Meta;
 impl Details for Meta {
+    fn today(&self) -> Date {
+        Date {
+            year: 2026,
+            month: 12,
+            day: 28,
+            ..Date::default()
+        }
+    }
     fn taken(&self, i: usize) -> Option<Date> {
         (i == 1).then_some(Date {
             year: 2020,
@@ -54,7 +62,8 @@ fn patterns() {
         ("{name:3-} {name:-4}", "abc éabc.JpG"),
         ("{name|upper}.{ext|lower}", "雪ÉABC.jpg"),
         ("{size} {track:2} {length}", "2.4 MB 04 3.25.JpG"),
-        ("{album}{artist}{author}{height}{width}{camera}", "Lens.JpG"),
+        ("{camera}", "Lens.JpG"),
+        ("{today} {today:d mmmm}", "2026-12-28 28 December.JpG"),
         ("{title|trim|upper}", "A-B.JpG"),
         ("{date} {created}{taken}", "2024-01-01 2024-01-01.JpG"),
         (
@@ -84,6 +93,28 @@ fn patterns() {
     r.find = "x".into();
     r.with = "{taken}{album}".into();
     assert_eq!(needs(&r), [Detail::Track, Detail::Album, Detail::Taken]);
+}
+/// Half a name is worse than the old one, so a file without the detail is left alone.
+#[test]
+fn missing_details() {
+    let row = run("song.mp3", &recipe("{artist} - {title}"));
+    assert_eq!(row.name, "song.mp3");
+    assert!(!row.changed && row.problem.is_none());
+    assert_eq!(row.missing, Some(Detail::Artist));
+    // What is put in place of something that isn't there doesn't count.
+    let mut r = Recipe {
+        find: "x".into(),
+        with: "{album}".into(),
+        ..Recipe::default()
+    };
+    assert_eq!(run("song.mp3", &r).missing, None);
+    r.find = "s".into();
+    assert_eq!(run("song.mp3", &r).missing, Some(Detail::Album));
+    assert!(!counts(&r));
+    r.with = "{n:2}".into();
+    assert!(counts(&r) && counts(&recipe("{n}")) && !counts(&recipe("{{n}} {name}")));
+    r.find.clear();
+    assert!(!counts(&r));
 }
 #[test]
 fn find_and_case() {

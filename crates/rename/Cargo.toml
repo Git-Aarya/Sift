@@ -8,3 +8,4 @@ description = "New names for many files at once, for Sift"
 [dependencies]
 fileops.workspace = true
 regex-lite.workspace = true
+serde.workspace = true

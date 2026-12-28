@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 /// A moment in local time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Date {
@@ -23,7 +25,7 @@ pub struct File {
 }
 
 /// Details that take time to read from a file, so they are only asked for when a pattern uses them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Detail {
     /// When a photo was taken.
     Taken,
@@ -39,14 +41,36 @@ pub enum Detail {
     Author,
 }
 
+impl Detail {
+    /// What it is called in a sentence such as "This file has no …".
+    pub fn word(self) -> &'static str {
+        match self {
+            Detail::Taken => "date taken",
+            Detail::Camera => "camera",
+            Detail::Width => "width",
+            Detail::Height => "height",
+            Detail::Title => "title",
+            Detail::Artist => "artist",
+            Detail::Album => "album",
+            Detail::Track => "track number",
+            Detail::Length => "playing time",
+            Detail::Author => "author",
+        }
+    }
+}
+
 pub trait Details {
     /// `None` when this file doesn't have it.
     fn text(&self, file: usize, what: Detail) -> Option<String>;
     fn taken(&self, file: usize) -> Option<Date>;
+    fn today(&self) -> Date {
+        Date::default()
+    }
 }
 
 /// Which part of a name "find and replace" works on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Part {
     #[default]
     Name,
@@ -54,7 +78,8 @@ pub enum Part {
     Both,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Case {
     #[default]
     Keep,
@@ -67,7 +92,8 @@ pub enum Case {
 }
 
 /// How to make the new names. The steps happen in this order: pattern, find and replace, clean, case.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Recipe {
     /// Such as "{taken:yyyy-mm-dd} {n}". Empty keeps the old name. The extension stays unless the
     /// pattern says {ext} itself.
@@ -129,6 +155,8 @@ pub struct Renamed {
     pub name: String,
     pub changed: bool,
     pub problem: Option<Problem>,
+    /// The recipe asks for something this file doesn't have, so it keeps its name.
+    pub missing: Option<Detail>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +186,7 @@ pub const TOKENS: &[(&str, &str)] = &[
     ("{date}", "Date modified"),
     ("{created}", "Date created"),
     ("{taken}", "Date taken or date modified"),
+    ("{today}", "Today"),
     ("{date:yyyy-mm-dd}", "Year, month and day"),
     ("{taken:yyyy-mm-dd hh.nn.ss}", "Date and time taken"),
     ("{size}", "File size"),
@@ -182,6 +211,7 @@ pub const TOKENS: &[(&str, &str)] = &[
 ];
 
 use regex_lite::RegexBuilder;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 mod pattern;
 use pattern::{Context, Pattern};
@@ -207,6 +237,15 @@ pub fn needs(recipe: &Recipe) -> Vec<Detail> {
         }
     }
     out
+}
+
+/// Whether the new names count, so that their order and the first number matter.
+pub fn counts(recipe: &Recipe) -> bool {
+    let has = |s: &str, field, groups| {
+        Pattern::parse(s, field, groups).is_ok_and(|p| p.uses("n"))
+    };
+    has(&recipe.pattern, Field::Pattern, false)
+        || !recipe.find.is_empty() && has(&recipe.with, Field::With, recipe.regex)
 }
 
 fn split(name: &str, dir: bool) -> (&str, &str) {
@@ -386,6 +425,7 @@ pub fn plan(
             ext,
             number: nums[i],
             width,
+            missing: Cell::new(None),
         };
         let name = if recipe.pattern.is_empty() {
             old.to_string()
@@ -432,10 +472,14 @@ pub fn plan(
             base = clean(&base);
             suffix = clean(&suffix)
         }
-        let name = join(
+        let mut name = join(
             casing(&base, recipe.case),
             &casing(&suffix, recipe.extension_case),
         );
+        let missing = ctx.missing.get();
+        if missing.is_some() {
+            name = old.to_string();
+        }
         let changed = name != old;
         let mut problem = fileops::name_problem(&name).map(|reason| Problem::Name(reason.into()));
         if problem.is_none() {
@@ -455,6 +499,7 @@ pub fn plan(
             name,
             changed,
             problem,
+            missing,
         })
     }
     Ok(rows)
