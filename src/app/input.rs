@@ -894,6 +894,8 @@ impl App {
                 self.focus = Focus::Files;
             }
             Focus::Filter => self.focus = Focus::Files,
+            // Something that was opened for a look.
+            Focus::Files if matches!(self.here().place, Place::Compare { .. } | Place::Space(_) | Place::Settings(_)) => self.go_back(false),
             Focus::Files => {
                 if !self.cut.is_empty() {
                     self.cut.clear();
