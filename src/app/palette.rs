@@ -67,9 +67,11 @@ struct Pick {
 
 /// Endings in lower case. Empty when a folder is wanted.
 type Ends = &'static [&'static str];
+/// Any file will do.
+pub const ANY: Ends = &["*"];
 
 fn ends_with(p: &Path, ends: Ends) -> bool {
-    p.extension().is_some_and(|e| ends.iter().any(|x| e.eq_ignore_ascii_case(x)))
+    ends == ANY || p.extension().is_some_and(|e| ends.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 pub struct Palette {
@@ -330,7 +332,7 @@ impl Look {
     /// What the index knows by this name.
     fn known(&self, got: &mut Got) {
         let filter = match self.picking {
-            Some(ends) if !ends.is_empty() => format!("ext:{} ", ends.join(",")),
+            Some(ends) if !ends.is_empty() && ends != ANY => format!("ext:{} ", ends.join(",")),
             _ => CHIPS.iter().find(|c| c.0 == self.only).map_or("", |c| c.2).to_string(),
         };
         let q = super::parse_query(&format!("{filter}{}", self.text));
@@ -465,7 +467,7 @@ impl App {
     pub fn pick_folder(&mut self, title: impl Into<String>, glyph: char, then: impl Fn(&mut App, PathBuf) + 'static) {
         self.show_palette(Some(Pick { title: title.into(), glyph, ends: &[], does: "Choose this folder", skip: Vec::new(), then: Rc::new(then) }));
     }
-    /// Lets the person choose a file with one of these endings.
+    /// Lets the person choose a file with one of these endings, or [`ANY`].
     pub fn pick_file(&mut self, title: impl Into<String>, glyph: char, ends: Ends, then: impl Fn(&mut App, PathBuf) + 'static) {
         self.show_palette(Some(Pick { title: title.into(), glyph, ends, does: "Choose this file", skip: Vec::new(), then: Rc::new(then) }));
     }
