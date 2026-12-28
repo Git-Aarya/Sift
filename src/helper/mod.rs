@@ -264,6 +264,12 @@ impl App {
         h.live.as_mut().is_some_and(|l| write(&mut l.input, id, ask, &[]).is_ok())
     }
 
+    /// Takes a request back. Nothing more is heard about it.
+    pub fn forget(&mut self, role: Role, id: u32) {
+        self.helpers.all[role as usize].waiting.remove(&id);
+        self.tell_helper(role, id, &Ask::Stop);
+    }
+
     fn heard(&mut self, role: Role, run: Option<u32>, id: u32, tell: Tell, blob: Vec<u8>) {
         let now = self.ui.now;
         let h = &mut self.helpers.all[role as usize];
