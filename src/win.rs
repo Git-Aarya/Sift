@@ -455,6 +455,9 @@ impl Win {
         unsafe {
             let _ = GetClientRect(h, &mut r);
             if r.right <= 0 || r.bottom <= 0 || IsIconic(h).as_bool() {
+                // What is due still gets done. Drawing starts anew when it can be seen again.
+                self.dirty.set(false);
+                app.unseen(self.now());
                 return;
             }
             self.dirty.set(false);
@@ -523,7 +526,16 @@ impl Win {
                     DispatchMessageW(&msg);
                 }
                 if self.waiting.get() {
-                    let _ = WaitMessage();
+                    let (events, due) = match self.app.try_borrow_mut() {
+                        Ok(mut a) => {
+                            let due = a.wait_unseen(self.now());
+                            (a.keeper.events().take(60).collect(), due)
+                        }
+                        Err(_) => (Vec::new(), None),
+                    };
+                    if self.sleep(&events, due) == Some(true) {
+                        self.with(|a| a.check_watches());
+                    }
                     continue;
                 }
                 self.act();
@@ -538,23 +550,31 @@ impl Win {
                 }
                 let (events, due) = {
                     let app = self.app.borrow();
-                    let events: Vec<HANDLE> = app.tabs.iter().flat_map(|t| &t.panes).filter_map(|p| p.watch.as_ref()?.event()).take(60).collect();
+                    let events: Vec<HANDLE> = app.tabs.iter().flat_map(|t| &t.panes).filter_map(|p| p.watch.as_ref()?.event()).chain(app.keeper.events()).take(60).collect();
                     let trim = self.left_at.get().map(|t| t + TRIM_AFTER);
                     (events, app.next_due().into_iter().chain(trim).min_by(f64::total_cmp))
                 };
-                let ms = due.map_or(u32::MAX, |d| (((d - self.now()) * 1000.0).ceil().max(0.0) as u32).min(3_600_000));
-                let r = MsgWaitForMultipleObjectsEx(if events.is_empty() { None } else { Some(&events) }, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                if r == WAIT_TIMEOUT {
+                let Some(event) = self.sleep(&events, due) else {
                     if self.left_at.get().is_some_and(|t| t + TRIM_AFTER <= self.now()) {
                         self.left_at.set(None);
                         self.trim();
                     }
                     self.dirty.set(true);
-                } else if (r.0 as usize) < events.len() {
+                    continue;
+                };
+                if event {
                     self.with(|a| a.check_watches());
                 }
             }
         }
+    }
+
+    /// Waits until something happens or it is time. Says whether a folder changed, or nothing when
+    /// it was only the time.
+    unsafe fn sleep(&self, events: &[HANDLE], due: Option<f64>) -> Option<bool> {
+        let ms = due.map_or(u32::MAX, |d| (((d - self.now()) * 1000.0).ceil().max(0.0) as u32).min(3_600_000));
+        let r = MsgWaitForMultipleObjectsEx(if events.is_empty() { None } else { Some(events) }, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        (r != WAIT_TIMEOUT).then_some((r.0 as usize) < events.len())
     }
 
     /// Gives back what can be rebuilt while nobody is looking.
