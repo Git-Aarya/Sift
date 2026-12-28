@@ -612,6 +612,7 @@ impl App {
         }
         let w = lw + 44.0 + cmds.len() as f32 * 36.0 + 10.0;
         let b = Rect::new(r.cx() - w * 0.5, r.bottom() - 56.0 + (1.0 - v) * 10.0, w, 44.0);
+        self.bar = Some(b);
         let old = self.ui.c.set_fade(v);
         self.ui.panel(b, 13.0);
         self.ui.hit(Wid::Solid, b);

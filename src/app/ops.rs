@@ -229,8 +229,11 @@ impl App {
         self.want_paths(&made);
         self.touch(std::slice::from_ref(&to));
         let n = o.done.len() + o.merged.len();
-        // Where it can be seen, it doesn't need saying.
-        if n > 0 && !self.is_open(&to) {
+        if n > 0 && o.stopped {
+            let text = if o.files > 0 { format!("Stopped after {}", crate::sys::fmt::plural(o.files, "file", "files")) } else { "Stopped halfway".into() };
+            self.toast_with(if moving { glyph::MOVE } else { glyph::COPY }, text, "Undo", |app| app.undo());
+        } else if n > 0 && !self.is_open(&to) {
+            // Where it can be seen, it doesn't need saying.
             let text = format!("{} to {}", capital(&what.replacen("moving", "moved", 1).replacen("copying", "copied", 1)), self.names().title(&Place::Folder(to.clone())));
             let show = made.first().cloned().unwrap_or(to);
             self.toast_with(if moving { glyph::MOVE } else { glyph::COPY }, text, "Show", move |app| app.reveal(&show));
@@ -339,7 +342,7 @@ impl App {
         self.start(format!("Deleting {what}"), glyph::DELETE, Ask::Bin(paths.clone()), move |app, mut o| {
             app.touch(&dirs);
             if !o.binned.is_empty() {
-                let n = if o.failed.is_empty() { what.clone() } else { crate::sys::fmt::plural(o.binned.len() as u64, "item", "items") };
+                let n = if o.failed.is_empty() && !o.stopped { what.clone() } else { crate::sys::fmt::plural(o.binned.len() as u64, "item", "items") };
                 app.toast_with(glyph::DELETE, format!("Deleted {n}"), "Undo", |app| app.undo());
                 app.did(format!("deleting {n}"), Change::Gone(std::mem::take(&mut o.binned)));
             }

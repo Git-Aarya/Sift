@@ -297,6 +297,8 @@ pub struct App {
     pub asked: Vec<String>,
     /// When the selection last changed with the mouse, for the bar that appears with it.
     pub picked_at: f64,
+    /// Where that bar is in this frame.
+    pub bar: Option<gfx::Rect>,
     /// Letters typed in quick succession, and when.
     pub jump: (String, f64),
     /// The filter has the keyboard, but the files were touched after it.
@@ -390,6 +392,7 @@ impl App {
             headless,
             asked: Vec::new(),
             picked_at: 0.0,
+            bar: None,
             jump: (String::new(), 0.0),
             on_rows: false,
             letters: None,
@@ -740,6 +743,7 @@ impl App {
             self.ui.focus = Wid::None;
         }
         self.form.clear();
+        self.bar = None;
         self.draw_panes(all);
         if self.cfg.status { self.draw_status(status); }
         if below {

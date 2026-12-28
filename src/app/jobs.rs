@@ -12,8 +12,8 @@ use gfx::{hash_of, Align, Color, Rect};
 use super::dialog::Dialog;
 use super::menu::Do;
 use super::App;
-use crate::helper::{Ask, Classic, Failure, Outcome, Role, Tell};
-use crate::sys::fmt;
+use crate::helper::{Ask, Classic, Failure, Outcome, Role, Tell, Why};
+use crate::sys::{drives, fmt};
 use crate::ui::{glyph, Wid};
 
 pub struct Job {
@@ -27,9 +27,17 @@ pub struct Job {
     /// Nobody asked for it, so it doesn't ask anything either.
     pub quiet: bool,
     since: f64,
-    /// Bytes per second, evened out, and when and where that was last measured.
+    /// How much gets done in a second, evened out: bytes, and the work of [`work`].
+    speed: f64,
     rate: f64,
-    seen: (f64, u64),
+    /// When that was last measured, and how much was done by then.
+    seen: (f64, u64, u64),
+    /// Where the files go, until it is known whether there is enough room for them.
+    to: Option<PathBuf>,
+    /// How much room is missing there.
+    short: Option<u64>,
+    /// Something didn't work, and it is tried again when the job goes on.
+    held: bool,
     ctl: Ctl,
     /// The same thing as a request to Windows, for when it needs an administrator.
     classic: Option<(Classic, Vec<(PathBuf, PathBuf)>)>,
@@ -64,27 +72,38 @@ impl Toast {
     }
 }
 
+/// Some jobs only know what part of each file they are done with. They count it as so many bytes.
+fn in_parts(p: &Progress) -> bool {
+    p.total_bytes == p.total_files * 1000
+}
+/// How much is done, and how much there is to do. A small file takes about as long as this many
+/// bytes of a large one, so with many small ones the number of files says more than their size.
+fn work(p: &Progress) -> (u64, u64) {
+    const PER_FILE: u64 = 200_000;
+    let per = if p.total_files > 0 && !in_parts(p) { PER_FILE } else { 0 };
+    (p.bytes + p.files * per, p.total_bytes + p.total_files * per)
+}
+
 impl Job {
     /// 0 to 1, or negative when there is no telling.
     pub fn part(&self) -> f32 {
         let p = &self.p;
-        if p.counting {
+        let (done, all) = work(p);
+        if p.counting || all == 0 || p.total_files <= 1 && p.total_bytes == 0 {
             -1.0
-        } else if p.total_bytes > 0 {
-            (p.bytes as f64 / p.total_bytes as f64) as f32
-        } else if p.total_files > 0 {
-            (p.files as f64 / p.total_files as f64) as f32
         } else {
-            -1.0
+            (done as f64 / all as f64).min(1.0) as f32
         }
     }
 
     fn update(&mut self, p: Progress, now: String, at: f64) {
-        let (t, b) = self.seen;
+        let (t, bytes, done) = self.seen;
         if at - t > 0.4 {
-            let v = p.bytes.saturating_sub(b) as f64 / (at - t);
-            self.rate = if self.rate == 0.0 { v } else { self.rate * 0.75 + v * 0.25 };
-            self.seen = (at, p.bytes);
+            let (now, first) = (work(&p).0, self.rate == 0.0);
+            let even = |old: f64, n: u64| if first { n as f64 / (at - t) } else { old * 0.85 + n as f64 / (at - t) * 0.15 };
+            self.speed = even(self.speed, p.bytes.saturating_sub(bytes));
+            self.rate = even(self.rate, now.saturating_sub(done));
+            self.seen = (at, p.bytes, now);
         }
         self.p = p;
         if !now.is_empty() {
@@ -98,20 +117,32 @@ impl Job {
             return "Paused".into();
         }
         let p = &self.p;
-        let mut parts = Vec::new();
         if p.counting {
-            parts.push(format!("Counting: {}", fmt::plural(p.total_files, "file", "files")));
-        } else if p.total_bytes > 1 << 20 && p.total_bytes != p.total_files * 1000 {
-            parts.push(format!("{} of {}", fmt::size(p.bytes), fmt::size(p.total_bytes)));
-            if self.rate > 1024.0 {
-                parts.push(format!("{}/s", fmt::size(self.rate as u64)));
-                let left = p.total_bytes.saturating_sub(p.bytes) as f64 / self.rate;
-                if self.seen.0 - self.since > 1.5 && left < 360_000.0 {
-                    parts.push(format!("{} left", fmt::duration(left.ceil() as u64)));
-                }
-            }
-        } else if p.total_files > 1 {
+            return if p.files > 0 { format!("{} so far", fmt::plural(p.files, "file", "files")) } else { "Counting".into() };
+        }
+        let mut parts = Vec::new();
+        let sizes = p.total_bytes > 1 << 20 && !in_parts(p);
+        // How large they are doesn't matter much when they are all small.
+        if p.total_files > 1 && !(sizes && p.total_bytes / p.total_files > 100_000) {
             parts.push(format!("{} of {}", fmt::count(p.files), fmt::plural(p.total_files, "file", "files")));
+        } else if sizes {
+            let (some, all) = (fmt::size(p.bytes), fmt::size(p.total_bytes));
+            parts.push(match (some.split_once(' '), all.split_once(' ')) {
+                (Some((n, unit)), Some((_, u))) if unit == u => format!("{n} of {all}"),
+                _ => format!("{some} of {all}"),
+            });
+            if self.speed > 1024.0 {
+                parts.push(format!("{}/s", fmt::size(self.speed as u64)));
+            }
+        }
+        let (done, all) = work(p);
+        if self.rate > 0.0 && self.seen.0 - self.since > 1.5 {
+            let left = (all.saturating_sub(done) as f64 / self.rate).ceil() as u64;
+            // Nobody needs to see every second of a minute go by.
+            let left = if left > 20 { left.div_ceil(5) * 5 } else { left };
+            if left > 0 && left < 360_000 {
+                parts.push(format!("{} left", fmt::duration(left)));
+            }
         }
         parts.join("  \u{b7}  ")
     }
@@ -122,16 +153,25 @@ impl App {
     pub fn start(&mut self, title: impl Into<String>, ch: char, ask: Ask, done: impl FnOnce(&mut App, Outcome) + 'static) -> u32 {
         let id = self.id();
         let mut done = Some(done);
+        let to = match &ask {
+            Ask::Copy { to, .. } | Ask::Move { to, .. } => Some(to.clone()),
+            _ => None,
+        };
         let helper = self.ask(Role::Work, ask, move |app, tell, _| {
             match tell {
                 Tell::Progress { p, now } => {
                     let at = app.ui.now;
                     if let Some(j) = app.job(id) {
                         j.update(p, now, at);
+                        if !p.counting && p.total_bytes > p.bytes {
+                            if let Some(to) = j.to.take() {
+                                app.look_for_room(id, to);
+                            }
+                        }
                     }
                 }
                 Tell::Clash(c) => app.ask_clash(id, c),
-                Tell::Trouble { path, text, denied } => app.ask_trouble(id, path, text, denied),
+                Tell::Trouble { path, text, why } => app.ask_trouble(id, path, text, why),
                 Tell::Done(o) => {
                     app.finish_job(id, !o.failed.is_empty());
                     if let Some(f) = done.take() {
@@ -152,12 +192,25 @@ impl App {
             true
         });
         self.push_job(id, title.into(), ch, Ctl::Helper(helper));
+        if let Some(j) = self.job(id) {
+            j.to = to;
+        }
         id
+    }
+
+    /// Now that it is known how much there is to copy: says at once when that is too much, not only
+    /// when the drive is full. Some files need less room than their size, so it goes on anyway.
+    fn look_for_room(&mut self, id: u32, to: PathBuf) {
+        self.work.run(move || drives::space(&to), move |app, space| {
+            if let (Some((_, free)), Some(j)) = (space, app.job(id)) {
+                j.short = j.p.total_bytes.saturating_sub(j.p.bytes).checked_sub(free).filter(|n| *n > 0);
+            }
+        });
     }
 
     fn push_job(&mut self, id: u32, title: String, ch: char, ctl: Ctl) {
         let now = self.ui.now;
-        self.jobs.push(Job { id, title, glyph: ch, now: String::new(), p: Progress::default(), paused: false, quiet: false, since: now, rate: 0.0, seen: (now, 0), ctl, classic: None });
+        self.jobs.push(Job { id, title, glyph: ch, now: String::new(), p: Progress::default(), paused: false, quiet: false, since: now, speed: 0.0, rate: 0.0, seen: (now, 0, 0), to: None, short: None, held: false, ctl, classic: None });
         self.ui.wake_in(SHOW_AFTER + 0.02);
     }
 
@@ -213,10 +266,14 @@ impl App {
         let Some(j) = self.job(id) else { return };
         if let Ctl::Helper(h) = j.ctl {
             j.paused = !j.paused;
-            j.seen = (now, j.p.bytes);
+            j.seen = (now, j.p.bytes, work(&j.p).0);
             j.rate = 0.0;
             let on = j.paused;
+            let again = !on && std::mem::take(&mut j.held);
             self.tell_helper(Role::Work, h, &Ask::Pause(on));
+            if again {
+                self.tell_helper(Role::Work, h, &Ask::Retry { retry: Retry::Again, all: false });
+            }
         }
     }
     fn tell_job(&mut self, id: u32, ask: Ask) {
@@ -276,7 +333,7 @@ impl App {
     }
 
     /// Something went wrong with one file.
-    fn ask_trouble(&mut self, id: u32, path: PathBuf, text: String, denied: bool) {
+    fn ask_trouble(&mut self, id: u32, path: PathBuf, text: String, why: Why) {
         if self.job(id).is_some_and(|j| j.quiet) {
             return self.tell_job(id, Ask::Retry { retry: Retry::Skip, all: true });
         }
@@ -284,8 +341,7 @@ impl App {
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
         let many = self.job(id).is_some_and(|j| j.p.counting || j.p.total_files != 1);
         // Windows can only take over a job that hasn't done anything yet.
-        let classic = self.job(id).filter(|j| denied && j.p.files == 0).and_then(|j| j.classic.clone());
-        let busy = !denied;
+        let classic = self.job(id).filter(|j| why == Why::Denied && j.p.files == 0).and_then(|j| j.classic.clone());
         let tick = all.clone();
         let where_ = path.to_string_lossy().into_owned();
         let body = move |app: &mut App| {
@@ -301,7 +357,24 @@ impl App {
                     app.tell_job(id, Ask::Retry { retry, all: all.get() });
                 }
             };
-            app.f_option(glyph::REFRESH, "Try again", if busy { "Once whatever is using it is closed" } else { "Once you have changed who may use it" }, false, say(Retry::Again));
+            let once = match why {
+                Why::Denied => "Once you have changed who may use it",
+                Why::InUse => "Once whatever is using it is closed",
+                Why::Full => "Once there is more room",
+                Why::Other => "In case it works now",
+            };
+            app.f_option(glyph::REFRESH, "Try again", once, false, say(Retry::Again));
+            if why == Why::Full {
+                app.f_option(glyph::PAUSE, "Pause it and make some room", "The rest follows when you let it go on", false, move |app| {
+                    app.close_dialog();
+                    if app.job(id).is_some_and(|j| !j.paused) {
+                        app.pause_job(id);
+                    }
+                    if let Some(j) = app.job(id) {
+                        j.held = true;
+                    }
+                });
+            }
             if let Some((op, pairs)) = classic.clone() {
                 app.f_option(glyph::SHIELD, "Continue as administrator", "Windows will ask for permission", false, move |app| {
                     app.close_dialog();
@@ -310,7 +383,7 @@ impl App {
                 });
             }
             let p = path.clone();
-            if busy {
+            if why == Why::InUse {
                 app.f_option(glyph::LOCK, "See what is using it", "And close it from here", false, move |app| app.who_uses(vec![p.clone()]));
             }
             app.f_option(glyph::FORWARD, "Skip this one", "And go on with the rest", false, say(Retry::Skip));
@@ -425,6 +498,10 @@ impl App {
         let w = 344.0f32.min(sw - 24.0);
         let x = sw - w - 18.0;
         let mut y = sh - if self.cfg.status { 40.0 } else { 18.0 };
+        // Nothing gets in the way of the buttons for what is selected.
+        if let Some(bar) = self.bar.filter(|b| b.right() > x - 8.0) {
+            y = y.min(bar.y - 10.0);
+        }
 
         let ui = &mut self.ui;
         let mut hovered = false;
@@ -504,11 +581,14 @@ impl App {
             let smooth = if v < 0.0 { v } else { ui.ease(hash_of(&("job-v", j.id)), v, v, 0.08) };
             let c = if j.paused { c3 } else { link };
             ui.bar(bar, if j.paused { smooth.max(0.0) } else { smooth }, c);
-            let about = j.about();
+            let (about, tint) = match j.short {
+                Some(n) if !j.paused => (format!("{} too little room", fmt::size(n)), ui.t.bad),
+                _ => (j.about(), c3),
+            };
             let small = ui.f.small;
             let aw = ui.c.measure(&about, small).min(w - 32.0);
             let foot = Rect::new(r.x + 16.0, r.y + 51.0, w - 32.0, 18.0);
-            ui.c.text(&about, foot, small, Align::Right, c3);
+            ui.c.text(&about, foot, small, Align::Right, tint);
             if foot.w - aw > 60.0 {
                 ui.small(&j.now, Rect::new(foot.x, foot.y, foot.w - aw - 14.0, foot.h), c3);
             }
@@ -536,4 +616,43 @@ pub fn things(paths: &[PathBuf]) -> String {
 }
 pub fn name_of(p: &Path) -> String {
     p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(steps: &[(f64, Progress)]) -> Job {
+        let ctl = Ctl::Own(Cancel::default());
+        let mut j = Job { id: 1, title: String::new(), glyph: ' ', now: String::new(), p: Progress::default(), paused: false, quiet: false, since: 0.0, speed: 0.0, rate: 0.0, seen: (0.0, 0, 0), to: None, short: None, held: false, ctl, classic: None };
+        for (at, p) in steps {
+            j.update(*p, String::new(), *at);
+        }
+        j
+    }
+
+    #[test]
+    fn says_how_far_it_is() {
+        const GB: u64 = 1 << 30;
+        let p = |bytes, total_bytes, files, total_files| Progress { bytes, total_bytes, files, total_files, counting: false };
+        // Large files: their size says it all.
+        let j = job(&[(1.0, p(GB, 8 * GB, 0, 2)), (2.0, p(2 * GB, 8 * GB, 0, 2))]);
+        assert_eq!(j.about(), "2 of 8 GB  \u{b7}  1 GB/s  \u{b7}  7 s left");
+        assert!((j.part() - 0.25).abs() < 0.01);
+        // Many small ones: here it is their number, and half of them is half of the work.
+        let small = |n: u64| p(n * 500, 50_000_000, n, 100_000);
+        let j = job(&[(1.0, small(3000)), (2.0, small(6000)), (3.0, small(9000)), (17.0, small(50_000))]);
+        assert!(j.about().starts_with("50,000 of 100,000 files  \u{b7}  "), "{}", j.about());
+        assert!((j.part() - 0.5).abs() < 0.001);
+        // One large file among many small ones that are done: most of the work is still to come.
+        assert!(job(&[(1.0, p(1_000_000, 4 * GB, 1000, 1001))]).part() < 0.1);
+        // Still counting, no idea yet, only parts of a file, and only a number of files.
+        let j = job(&[(1.0, Progress { files: 1200, total_files: 1300, counting: true, ..Default::default() })]);
+        assert_eq!((j.about().as_str(), j.part()), ("1,200 files so far", -1.0));
+        assert_eq!((job(&[]).about().as_str(), job(&[]).part()), ("", -1.0));
+        let j = job(&[(1.0, p(1500, 4000, 1, 4))]);
+        assert_eq!((j.about().as_str(), j.part()), ("1 of 4 files", 0.375));
+        let j = job(&[(1.0, p(0, 0, 8, 32))]);
+        assert_eq!((j.about().as_str(), j.part()), ("8 of 32 files", 0.25));
+    }
 }
