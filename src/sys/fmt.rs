@@ -17,7 +17,7 @@ pub fn from_unix(secs: i64) -> Ticks {
     if secs == 0 {
         0
     } else {
-        (secs + UNIX_EPOCH) * SECOND
+        secs.checked_add(UNIX_EPOCH).and_then(|t| t.checked_mul(SECOND)).unwrap_or(0)
     }
 }
 pub fn to_unix(t: Ticks) -> i64 {
@@ -170,6 +170,13 @@ pub fn duration(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn out_of_range_times_are_unknown() {
+        for t in [i64::MAX, i64::MIN, i64::MAX / SECOND] {
+            assert_eq!(from_unix(t), 0);
+        }
+    }
 
     #[test]
     fn sizes() {
