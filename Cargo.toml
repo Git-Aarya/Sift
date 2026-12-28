@@ -10,6 +10,7 @@ publish = false
 # One feature list for every crate, so the large `windows` crate is only compiled once.
 [workspace.dependencies]
 memchr = "2.8.4"
+regex-lite = "0.1"
 serde = { version = "1.0.230", features = ["derive"] }
 # Tables keep the order of their columns.
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
@@ -22,7 +23,10 @@ archive = { path = "crates/archive" }
 convert = { path = "crates/convert" }
 gfx = { path = "crates/gfx" }
 fileops = { path = "crates/fileops" }
+git = { path = "crates/git" }
+diff = { path = "crates/diff" }
 index = { path = "crates/index" }
+rename = { path = "crates/rename" }
 share = { path = "crates/share" }
 syntax = { path = "crates/syntax" }
 
@@ -123,7 +127,6 @@ index.workspace = true
 memchr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-share.workspace = true
 syntax.workspace = true
 windows.workspace = true
 windows-core.workspace = true

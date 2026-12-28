@@ -54,6 +54,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "diff"
+version = "1.0.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -90,6 +97,14 @@ version = "1.0.0"
 dependencies = [
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "git"
+version = "1.0.0"
+dependencies = [
+ "flate2",
+ "windows",
 ]
 
 [[package]]
@@ -157,6 +172,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
+
+[[package]]
+name = "rename"
+version = "1.0.0"
+dependencies = [
+ "fileops",
+ "regex-lite",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -211,6 +240,7 @@ dependencies = [
 name = "share"
 version = "1.0.0"
 dependencies = [
+ "flate2",
  "windows",
 ]
 
@@ -228,7 +258,6 @@ dependencies = [
  "memchr",
  "serde",
  "serde_json",
- "share",
  "syntax",
  "windows",
  "windows-core",
