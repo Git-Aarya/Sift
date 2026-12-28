@@ -6,7 +6,7 @@ use std::path::Path;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
-use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use super::wide::Wide;
 
@@ -37,10 +37,14 @@ impl Watch {
     /// Starts noticing changes. Call it on a thread that stays: Windows cancels a watch when the
     /// thread that started it ends.
     pub fn start(&mut self) {
-        self.arm();
+        if !self.armed {
+            self.arm();
+        }
     }
 
     fn arm(&mut self) {
+        // Clear stale status and offsets before reusing the overlapped struct.
+        *self.io = OVERLAPPED { hEvent: self.io.hEvent, ..Default::default() };
         let what = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
         self.armed = unsafe { ReadDirectoryChangesW(self.dir, self.buf.as_mut_ptr() as *mut _, 4096, false, what, None, Some(&mut *self.io), None) }.is_ok();
     }
@@ -78,7 +82,8 @@ impl Drop for Watch {
     fn drop(&mut self) {
         unsafe {
             if self.armed {
-                let _ = CancelIo(self.dir);
+                // CancelIo only cancels the calling thread's I/O; Watch is Send and may drop elsewhere.
+                let _ = CancelIoEx(self.dir, Some(&*self.io));
                 let mut n = 0;
                 // Wait until Windows has let go of the buffer before freeing it.
                 let _ = GetOverlappedResult(self.dir, &*self.io, &mut n, true);
@@ -111,5 +116,25 @@ mod tests {
         drop(w);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(Watch::new(&dir).is_none());
+    }
+
+    #[test]
+    fn drop_on_another_thread_does_not_hang() {
+        let dir = std::env::temp_dir().join(format!("watch-drop-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut w = Watch::new(&dir).unwrap();
+        w.start();
+        // A second start while armed must be a no-op.
+        w.start();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let start = std::time::Instant::now();
+        let t = std::thread::spawn(move || {
+            drop(w);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(1)).expect("Watch::drop hung on another thread");
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        t.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
