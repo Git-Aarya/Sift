@@ -430,7 +430,6 @@ impl App {
             });
         // Nothing has to be typed, so the arrow keys choose a way right away. The two kinds of
         // tidying come first.
-        d.first = None;
         let quick = self.tidying.as_ref().is_some_and(|t| !t.by_rules);
         d = d.start(WAYS.iter().position(|w| quick && w.1 == by).map_or(!quick as u16, |i| i as u16 + 2));
         d.footer = Some(Rc::new(App::draw_tidying_footer));
@@ -1035,7 +1034,6 @@ impl App {
             d = d.field(name, text);
         }
         d = d.field(TO, &r.to).field(CALL, &r.rename).field(NAME, &r.name);
-        d.first = None;
         // The first condition says what it is about already. What is missing is its value.
         d = match r.when.first() {
             Some(Test::Kind(_) | Test::Folder(_)) | None => d.start(1),

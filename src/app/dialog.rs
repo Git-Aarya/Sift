@@ -112,9 +112,10 @@ impl Dialog {
         }
         d
     }
-    /// The control that Enter would press right away. For questions without a main button.
+    /// The control the keyboard starts on, by its number. Otherwise that is the first field, or the
+    /// main button.
     pub fn start(mut self, n: u16) -> Self {
-        self.start = Some(n);
+        (self.start, self.first) = (Some(n), None);
         self
     }
     pub fn dismissed(mut self, f: impl Fn(&mut App) + 'static) -> Self {
