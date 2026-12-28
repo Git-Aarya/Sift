@@ -4,12 +4,13 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use connect::{Cancel, Caps};
+use fileops::bin::Binned;
 use gfx::{FxMap, FxSet, Rect};
 
 use super::arrange::{arrange, mostly_pictures, Extra, Rules, Section};
 use super::flow::Flow;
 use super::place::Place;
-use crate::config::{Config, Mode, View};
+use crate::config::{Column, Config, Group, Mode, View};
 use crate::sys::fmt;
 use crate::sys::list::{Entry, Listing};
 use crate::sys::watch::Watch;
@@ -67,6 +68,23 @@ pub enum Fix {
     Password,
 }
 
+/// How a place is shown until someone changes it.
+fn usual_view(place: &Place, cfg: &Config) -> View {
+    let list = View { mode: Mode::Details, group: Group::None, ..cfg.default_view.clone() };
+    let newest = View { sort: Column::Modified, down: true, ..list.clone() };
+    match place {
+        Place::Recent | Place::Bin => View { group: Group::Date, ..newest },
+        Place::Search { .. } => View { sort: Column::Rank, down: false, ..list },
+        Place::Cloud { account, trail } => match cfg.accounts.iter().find(|a| a.id == *account).map(|a| a.service) {
+            Some(s) if s.is_mail() => View { group: Group::Date, ..newest },
+            // Projects someone worked on last come first.
+            Some(connect::Service::GitHub) | None if trail.is_empty() => newest,
+            _ => list,
+        },
+        _ => cfg.default_view.clone(),
+    }
+}
+
 /// A place in the history, and how it looked when it was left.
 #[derive(Clone)]
 pub struct Spot {
@@ -82,6 +100,8 @@ pub struct Loaded {
     /// Groups the loader made itself, as (first row, title). Keeps the rows in the given order.
     pub sets: Vec<Section>,
     pub caps: Caps,
+    /// What the rows stand for in the Recycle Bin.
+    pub bin: Vec<Binned>,
     /// Something worth saying about the list, such as that it was cut short.
     pub note: String,
     /// More rows are on their way.
@@ -95,6 +115,7 @@ pub struct Pane {
     pub list: Listing,
     pub sets: Vec<Section>,
     pub extra: Extra,
+    pub bin: Vec<Binned>,
     pub caps: Caps,
     pub note: String,
     pub view: View,
@@ -121,6 +142,8 @@ pub struct Pane {
     pub run: u32,
     pub since: f64,
     pub cancel: Cancel,
+    /// The request to a helper that fills this list, for stopping it.
+    pub helper: Option<u32>,
     pub watch: Option<Watch>,
     /// When to read the folder again after something in it changed.
     pub stale: Option<f64>,
@@ -138,6 +161,7 @@ impl Pane {
             list: Listing::default(),
             sets: Vec::new(),
             extra: Extra::default(),
+            bin: Vec::new(),
             caps: Caps::default(),
             note: String::new(),
             view: View::default(),
@@ -159,6 +183,7 @@ impl Pane {
             run: 0,
             since: 0.0,
             cancel: Cancel::new(),
+            helper: None,
             watch: None,
             stale: None,
             want: Vec::new(),
@@ -172,7 +197,7 @@ impl Pane {
     pub fn use_view(&mut self, cfg: &Config) {
         let key = self.place.key();
         self.own_view = cfg.views.contains_key(&key);
-        self.view = cfg.view_for(&key);
+        self.view = cfg.views.get(&key).cloned().unwrap_or_else(|| usual_view(&self.place, cfg));
     }
 
     pub fn len(&self) -> usize {
@@ -207,6 +232,7 @@ impl Pane {
         let measured: FxMap<Vec<u8>, u64> = if same { self.list.entries.iter().enumerate().filter(|(_, e)| e.is_dir() && e.known_size().is_some()).map(|(i, e)| (self.key_of(i), e.size)).collect() } else { FxMap::default() };
         self.list = got.list;
         self.sets = got.sets;
+        self.bin = got.bin;
         self.caps = got.caps;
         self.note = got.note;
         self.extra = Extra::default();
@@ -300,8 +326,18 @@ impl Pane {
             let rules = Rules { view: &self.view, show_hidden: cfg.show_hidden, show_system: cfg.show_system, folders_first: cfg.folders_first, filter: &self.query, today: fmt::today() };
             (self.order, self.groups) = arrange(&self.list, &self.extra, &rules);
         } else {
-            self.order = (0..self.list.len() as u32).collect();
-            self.groups = self.sets.clone();
+            // Groups the loader made stay in its order. Only the filter applies to them.
+            self.order.clear();
+            self.groups.clear();
+            for (n, s) in self.sets.iter().enumerate() {
+                let end = self.sets.get(n + 1).map_or(self.list.len(), |next| next.start);
+                let start = self.order.len();
+                let (l, q) = (&self.list, &self.query);
+                self.order.extend((s.start..end).filter(|&i| q.is_empty() || q.matches(l.name_bytes(i), l.ext(i), l.entries[i].known_size().unwrap_or(0), l.entries[i].modified as u64, l.entries[i].attrs)).map(|i| i as u32));
+                if self.order.len() > start {
+                    self.groups.push(Section { start, title: s.title.clone() });
+                }
+            }
         }
         if let Some(c) = cursor {
             self.cursor = self.order.iter().position(|&i| i == c);

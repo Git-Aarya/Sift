@@ -1,13 +1,22 @@
 //! Opening places. Nothing here waits: a load runs on another thread and shows up when it is done.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use connect::{Cancel, Item};
+use fileops::bin::Binned;
+use gfx::FxMap;
+
+use super::arrange::Section;
 use super::pane::{Fix, Loaded, Spot, State};
-use super::place::Place;
+use super::place::{Place, Step};
+use super::work::Tx;
 use super::{App, Focus};
-use crate::config::Mode;
-use crate::sys::list::{self, Trouble};
+use crate::config::{Config, Mode, Opened};
+use crate::helper::{Ask, Role, Tell};
+use crate::sys::fmt::{self, Ticks};
+use crate::sys::list::{self, Listing, Meta, Trouble, DIRECTORY, UNKNOWN};
 use crate::sys::watch::Watch;
 
 /// Why a place couldn't be shown.
@@ -17,16 +26,56 @@ pub struct Fault {
     pub fix: Fix,
 }
 
+impl Fault {
+    pub fn new(title: &str, text: impl Into<String>, fix: Fix) -> Self {
+        Fault { title: title.into(), text: text.into(), fix }
+    }
+}
+
 impl From<Trouble> for Fault {
     fn from(t: Trouble) -> Self {
         let (title, text) = t.text();
         let fix = if matches!(t, Trouble::Offline | Trouble::Other(_)) { Fix::Retry } else { Fix::Nothing };
-        Fault { title: title.into(), text: text.into(), fix }
+        Fault::new(title, text, fix)
+    }
+}
+
+impl From<connect::Error> for Fault {
+    fn from(e: connect::Error) -> Self {
+        use connect::Error::*;
+        let (title, fix) = match e {
+            Auth(_) => ("You need to sign in again", Fix::Reconnect),
+            Offline(_) => ("There's no connection", Fix::Retry),
+            NotFound(_) => ("This isn't there any more", Fix::Nothing),
+            Denied(_) => ("This account may not see this", Fix::Nothing),
+            RateLimited { .. } => ("The service needs a break", Fix::Retry),
+            _ => ("This couldn't be opened", Fix::Retry),
+        };
+        Fault::new(title, e.to_string(), fix)
+    }
+}
+
+/// Which load of which pane something belongs to.
+#[derive(Clone, Copy)]
+pub struct Run {
+    pub id: u32,
+    run: u32,
+    /// The place was already open, so what is selected there stays selected.
+    same: bool,
+}
+
+impl Run {
+    pub fn send(self, tx: &Tx, got: Result<Loaded, Fault>) {
+        tx.send(move |app| app.loaded(self, got));
     }
 }
 
 /// How long the window may wait for a folder before showing it as loading.
 const PATIENCE: Duration = Duration::from_millis(60);
+/// Search results beyond this are of no use to anyone.
+const MOST_HITS: usize = 3000;
+/// Mailboxes can go back for decades.
+const MOST_MAIL: usize = 600;
 
 impl App {
     /// Opens a place in the pane that has the keyboard.
@@ -70,7 +119,14 @@ impl App {
     pub fn go_up(&mut self) {
         let p = self.here();
         let Some(up) = p.place.parent() else { return };
-        let from = p.place.folder().and_then(Path::file_name).map(|n| n.to_os_string());
+        let from = match &p.place {
+            Place::Archive { file, inner } => match inner.rsplit('/').next() {
+                Some(n) if !n.is_empty() => Some(n.into()),
+                _ => file.file_name().map(|n| n.to_os_string()),
+            },
+            Place::Cloud { trail, .. } => trail.last().map(|s| s.name.clone().into()),
+            p => p.folder().and_then(Path::file_name).map(|n| n.to_os_string()),
+        };
         let id = p.id;
         self.go_in(id, up);
         if let (Some(p), Some(n)) = (self.pane_by_id(id), from) {
@@ -124,66 +180,350 @@ impl App {
         p.run += 1;
         p.stale = None;
         p.since = now;
+        let old = p.helper.take();
         if p.place.is_page() {
             p.state = State::Ready;
-            return;
-        }
-        if !same || p.list.is_empty() {
+        } else if !same || p.list.is_empty() {
             p.state = State::Loading;
         }
-        let (run, place, cancel) = (p.run, p.place.clone(), p.cancel.clone());
+        let (run, place, cancel) = (Run { id, run: p.run, same }, p.place.clone(), p.cancel.clone());
+        if let Some(h) = old {
+            self.tell_helper(Role::Work, h, &Ask::Stop);
+        }
+        if place.is_page() {
+            return;
+        }
         self.hold = Some(Instant::now() + PATIENCE);
         match place {
-            Place::Folder(dir) => {
-                let slow = self.world.is_slow(&dir);
-                let watch = p.watch.is_none() && !slow;
-                let tx = self.work.tx.clone();
-                let job = move || {
-                    let before = list::stat(&dir).map(|m| m.modified).unwrap_or(0);
-                    let r = list::read(&dir, &mut |so_far| {
-                        if cancel.is_cancelled() {
-                            return false;
-                        }
-                        let list = so_far.clone();
-                        tx.send(move |app| app.loaded(id, run, same, Ok(Loaded { list, partial: true, ..Default::default() })));
-                        true
-                    });
-                    (r, watch.then(|| Watch::new(&dir)).flatten(), before, dir)
-                };
-                let then = move |app: &mut App, (r, w, before, dir): (Result<list::Listing, Trouble>, Option<Watch>, i64, PathBuf)| {
-                    let now = app.ui.now;
-                    if let (Some(p), Some(mut w)) = (app.pane_by_id(id).filter(|p| p.run == run), w) {
-                        w.start();
-                        p.watch = Some(w);
-                        // Something may have changed between reading the folder and watching it.
-                        if list::stat(&dir).map(|m| m.modified).unwrap_or(0) != before {
-                            p.stale = Some(now + 0.1);
-                        }
-                    }
-                    app.loaded(id, run, same, r.map(|list| Loaded { list, ..Default::default() }).map_err(Into::into));
-                };
-                if slow {
-                    self.work.slow(move |tx| {
-                        let v = job();
-                        tx.send(move |app| then(app, v));
-                    });
-                } else {
-                    self.work.run(job, then);
+            Place::Folder(dir) => self.load_folder(run, dir, cancel),
+            Place::Recent => {
+                let own = self.cfg.recent.clone();
+                self.work.run(move || recent(own), move |app, got| app.loaded(run, Ok(got)));
+            }
+            Place::Bin => self.work.run(
+                || {
+                    let bin = fileops::bin::list();
+                    Loaded { list: binned(&bin), bin, ..Default::default() }
+                },
+                move |app, got| app.loaded(run, Ok(got)),
+            ),
+            Place::Tag(t) => {
+                let keys: Vec<String> = self.cfg.tags.iter().filter(|(_, v)| v.contains(&t)).map(|(k, _)| k.clone()).collect();
+                self.work.run(
+                    move || {
+                        // Tags are kept under names in lower case.
+                        let paths: Vec<PathBuf> = keys.iter().map(|k| list::real_name(Path::new(k))).collect();
+                        Loaded { list: list::from_paths(paths.iter().map(|p| p.as_path())), ..Default::default() }
+                    },
+                    move |app, got| app.loaded(run, Ok(got)),
+                );
+            }
+            Place::Archive { file, inner } => self.load_archive(run, file, inner, cancel),
+            Place::Cloud { account, trail } => self.load_cloud(run, account, trail, cancel),
+            Place::Search { text, within } => self.load_search(run, text, within, cancel),
+            Place::Twins(dir) => self.load_twins(run, dir),
+            _ => self.loaded(run, Ok(Loaded::default())),
+        }
+    }
+
+    fn load_folder(&mut self, run: Run, dir: PathBuf, cancel: Cancel) {
+        let slow = self.world.is_slow(&dir);
+        // A drive that is being watched can't be ejected.
+        let watch = !slow && !self.world.is_removable(&dir) && self.pane_by_id(run.id).is_some_and(|p| p.watch.is_none());
+        let tx = self.work.tx.clone();
+        let job = move || {
+            let before = list::stat(&dir).map(|m| m.modified).unwrap_or(0);
+            let r = list::read(&dir, &mut |so_far| {
+                if cancel.is_cancelled() {
+                    return false;
+                }
+                run.send(&tx, Ok(Loaded { list: so_far.clone(), partial: true, ..Default::default() }));
+                true
+            });
+            (r, watch.then(|| Watch::new(&dir)).flatten(), before, dir)
+        };
+        let then = move |app: &mut App, (r, w, before, dir): (Result<Listing, Trouble>, Option<Watch>, i64, PathBuf)| {
+            let now = app.ui.now;
+            if let (Some(p), Some(mut w)) = (app.pane_by_id(run.id).filter(|p| p.run == run.run), w) {
+                w.start();
+                p.watch = Some(w);
+                // Something may have changed between reading the folder and watching it.
+                if list::stat(&dir).map(|m| m.modified).unwrap_or(0) != before {
+                    p.stale = Some(now + 0.1);
                 }
             }
-            _ => self.loaded(id, run, same, Ok(Loaded::default())),
+            let ok = r.is_ok();
+            app.loaded(run, r.map(|list| Loaded { list, ..Default::default() }).map_err(Into::into));
+            if ok && app.cfg.folder_sizes {
+                app.measure(run, dir);
+            }
+        };
+        if slow {
+            self.work.slow(move |tx| {
+                let v = job();
+                tx.send(move |app| then(app, v));
+            });
+        } else {
+            self.work.run(job, then);
+        }
+    }
+
+    /// Fills in how large folders are. The search index already knows, so this costs next to
+    /// nothing.
+    fn measure(&mut self, run: Run, dir: PathBuf) {
+        if self.pane_by_id(run.id).is_none_or(|p| !p.list.entries.iter().any(|e| e.is_dir())) {
+            return;
+        }
+        let home = index_dir();
+        self.work.run(
+            move || {
+                let ix = index::Index::open(&home);
+                let folder = ix.find(&dir)?;
+                let sizes: FxMap<Vec<u8>, u64> = ix.children(folder).into_iter().filter_map(|c| ix.info(c)).filter(|i| i.attrs & DIRECTORY != 0).filter_map(|i| Some((i.path.file_name()?.as_encoded_bytes().to_ascii_lowercase(), i.size))).collect();
+                Some(sizes)
+            },
+            move |app, sizes| {
+                let App { tabs, cfg, .. } = app;
+                let Some(p) = tabs.iter_mut().flat_map(|t| &mut t.panes).find(|p| p.id == run.id && p.run == run.run) else { return };
+                let Some(sizes) = sizes.filter(|s| !s.is_empty()) else { return };
+                for i in 0..p.list.len() {
+                    // A link's contents belong to where they really are.
+                    if p.list.entries[i].is_dir() && !p.list.entries[i].link {
+                        if let Some(&s) = sizes.get(&p.list.name_bytes(i).to_ascii_lowercase()) {
+                            p.list.entries[i].size = s;
+                        }
+                    }
+                }
+                if p.view.sort == crate::config::Column::Size || p.view.group == crate::config::Group::Size {
+                    p.arrange(cfg);
+                }
+            },
+        );
+    }
+
+    fn load_archive(&mut self, run: Run, file: PathBuf, inner: String, cancel: Cancel) {
+        // Forget archives that nobody is looking at any more.
+        let open: Vec<PathBuf> = self.tabs.iter().flat_map(|t| &t.panes).filter_map(|p| if let Place::Archive { file, .. } = &p.place { Some(file.clone()) } else { None }).collect();
+        self.archives.retain(|a| open.contains(&a.file));
+        let known = self.archives.iter().find(|a| a.file == file).cloned();
+        let password = self.passwords.get(&file).cloned();
+        self.work.run(
+            move || {
+                let _ = cancel;
+                let meta = list::stat(&file).map_err(Fault::from)?;
+                let known = match known.filter(|a| (a.size, a.modified) == (meta.size, meta.modified)) {
+                    Some(a) => a,
+                    None => {
+                        let stop = AtomicBool::new(false);
+                        let ctl = archive::Control { cancel: &stop, progress: &|_, _, _| {} };
+                        let entries = archive::list(&file, password.as_deref(), &ctl).map_err(|e| {
+                            let fix = if matches!(e, archive::Error::Password { .. }) { Fix::Password } else { Fix::Nothing };
+                            Fault::new("This archive couldn't be opened", e.to_string(), fix)
+                        })?;
+                        super::remote::Catalog { file: file.clone(), size: meta.size, modified: meta.modified, entries: entries.into() }
+                    }
+                };
+                let list = super::remote::rows(&known.entries, &file, &inner);
+                Ok((known, list))
+            },
+            move |app, r| match r {
+                Ok((known, list)) => {
+                    app.archives.retain(|a| a.file != known.file);
+                    app.archives.push(known);
+                    app.loaded(run, Ok(Loaded { list, ..Default::default() }));
+                }
+                Err(f) => app.loaded(run, Err(f)),
+            },
+        );
+    }
+
+    fn load_cloud(&mut self, run: Run, account: String, trail: Vec<Step>, cancel: Cancel) {
+        let folder = trail.last().map(|s| s.id.clone()).unwrap_or_default();
+        let find = folder.strip_prefix(super::remote::FIND).map(String::from);
+        let key = format!("{account}|{folder}");
+        // Going back shows what was there a moment ago while it is read again.
+        if let Some((_, items, caps)) = self.seen.iter().find(|s| s.0 == key) {
+            let got = Loaded { list: super::remote::listing(items), caps: *caps, partial: true, ..Default::default() };
+            self.loaded(run, Ok(got));
+        }
+        let mail = self.cfg.accounts.iter().any(|a| a.id == account && a.service.is_mail());
+        let most = if mail { MOST_MAIL } else { usize::MAX };
+        let source = self.source(&account);
+        self.work.slow(move |tx| {
+            let provider = match source.open(&tx) {
+                Ok(p) => p,
+                Err(e) => return run.send(&tx, Err(e.into())),
+            };
+            let caps = provider.caps();
+            let mut all: Vec<Item> = Vec::new();
+            let mut next = Instant::now() + Duration::from_millis(150);
+            let mut sink = |batch: Vec<Item>| {
+                all.extend(batch);
+                if all.len() >= most {
+                    // Belongs to this one load, so stopping it stops nothing else.
+                    cancel.cancel();
+                }
+                if Instant::now() > next {
+                    next = Instant::now() + Duration::from_millis(500);
+                    run.send(&tx, Ok(Loaded { list: super::remote::listing(&all), caps, partial: true, ..Default::default() }));
+                }
+            };
+            let r = match &find {
+                Some(q) => provider.search(q, &cancel, &mut sink),
+                None => provider.list(&folder, &cancel, &mut sink),
+            };
+            let full = all.len() >= most;
+            all.truncate(most);
+            match r {
+                Err(e) if !(full && e == connect::Error::Cancelled) => run.send(&tx, Err(e.into())),
+                _ => {
+                    let list = super::remote::listing(&all);
+                    let note = if full { format!("The newest {} attachments. Search looks through all of them.", fmt::count(most as u64)) } else { String::new() };
+                    tx.send(move |app| {
+                        app.remember(key, all, caps);
+                        app.loaded(run, Ok(Loaded { list, caps, note, ..Default::default() }));
+                    });
+                }
+            }
+        });
+    }
+
+    fn load_search(&mut self, run: Run, text: String, within: Option<PathBuf>, cancel: Cancel) {
+        let mut q = super::parse_query(&text);
+        q.within = within.clone().or(q.within.take());
+        if q.is_empty() {
+            return self.loaded(run, Ok(Loaded::default()));
+        }
+        if let Some(words) = q.text.clone() {
+            return self.load_grep(run, text, words, q.within);
+        }
+        let dir = q.within.clone();
+        if dir.as_deref().is_some_and(|d| !self.is_indexed(d)) {
+            // Nobody keeps a list of what is on this drive, so look through it now.
+            let tx = self.work.tx.clone();
+            self.work.slow(move |_| {
+                let list = super::search::walk(&dir.unwrap_or_default(), &q, MOST_HITS, &cancel, &mut |l| run.send(&tx, Ok(Loaded { list: l.clone(), partial: true, ..Default::default() })));
+                run.send(&tx, Ok(Loaded { list, ..Default::default() }));
+            });
+            return;
+        }
+        let fresh = self.index.is_fresh(self.ui.now);
+        let home = index_dir();
+        self.work.run(
+            move || {
+                let ix = index::Index::open(&home);
+                if ix.is_empty() {
+                    return None;
+                }
+                // The index compares paths letter by letter.
+                q.within = q.within.map(|d| list::real_name(&d));
+                let found = ix.search(&q, MOST_HITS, &AtomicBool::new(false));
+                Some((super::search::listing(&ix, &found), found.total))
+            },
+            move |app, got| {
+                let ready = got.is_some();
+                let (list, total) = got.unwrap_or_default();
+                let note = if total > list.len() { format!("The best {} of {}", fmt::count(list.len() as u64), fmt::count(total as u64)) } else { String::new() };
+                // Something may have changed since the index was last brought up to date. That takes
+                // a moment, and then this runs once more.
+                app.loaded(run, Ok(Loaded { list, note, partial: !ready || !fresh, ..Default::default() }));
+                if !ready || !fresh {
+                    app.update_index();
+                }
+            },
+        );
+    }
+
+    /// Looks inside files.
+    fn load_grep(&mut self, run: Run, query: String, text: String, within: Option<PathBuf>) {
+        let folders: Vec<PathBuf> = match within {
+            Some(d) => vec![d],
+            // Everything on every drive would take ages, and what people wrote is in here.
+            None => self.world.known(crate::sys::drives::Known::Home).map(Path::to_path_buf).into_iter().collect(),
+        };
+        let mut hits: Vec<(PathBuf, u32, String)> = Vec::new();
+        let mut next = self.ui.now + 0.2;
+        let id = self.ask(Role::Work, Ask::Grep { folders, query, text, most: 2000 }, move |app, tell, _| {
+            let live = app.pane_by_id(run.id).is_some_and(|p| p.run == run.run);
+            match tell {
+                Tell::Match { path, line, text } => {
+                    hits.push((path, line, text));
+                    if app.ui.now > next && live {
+                        next = app.ui.now + 0.5;
+                        app.loaded(run, Ok(Loaded { list: super::search::matches(&hits), partial: true, ..Default::default() }));
+                    }
+                }
+                Tell::Progress { p, .. } => {
+                    if let Some(pane) = app.pane_by_id(run.id).filter(|p| p.run == run.run) {
+                        pane.note = format!("Looked inside {}", fmt::plural(p.files, "file", "files"));
+                    }
+                }
+                Tell::Done(o) => {
+                    let note = format!("Looked inside {}", fmt::plural(o.files, "file", "files"));
+                    app.loaded(run, Ok(Loaded { list: super::search::matches(&hits), note, ..Default::default() }));
+                    return false;
+                }
+                Tell::Gone => {
+                    app.loaded(run, Err(Fault::new("The search stopped", "Something went wrong while looking inside files.", Fix::Retry)));
+                    return false;
+                }
+                _ => {}
+            }
+            true
+        });
+        self.stop_with(run, id);
+    }
+
+    fn load_twins(&mut self, run: Run, folder: PathBuf) {
+        let mut sets: Vec<(u64, Vec<PathBuf>)> = Vec::new();
+        let id = self.ask(Role::Work, Ask::Twins { folder, min: 1 }, move |app, tell, _| {
+            match tell {
+                Tell::Same { size, files } => sets.push((size, files)),
+                Tell::Progress { p, .. } => {
+                    if let Some(pane) = app.pane_by_id(run.id).filter(|p| p.run == run.run) {
+                        pane.note = if p.total_bytes > 0 { format!("Comparing files: {} of {}", fmt::size(p.bytes), fmt::size(p.total_bytes)) } else { "Looking for files of the same size".into() };
+                    }
+                }
+                Tell::Done(_) | Tell::Gone => {
+                    let sets = std::mem::take(&mut sets);
+                    app.work.run(move || twins(sets), move |app, got| app.loaded(run, Ok(got)));
+                    return false;
+                }
+                _ => {}
+            }
+            true
+        });
+        self.stop_with(run, id);
+    }
+
+    /// Ends whatever panes that are going away were still waiting for.
+    pub fn let_go(&mut self, panes: Vec<super::pane::Pane>) {
+        for p in panes {
+            p.cancel.cancel();
+            if let Some(h) = p.helper {
+                self.tell_helper(Role::Work, h, &Ask::Stop);
+            }
+        }
+    }
+
+    /// Stops a helper's work once its pane goes somewhere else.
+    fn stop_with(&mut self, run: Run, id: u32) {
+        if let Some(p) = self.pane_by_id(run.id) {
+            p.helper = Some(id);
         }
     }
 
     /// Results of a load, or part of them.
-    pub fn loaded(&mut self, id: u32, run: u32, same: bool, got: Result<Loaded, Fault>) {
+    pub fn loaded(&mut self, run: Run, got: Result<Loaded, Fault>) {
         let cfg = &self.cfg;
-        let Some(p) = self.tabs.iter_mut().flat_map(|t| &mut t.panes).find(|p| p.id == id && p.run == run) else { return };
+        let same = run.same;
+        let Some(p) = self.tabs.iter_mut().flat_map(|t| &mut t.panes).find(|p| p.id == run.id && p.run == run.run) else { return };
         match got {
             Ok(got) => {
                 let done = !got.partial;
                 p.show(got, cfg, same || !p.list.is_empty());
                 if done {
+                    p.helper = None;
                     if let Some(y) = p.restore.take() {
                         p.scroll.content = f32::MAX;
                         p.scroll.jump(y);
@@ -194,7 +534,8 @@ impl App {
                 if p.view.mode == Mode::Details && p.cursor.is_none() && !p.order.is_empty() && done && !same {
                     p.anchor = 0;
                 }
-                if std::mem::take(&mut p.want_rename) && p.cursor.is_some() {
+                if p.want_rename && p.cursor.is_some() && p.want.is_empty() {
+                    p.want_rename = false;
                     self.start_rename();
                 }
             }
@@ -202,6 +543,7 @@ impl App {
                 p.show(Loaded::default(), cfg, false);
                 p.state = State::Failed { title: f.title, text: f.text, fix: f.fix };
                 p.watch = None;
+                p.helper = None;
             }
         }
     }
@@ -215,5 +557,117 @@ impl App {
                 p.stale = p.stale.or(Some(now + 0.15));
             }
         }
+    }
+}
+
+/// Where the search index is kept.
+pub fn index_dir() -> PathBuf {
+    Config::local_dir().join("index")
+}
+
+/// Files opened from here, together with the ones Windows remembers for other programs.
+fn recent(own: Vec<Opened>) -> Loaded {
+    let mut all: Vec<(Ticks, PathBuf)> = own.into_iter().map(|o| (o.at, o.path)).collect();
+    if let Some(dir) = std::env::var_os("APPDATA").map(|a| Path::new(&a).join("Microsoft\\Windows\\Recent")) {
+        let l = list::read(&dir, &mut |_| true).unwrap_or_default();
+        let mut links: Vec<(Ticks, PathBuf)> = (0..l.len()).filter(|&i| l.ext(i).eq_ignore_ascii_case(b"lnk")).map(|i| (l.entries[i].modified, l.path(i))).collect();
+        links.sort_by_key(|l| std::cmp::Reverse(l.0));
+        all.extend(links.into_iter().take(150).filter_map(|(t, p)| Some((t, crate::sys::lnk::target(&p)?))));
+    }
+    all.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut out = Listing::default();
+    let mut seen: FxMap<PathBuf, u32> = FxMap::default();
+    let mut had = gfx::FxSet::default();
+    for (at, p) in all {
+        if !had.insert(super::run::path_key(&p)) || p.as_os_str().as_encoded_bytes().starts_with(b"\\\\") {
+            // A network that isn't there can take half a minute to say so.
+            continue;
+        }
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { continue };
+        let Ok(mut m) = list::stat(&p) else { continue };
+        if m.attrs & DIRECTORY != 0 {
+            continue;
+        }
+        m.modified = at;
+        m.dir = *seen.entry(dir.to_path_buf()).or_insert_with(|| {
+            out.dirs.push(dir.to_path_buf());
+            out.dirs.len() as u32 - 1
+        });
+        out.push_os(name, m);
+    }
+    Loaded { list: out, ..Default::default() }
+}
+
+/// Deleted things under the names and in the folders they had.
+fn binned(all: &[Binned]) -> Listing {
+    let mut out = Listing::default();
+    let mut seen: FxMap<PathBuf, u32> = FxMap::default();
+    for b in all {
+        let dir = b.original.parent().map(Path::to_path_buf).unwrap_or_default();
+        let at = *seen.entry(dir.clone()).or_insert_with(|| {
+            out.dirs.push(dir);
+            out.dirs.len() as u32 - 1
+        });
+        let name = b.original.file_name().unwrap_or(b.original.as_os_str());
+        out.push_os(name, Meta { size: b.size, modified: b.deleted as i64, attrs: if b.is_dir { DIRECTORY } else { 0 }, dir: at, ..Default::default() });
+    }
+    out
+}
+
+/// Groups of files with the same contents, the ones that waste the most space first.
+fn twins(mut sets: Vec<(u64, Vec<PathBuf>)>) -> Loaded {
+    let waste = |s: &(u64, Vec<PathBuf>)| s.0 * (s.1.len() as u64).saturating_sub(1);
+    sets.sort_by_key(|s| std::cmp::Reverse(waste(s)));
+    let mut total = 0;
+    let mut out = Loaded::default();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for (size, files) in sets {
+        // Some may be gone already.
+        let mut files: Vec<(Ticks, PathBuf)> = files.into_iter().filter_map(|f| Some((list::stat(&f).ok()?.created, f))).collect();
+        if files.len() < 2 {
+            continue;
+        }
+        // The oldest is most likely the original.
+        files.sort();
+        total += size * (files.len() as u64 - 1);
+        out.sets.push(Section { start: paths.len(), title: format!("{} copies of {}", files.len(), fmt::size(size)) });
+        paths.extend(files.into_iter().map(|f| f.1));
+    }
+    out.list = list::from_paths(paths.iter().map(|p| p.as_path()));
+    if total > 0 {
+        out.note = format!("{} could be freed", fmt::size(total));
+    }
+    out
+}
+
+/// A size as listings keep it.
+pub fn size_or_unknown(n: Option<u64>) -> u64 {
+    n.unwrap_or(UNKNOWN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicates_are_grouped_by_what_they_waste() {
+        let dir = std::env::temp_dir().join(format!("twins-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |n: &str, len: usize| {
+            std::fs::write(dir.join(n), vec![0; len]).unwrap();
+            dir.join(n)
+        };
+        let got = twins(vec![(5, vec![file("a", 5), file("b", 5), file("c", 5)]), (100, vec![file("x", 100), file("y", 100)])]);
+        assert_eq!(got.sets, [Section { start: 0, title: "2 copies of 100 bytes".into() }, Section { start: 2, title: "3 copies of 5 bytes".into() }]);
+        assert_eq!((got.list.len(), got.note.as_str()), (5, "110 bytes could be freed"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deleted_things_keep_their_old_place() {
+        let b = |p: &str, dir: bool| Binned { original: p.into(), stored: "C:\\$Recycle.Bin\\x".into(), deleted: 5, size: 9, is_dir: dir };
+        let l = binned(&[b("C:\\a\\x.txt", false), b("C:\\a\\sub", true), b("D:\\y.png", false)]);
+        assert_eq!((l.dirs.len(), l.path(0), l.path(2)), (2, "C:\\a\\x.txt".into(), "D:\\y.png".into()));
+        assert!(l.entries[1].is_dir() && l.entries[0].modified == 5);
     }
 }

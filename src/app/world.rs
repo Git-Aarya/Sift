@@ -30,6 +30,10 @@ impl World {
     pub fn drive_of(&self, p: &Path) -> Option<&Drive> {
         self.drives.iter().find(|d| p.starts_with(&d.root))
     }
+    /// On a drive that people unplug.
+    pub fn is_removable(&self, p: &Path) -> bool {
+        self.drive_of(p).is_some_and(|d| d.kind == DriveKind::Removable)
+    }
     /// Somewhere that can disappear or be slow, so nothing should wait for it.
     pub fn is_slow(&self, p: &Path) -> bool {
         p.as_os_str().as_encoded_bytes().starts_with(b"\\\\") || self.drive_of(p).is_some_and(|d| matches!(d.kind, DriveKind::Network | DriveKind::Optical))
