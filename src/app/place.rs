@@ -407,8 +407,8 @@ impl Names<'_> {
                 }
                 match self.cfg.searches.iter().find(|s| s.within == *within && s.text == *text) {
                     Some(s) => s.name.clone(),
-                    None if text.is_empty() => "Search".into(),
-                    None => format!("\u{201c}{text}\u{201d}"),
+                    None if text.trim().is_empty() => within.as_ref().map_or("Search".into(), |d| format!("All in {}", self.title(&Place::Folder(d.clone())))),
+                    None => super::sieve::title(text),
                 }
             }
             Place::Tag(n) => self.tag(*n),
