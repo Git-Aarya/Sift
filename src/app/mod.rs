@@ -469,6 +469,11 @@ impl App {
     pub fn pane_by_id(&mut self, id: u32) -> Option<&mut Pane> {
         self.tabs.iter_mut().flat_map(Tab::lists_mut).find(|p| p.id == id)
     }
+    /// The same together with the settings.
+    fn pane_and_cfg(&mut self, id: u32) -> Option<(&mut Pane, &Config)> {
+        let cfg = &self.cfg;
+        self.tabs.iter_mut().flat_map(Tab::lists_mut).find(|p| p.id == id).map(|p| (p, cfg))
+    }
     /// The pane on one side of the open tab.
     pub fn side_pane(&mut self, side: u8) -> Option<&mut Pane> {
         self.tabs[self.tab].panes.get_mut(side as usize)

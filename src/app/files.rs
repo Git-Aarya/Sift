@@ -484,13 +484,11 @@ impl App {
         if let State::Failed { title, text, fix } = &p.state {
             let retry = [(Wid::PageButton(side, 0), "Try again", Button::Plain)];
             let sign_in = [(Wid::PageButton(side, 1), "Reconnect", Button::Main)];
-            let password = [(Wid::PageButton(side, 2), "Enter password", Button::Main)];
             let account = [(Wid::PageButton(side, 4), "Sign in\u{2026}", Button::Main), (Wid::PageButton(side, 0), "Try again", Button::Plain)];
             let buttons = match fix {
                 Fix::Nothing => &[][..],
                 Fix::Retry => &retry,
                 Fix::Reconnect => &sign_in,
-                Fix::Password => &password,
                 Fix::SignIn => &account,
             };
             notice(ui, r, glyph::WARNING, title, text, buttons);

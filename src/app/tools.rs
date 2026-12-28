@@ -45,7 +45,14 @@ impl App {
             self.toast_with(glyph::CHECK, format!("{} {}", if what.starts_with("restor") { "Restored" } else { "Created" }, things(&made)), "Show", move |app| app.reveal(&first));
         }
         self.did(what, Change::New(made.clone()));
+        self.say_links(o);
         made
+    }
+    /// Archives have no use for links, which only lead somewhere on the PC they were made on.
+    pub fn say_links(&mut self, o: &Outcome) {
+        if o.skipped > 0 {
+            self.toast(glyph::LINK, format!("{} left out, as links only work where they were made", fmt::plural(o.skipped, "link was", "links were")));
+        }
     }
 
     // Archives
@@ -206,7 +213,7 @@ impl App {
     pub fn extract_to(&mut self) {
         let Some(all) = self.chosen_archives() else { return };
         let Some(dir) = all[0].parent().map(Path::to_path_buf) else { return };
-        let start = if all.len() == 1 { dir.join(crate::helper::work::format_of(&name_of(&all[0])).1) } else { dir.clone() };
+        let start = if all.len() == 1 { dir.join(archive::stem(&all[0])) } else { dir.clone() };
         let mut near: Vec<(&str, PathBuf)> = vec![("Here", dir)];
         let t = &self.tabs[self.tab];
         if let Some(Place::Folder(p)) = t.panes.get(1 - t.active.min(1)).filter(|_| t.panes.len() > 1).map(|p| p.place.clone()) {
@@ -713,6 +720,47 @@ mod tests {
     fn endings_are_counted_once() {
         let f = |s: &str| PathBuf::from(s);
         assert_eq!(ends(&[f("a.JPG"), f("b.jpg"), f("c.png"), f("d")]), ["", "jpg", "png"]);
+    }
+
+    /// The names that can be seen, with a star on those that are selected.
+    fn shown(s: &Stage) -> Vec<String> {
+        let p = s.0.here();
+        (0..p.len()).map(|i| format!("{}{}", if p.is_picked(i) { "*" } else { "" }, p.name_at(i).to_string_lossy())).collect()
+    }
+
+    #[test]
+    fn archives_from_start_to_end() {
+        for ext in ["zip", "7z", "tar.gz"] {
+            let mut s = Stage::new(&format!("packing-{ext}"), &["Work\\a é.txt", "Work\\deep\\b.txt", "other.txt"]);
+            let file = s.1.join(format!("Work.{ext}"));
+            s.0.pack(vec![s.1.join("Work")], file.clone(), 2, None, false);
+            s.settle();
+            assert_eq!(shown(&s), ["Work", "other.txt", &format!("*Work.{ext}")], "{ext}");
+            // Something new is shown and selected, even if it isn't what was looked for before.
+            s.0.here_mut().filter.set(ext);
+            let cfg = s.0.cfg.clone();
+            s.0.here_mut().set_filter(&cfg);
+            assert_eq!(s.0.here().len(), 1);
+            s.0.extract(vec![file.clone()], None);
+            s.settle();
+            assert_eq!(shown(&s), ["Work", "*Work (2)", "other.txt", &format!("Work.{ext}")], "{ext}");
+            assert_eq!(std::fs::read_to_string(s.1.join("Work (2)\\deep\\b.txt")).unwrap(), "Work\\deep\\b.txt");
+            // Looking into it, and taking one of the files out.
+            s.0.go(Place::Archive { file: file.clone(), inner: "Work".into() });
+            s.settle();
+            assert_eq!(shown(&s), ["deep", "a é.txt"], "{ext}");
+            s.0.here_mut().pick_only(1);
+            s.0.extract_here();
+            s.settle();
+            assert_eq!(std::fs::read_to_string(s.1.join("a é.txt")).unwrap(), "Work\\a é.txt");
+            // One that is broken says so.
+            std::fs::write(&file, "nothing of that kind").unwrap();
+            s.0.go(Place::Folder(s.1.clone()));
+            s.settle();
+            s.0.go(Place::Archive { file: file.clone(), inner: String::new() });
+            s.settle();
+            assert!(matches!(&s.0.here().state, super::super::pane::State::Failed { text, .. } if text.contains("damaged")), "{ext}");
+        }
     }
 
     #[test]

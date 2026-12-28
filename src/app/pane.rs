@@ -65,8 +65,6 @@ pub enum Fix {
     Retry,
     /// Sign in to the account again.
     Reconnect,
-    /// The archive needs a password.
-    Password,
     /// Sign in to another computer in the network.
     SignIn,
 }
@@ -378,7 +376,7 @@ impl Pane {
             // The file is gone: stay about where it was.
             same.or_else(|| (!self.order.is_empty()).then(|| old.min(self.len() - 1)))
         });
-        if self.find_wanted() {
+        if self.find_wanted(cfg) {
             self.see = Some(!same);
         }
     }
@@ -398,14 +396,31 @@ impl Pane {
     }
 
     /// Selects names that were asked for before they existed, such as a file just pasted.
-    pub fn find_wanted(&mut self) -> bool {
+    pub fn find_wanted(&mut self, cfg: &Config) -> bool {
         if self.want.is_empty() {
             return false;
         }
         let want = std::mem::take(&mut self.want);
-        let found: Vec<usize> = want.iter().filter_map(|n| self.list.find(n)).collect();
+        let mut found: Vec<usize> = want.iter().filter_map(|n| self.list.find(n)).collect();
         if found.is_empty() {
             self.want = want;
+            return false;
+        }
+        let shown = |p: &Self| {
+            let mut b = Bits::default();
+            p.order.iter().for_each(|&i| b.set(i as usize, true));
+            b
+        };
+        let mut seen = shown(self);
+        if !self.query.is_empty() && found.iter().any(|&i| !seen.get(i)) {
+            // Someone who just made something wants to see it, whatever was looked for before.
+            self.filter.set("");
+            self.query = Default::default();
+            self.arrange(cfg);
+            seen = shown(self);
+        }
+        found.retain(|&i| seen.get(i));
+        if found.is_empty() {
             return false;
         }
         self.picked.clear();

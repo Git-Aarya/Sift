@@ -11,6 +11,7 @@ use gfx::FxMap;
 use super::arrange::Section;
 use super::pane::{Fix, Loaded, Spot, State};
 use super::place::{Place, Step};
+use super::remote::Catalog;
 use super::work::Tx;
 use super::{App, Focus, Tab};
 use crate::config::{Config, Mode, Opened};
@@ -129,9 +130,9 @@ impl App {
         let Some(up) = p.place.parent() else { return };
         let (id, from) = (p.id, p.place.leaf());
         self.go_in(id, up);
-        if let (Some(p), Some(n)) = (self.pane_by_id(id), from) {
+        if let (Some((p, cfg)), Some(n)) = (self.pane_and_cfg(id), from) {
             p.want = vec![n];
-            if p.find_wanted() {
+            if p.find_wanted(cfg) {
                 p.see = Some(false);
             }
         }
@@ -244,7 +245,7 @@ impl App {
                     move |app, got| app.loaded(run, Ok(got)),
                 );
             }
-            Place::Archive { file, inner } => self.load_archive(run, file, inner, cancel),
+            Place::Archive { file, inner } => self.load_archive(run, file, inner),
             Place::Cloud { account, trail } => self.load_cloud(run, account, trail, cancel),
             Place::Net(host) => self.load_network(run, host),
             Place::Search { text, within } => self.load_search(run, text, within, cancel),
@@ -328,38 +329,70 @@ impl App {
         );
     }
 
-    fn load_archive(&mut self, run: Run, file: PathBuf, inner: String, cancel: Cancel) {
+    fn load_archive(&mut self, run: Run, file: PathBuf, inner: String) {
         // Forget archives that nobody is looking at any more.
         let open: Vec<PathBuf> = self.tabs.iter().flat_map(|t| &t.panes).filter_map(|p| if let Place::Archive { file, .. } = &p.place { Some(file.clone()) } else { None }).collect();
         self.archives.retain(|a| open.contains(&a.file));
         let known = self.archives.iter().find(|a| a.file == file).cloned();
-        let password = self.passwords.get(&file).cloned();
+        let hold = move |app: &mut App, id| {
+            if app.pane_by_id(run.id).is_some_and(|p| run.is_of(p)) {
+                app.stop_with(run, id);
+            } else {
+                app.forget(Role::Work, id);
+            }
+        };
+        self.look_inside(file, known, hold, move |app, got| match got {
+            Err(f) => app.loaded(run, Err(f)),
+            Ok(all) => {
+                app.archives.retain(|a| a.file != all.file);
+                app.archives.push(all.clone());
+                app.work.run(move || super::remote::rows(&all.entries, &all.file, &inner), move |app, list| app.loaded(run, Ok(Loaded { list, ..Default::default() })));
+            }
+        });
+    }
+
+    /// Finds out what is in an archive, unless that is `known`. Only ZIP files are read here. For
+    /// everything else there is a large library of Windows, and what strangers made is kept away
+    /// from this process then. `hold` gets the number of the request to a helper.
+    pub fn look_inside(&mut self, file: PathBuf, known: Option<Catalog>, hold: impl FnOnce(&mut App, u32) + Send + 'static, then: impl FnOnce(&mut App, Result<Catalog, Fault>) + Send + 'static) {
+        let fault = |text: String| Fault::new("This archive couldn't be opened", text, Fix::Nothing);
         self.work.run(
             move || {
-                let _ = cancel;
-                let meta = list::stat(&file).map_err(Fault::from)?;
-                let known = match known.filter(|a| (a.size, a.modified) == (meta.size, meta.modified)) {
-                    Some(a) => a,
-                    None => {
-                        let stop = AtomicBool::new(false);
-                        let ctl = archive::Control { cancel: &stop, progress: &|_, _, _| {} };
-                        let entries = archive::list(&file, password.as_deref(), &ctl).map_err(|e| {
-                            let fix = if matches!(e, archive::Error::Password { .. }) { Fix::Password } else { Fix::Nothing };
-                            Fault::new("This archive couldn't be opened", e.to_string(), fix)
-                        })?;
-                        super::remote::Catalog { file: file.clone(), size: meta.size, modified: meta.modified, entries: entries.into() }
-                    }
-                };
-                let list = super::remote::rows(&known.entries, &file, &inner);
-                Ok((known, list))
-            },
-            move |app, r| match r {
-                Ok((known, list)) => {
-                    app.archives.retain(|a| a.file != known.file);
-                    app.archives.push(known);
-                    app.loaded(run, Ok(Loaded { list, ..Default::default() }));
+                let m = list::stat(&file).map_err(Fault::from)?;
+                let empty = Catalog { file, size: m.size, modified: m.modified, entries: [].into() };
+                if let Some(k) = known.filter(|k| (k.size, k.modified) == (m.size, m.modified)) {
+                    return Ok((k, true));
                 }
-                Err(f) => app.loaded(run, Err(f)),
+                if !archive::is_zip(&empty.file) {
+                    return Ok((empty, false));
+                }
+                let stop = AtomicBool::new(false);
+                let all = archive::list(&empty.file, &archive::Control { cancel: &stop, progress: &|_, _, _| {} }).map_err(|e| fault(e.to_string()))?;
+                Ok((Catalog { entries: all.into(), ..empty }, true))
+            },
+            move |app, got: Result<(Catalog, bool), Fault>| {
+                let empty = match got {
+                    Ok((c, false)) => c,
+                    Ok((c, true)) => return then(app, Ok(c)),
+                    Err(f) => return then(app, Err(f)),
+                };
+                let mut left = Some((then, empty.clone()));
+                let id = app.ask(Role::Work, Ask::Inside(empty.file), move |app, tell, blob| {
+                    if !matches!(tell, Tell::Inside | Tell::Done(_) | Tell::Gone) {
+                        return true;
+                    }
+                    let Some((then, empty)) = left.take() else { return false };
+                    match tell {
+                        Tell::Inside => app.work.run(
+                            move || serde_json::from_slice::<Vec<archive::Entry>>(&blob).map(|all| Catalog { entries: all.into(), ..empty }).map_err(|e| fault(e.to_string())),
+                            then,
+                        ),
+                        Tell::Done(o) => then(app, Err(fault(o.failed.first().map(|f| f.text.clone()).unwrap_or_default()))),
+                        _ => then(app, Err(Fault { fix: Fix::Retry, ..fault("Something went wrong while reading it.".into()) })),
+                    }
+                    false
+                });
+                hold(app, id);
             },
         );
     }

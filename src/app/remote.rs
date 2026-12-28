@@ -296,6 +296,7 @@ impl App {
         let title = format!("Adding {} to {}", things(&paths), name_of(&file));
         self.start(title, glyph::ZIP, Ask::AddToZip { archive: file.clone(), folder, from: paths }, move |app, o| {
             app.say_failures("That couldn't be added", &o);
+            app.say_links(&o);
             app.archives.retain(|a| a.file != file);
             let ids: Vec<u32> = app.tabs.iter().flat_map(|t| &t.panes).filter(|p| matches!(&p.place, Place::Archive { file: f, .. } if *f == file)).map(|p| p.id).collect();
             if ids.is_empty() && o.failed.is_empty() && !o.stopped {

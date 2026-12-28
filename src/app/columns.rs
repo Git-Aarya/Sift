@@ -244,7 +244,7 @@ impl App {
             Some(c) if p.across.child.as_ref() != Some(c) && !p.list.is_empty() => {
                 p.across.child = Some(c.clone());
                 p.want = vec![c.clone()];
-                if p.find_wanted() {
+                if p.find_wanted(cfg) {
                     p.see = Some(true);
                 }
             }

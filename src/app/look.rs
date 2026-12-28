@@ -868,19 +868,19 @@ impl App {
         if let Some(all) = self.archives.iter().find(|a| a.file == file).map(|a| a.entries.clone()) {
             return v.body = Body::List(inside(remote::rows(&all, &file, ""), &all, ""));
         }
-        let cancel = v.cancel.clone();
-        self.work.slow(move |tx| {
-            let stop = cancel.flag();
-            let got = archive::list(&file, None, &archive::Control { cancel: stop, progress: &|_, _, _| {} });
-            let got = got.map(|all| inside(remote::rows(&all, &file, ""), &all, "")).map_err(|e| e.to_string());
-            if !cancel.is_cancelled() {
-                tx.send(move |app| {
-                    let Some(v) = app.look.view(run) else { return };
-                    v.body = match got {
-                        Ok(i) => Body::List(i),
-                        Err(e) => Body::Failed(e),
-                    };
-                });
+        let hold = move |app: &mut App, id| match app.look.view(run) {
+            Some(v) => v.others.push((Role::Work, id)),
+            None => app.forget(Role::Work, id),
+        };
+        self.look_inside(file, None, hold, move |app, got| {
+            let show = move |app: &mut App, body| {
+                if let Some(v) = app.look.view(run) {
+                    v.body = body;
+                }
+            };
+            match got {
+                Ok(c) => app.work.run(move || Body::List(inside(remote::rows(&c.entries, &c.file, ""), &c.entries, "")), show),
+                Err(f) => show(app, Body::Failed(f.text)),
             }
         });
     }

@@ -582,9 +582,9 @@ impl App {
         let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return };
         let id = self.here().id;
         self.go_in(id, Place::Folder(dir.into()));
-        if let Some(p) = self.pane_by_id(id) {
+        if let Some((p, cfg)) = self.pane_and_cfg(id) {
             p.want = vec![name.to_os_string()];
-            if !p.list.is_empty() && p.find_wanted() {
+            if !p.list.is_empty() && p.find_wanted(cfg) {
                 p.reveal();
             }
         }
@@ -765,12 +765,6 @@ impl App {
                 self.reload(id);
             }
             1 => self.reconnect(),
-            2 => {
-                let (id, place) = (self.here().id, self.here().place.clone());
-                if let Place::Archive { file, .. } = place {
-                    self.ask_password(&file, false, move |app| app.reload(id));
-                }
-            }
             3 => self.search_deeper(),
             4 => self.network_sign_in(),
             5 => self.type_server(),
