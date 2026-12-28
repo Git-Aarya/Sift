@@ -4,7 +4,9 @@
 use std::path::Path;
 
 use gfx::hash_of;
+use integrate::winkey::Guard;
 use integrate::{State, Way};
+use windows::Win32::Foundation::HANDLE;
 
 use super::dialog::Dialog;
 use super::keys::Recorder;
@@ -25,6 +27,18 @@ pub struct Desktop {
     busy: bool,
     /// Settings go as well when the program is removed.
     wipe: bool,
+    /// Keeps Win+E here, if Sift has it.
+    guard: Option<Guard>,
+}
+
+impl Desktop {
+    /// Is set when it is time to look after Win+E.
+    pub fn event(&self) -> Option<HANDLE> {
+        self.guard.as_ref().map(Guard::event)
+    }
+    pub fn check_watches(&self) {
+        self.guard.iter().for_each(Guard::look);
+    }
 }
 
 /// Keys the way Windows keeps them in a shortcut file, and back.
@@ -43,6 +57,11 @@ fn to_windows(k: Key) -> u16 {
 pub fn works_anywhere(k: Key) -> bool {
     let held = k.ctrl as u8 + k.shift as u8 + k.alt as u8;
     held >= 2 || held == 1 && matches!(k.code, 0x70..=0x87)
+}
+
+/// Whether Win+E goes to File Explorer after Windows starts, until Sift is opened.
+fn waits_in_vain(s: &State) -> bool {
+    s.win_e && s.direct && !s.startup
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -86,6 +105,14 @@ impl App {
         self.ask(Role::Shell, Ask::Taskbar(list), |_, _, _| false);
     }
 
+    /// Sees to it that Win+E stays with Sift, if it was given to Sift.
+    pub fn guard_keys(&mut self) {
+        if self.headless || Config::home().is_some() || self.desktop.guard.is_some() {
+            return;
+        }
+        self.work.maybe(Guard::new, |app, g| app.desktop.guard = Some(g));
+    }
+
     /// Asks Windows something, or tells it. What it says back is what the page shows.
     fn windows_side(&mut self, wish: Wish, then: impl FnOnce(&mut App) + 'static) {
         (self.desktop.busy, self.desktop.fresh) = (true, true);
@@ -97,6 +124,11 @@ impl App {
             match tell {
                 Tell::Windows { state, wrong } => {
                     let new = state.installed.is_some() && !was_there && !removing;
+                    if state.win_e {
+                        app.guard_keys();
+                    } else {
+                        app.desktop.guard = None;
+                    }
                     app.desktop.state = Some(state);
                     match wrong {
                         Some(e) => app.warn(e),
@@ -127,7 +159,11 @@ impl App {
             if let Some(s) = &mut app.desktop.state {
                 *get(s) = !on;
             }
-            app.windows_side(Wish::Turn(way, !on), |_| {});
+            app.windows_side(Wish::Turn(way, !on), move |app| {
+                if way == Way::WinE && app.desktop.state.as_ref().is_some_and(waits_in_vain) {
+                    app.windows_side(Wish::Turn(Way::Startup, true), |app| app.toast(glyph::CHECK, "Sift now starts with Windows as well, so File Explorer can\u{2019}t take Win + E back"));
+                }
+            });
         });
     }
 
@@ -145,6 +181,9 @@ impl App {
             self.f_note("Turning one of these on installs Sift first, so it keeps working when the file you started is moved or deleted. It is only for you and needs no administrator.");
         }
         self.windows_switch("Win + E opens Sift", "In place of File Explorer. Turn it off and File Explorer is back.", |s| &mut s.win_e, Way::WinE);
+        if waits_in_vain(&s) && !seeking {
+            self.f_note("On this version of Windows, File Explorer takes Win + E back each time Windows starts. Turn on \u{201c}Start with Windows\u{201d} as well, and Sift has it from the start.");
+        }
         self.windows_switch("Folders open in Sift", "On the desktop, and when another program shows a folder", |s| &mut s.folders, Way::Folders);
         self.windows_switch("\u{201c}Open in Sift\u{201d} in the right-click menu", "For folders and drives. Windows 11 keeps it under \u{201c}Show more options\u{201d}.", |s| &mut s.menu, Way::Menu);
         let keys = from_windows(s.hotkey).map(|k| k.label());
