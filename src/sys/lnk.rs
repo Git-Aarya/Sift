@@ -1,17 +1,20 @@
 //! Reads where a Windows shortcut leads. The shell can do this too, but it may spend many seconds
 //! looking for a target on a drive or network that isn't there.
 
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
+use windows::core::PCWSTR;
 use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 
-use super::wide::{until_null, Wide};
+use super::wide::literal;
 
 /// The file or folder a shortcut points to. `None` for damaged ones, and for those that lead to
 /// something that isn't a file, such as a page of the Control Panel.
 pub fn target(link: &Path) -> Option<PathBuf> {
-    let b = std::fs::read(link).ok()?;
+    let b = std::fs::read(literal(link)).ok()?;
     parse(&b)
 }
 
@@ -22,20 +25,20 @@ fn u32_at(b: &[u8], i: usize) -> Option<usize> {
     Some(u32::from_le_bytes(b.get(i..i.checked_add(4)?)?.try_into().ok()?) as usize)
 }
 
-/// Text in the system's old code page, up to its null.
-fn ansi(b: &[u8], at: usize) -> Option<String> {
+/// Text in the system's old code page, up to its null, kept in UTF-16.
+fn ansi(b: &[u8], at: usize) -> Option<Vec<u16>> {
     let s = b.get(at..)?;
     let s = &s[..s.iter().position(|&c| c == 0)?];
     if s.is_ascii() {
-        return Some(String::from_utf8_lossy(s).into_owned());
+        return Some(s.iter().map(|&c| c as u16).collect());
     }
     let mut w = vec![0u16; s.len()];
     let n = unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), s, Some(&mut w)) };
-    Some(String::from_utf16_lossy(&w[..n.max(0) as usize]))
+    w.truncate(n.max(0) as usize);
+    Some(w)
 }
-fn wide(b: &[u8], at: usize) -> Option<String> {
-    let w: Vec<u16> = b.get(at..)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect();
-    Some(String::from_utf16_lossy(&w))
+fn wide(b: &[u8], at: usize) -> Option<Vec<u16>> {
+    Some(b.get(at..)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect())
 }
 
 fn parse(b: &[u8]) -> Option<PathBuf> {
@@ -50,7 +53,7 @@ fn parse(b: &[u8]) -> Option<PathBuf> {
     if flags & 2 != 0 {
         let size = u32_at(b, at)?;
         if let Some(p) = b.get(at..at.checked_add(size)?).and_then(location).filter(|p| !p.is_empty()) {
-            return Some(p.into());
+            return Some(OsString::from_wide(&p).into());
         }
         at += size;
     }
@@ -63,7 +66,7 @@ fn parse(b: &[u8]) -> Option<PathBuf> {
     // Some only hold a path such as "%windir%\notepad.exe", in one of the blocks at the end.
     while let Some(size) = u32_at(b, at).filter(|s| *s >= 8) {
         if u32_at(b, at + 4)? == 0xa000_0001 {
-            return wide(b.get(..at + size)?, at + 8 + 260).filter(|s| !s.is_empty()).map(|s| expand(&s).into());
+            return wide(b.get(..at + size)?, at + 8 + 260).filter(|s| !s.is_empty()).map(|s| expand(&s));
         }
         at = at.checked_add(size)?;
     }
@@ -71,7 +74,7 @@ fn parse(b: &[u8]) -> Option<PathBuf> {
 }
 
 /// The part that says which drive or share the target is on, and where on it.
-fn location(i: &[u8]) -> Option<String> {
+fn location(i: &[u8]) -> Option<Vec<u16>> {
     let (head, flags) = (u32_at(i, 4)?, u32_at(i, 8)?);
     let modern = head >= 0x24;
     // Offsets of the wide versions come after the others, when there are any.
@@ -81,24 +84,37 @@ fn location(i: &[u8]) -> Option<String> {
     };
     let rest = text(24, 32).unwrap_or_default();
     if flags & 1 != 0 {
-        return Some(text(16, 28)? + &rest);
+        let mut p = text(16, 28)?;
+        p.extend_from_slice(&rest);
+        return Some(p);
     }
     if flags & 2 != 0 {
         let net = i.get(u32_at(i, 20)?..)?;
         let name = u32_at(net, 8)?;
-        let share = if name > 0x14 { wide(net, u32_at(net, 20)?) } else { ansi(net, name) }?;
-        return Some(if rest.is_empty() { share } else { format!("{}\\{rest}", share.trim_end_matches('\\')) });
+        let mut share = if name > 0x14 { wide(net, u32_at(net, 20)?) } else { ansi(net, name) }?;
+        if !rest.is_empty() {
+            while share.last() == Some(&(b'\\' as u16)) {
+                share.pop();
+            }
+            share.push(b'\\' as u16);
+            share.extend_from_slice(&rest);
+        }
+        return Some(share);
     }
     None
 }
 
-fn expand(s: &str) -> String {
+fn expand(s: &[u16]) -> PathBuf {
+    let mut wide_z = Vec::with_capacity(s.len() + 1);
+    wide_z.extend_from_slice(s);
+    wide_z.push(0);
     let mut out = [0u16; 1024];
-    let n = unsafe { ExpandEnvironmentStringsW(Wide::new(s).ptr(), Some(&mut out)) };
+    let n = unsafe { ExpandEnvironmentStringsW(PCWSTR(wide_z.as_ptr()), Some(&mut out)) };
     if n == 0 || n as usize > out.len() {
-        return s.into();
+        return OsString::from_wide(s).into();
     }
-    until_null(&out)
+    let len = out[..n as usize].iter().position(|&c| c == 0).unwrap_or(n as usize);
+    OsString::from_wide(&out[..len]).into()
 }
 
 #[cfg(test)]
@@ -173,5 +189,25 @@ mod tests {
             let _ = parse(&v[..cut]);
         }
         assert_eq!(parse(b"MZ"), None);
+    }
+
+    #[test]
+    fn lone_surrogate_target_is_preserved() {
+        use std::os::windows::ffi::OsStrExt;
+        let mut v = head(2);
+        let mut i = Vec::new();
+        // Modern LinkInfo header (0x24): LocalBasePathOffsetUnicode at 0x24, empty suffix at its NUL.
+        for n in [0, 0x24, 1, 0, 0, 0, 0, 0x24, 0x24 + 12] {
+            num(&mut i, n);
+        }
+        let expected: [u16; 6] = [b'C' as u16, b':' as u16, b'\\' as u16, b'a' as u16, 0xd800, b'b' as u16];
+        for c in expected.iter().chain(&[0u16]) {
+            i.extend_from_slice(&c.to_le_bytes());
+        }
+        let n = i.len() as u32;
+        i[..4].copy_from_slice(&n.to_le_bytes());
+        v.extend(&i);
+        let got = parse(&v).expect("surrogate target");
+        assert_eq!(got.as_os_str().encode_wide().collect::<Vec<_>>(), expected);
     }
 }
