@@ -141,7 +141,7 @@ pub fn secrets() -> SecretStore {
 }
 
 /// Where files go that were opened from inside something. Each window has a folder of its own.
-fn open_dir() -> PathBuf {
+pub fn open_dir() -> PathBuf {
     std::env::temp_dir().join("Sift").join("open").join(std::process::id().to_string())
 }
 
@@ -563,7 +563,8 @@ pub fn clean_up(own: bool) {
     }
 }
 
-fn remove(p: &Path) {
+/// Removes something with everything in it, also what is marked as read-only.
+pub fn remove(p: &Path) {
     let Ok(m) = std::fs::symlink_metadata(p) else { return };
     if m.is_dir() {
         std::fs::read_dir(p).into_iter().flatten().flatten().for_each(|e| remove(&e.path()));

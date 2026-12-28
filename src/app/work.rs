@@ -64,6 +64,16 @@ impl Work {
         }));
     }
 
+    /// The same for work that usually finds nothing, and then doesn't wake anybody.
+    pub fn maybe<T: Send + 'static>(&self, job: impl FnOnce() -> Option<T> + Send + 'static, then: impl FnOnce(&mut App, T) + Send + 'static) {
+        let tx = self.tx.clone();
+        self.start(Box::new(move || {
+            if let Some(v) = job() {
+                tx.send(move |app| then(app, v));
+            }
+        }));
+    }
+
     fn start(&self, job: Job) {
         let mut s = self.pool.state.lock().unwrap();
         s.queue.push_back(job);

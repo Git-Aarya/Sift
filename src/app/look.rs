@@ -1,0 +1,1051 @@
+//! What is in a file, without opening it: beside the list in the preview pane, and large above the
+//! window when Space is pressed. This part finds out what there is to show. `viewer` draws it.
+//!
+//! Everything is read by the shell helper, so a broken file can't hurt the window. While someone
+//! moves through a list quickly nothing is loaded at all.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use connect::{Cancel, Service};
+use convert::How;
+use gfx::{hash_of, Bitmap, Rect};
+
+use super::doc::Doc;
+use super::pane::State;
+use super::place::Place;
+use super::remote::{self, Inner};
+use super::source::{unpack, Source};
+use super::table::Grid;
+use super::thumbs::Art;
+use super::App;
+use crate::helper::{Ask, Role, Tell, Words};
+use crate::sys::fmt::{self, Ticks};
+use crate::sys::kind::Kind;
+use crate::sys::list::{self, Listing, CLOUD_ONLY};
+use crate::sys::sort::natural;
+use crate::sys::wide::os;
+use crate::ui::Scroll;
+
+/// When things change quickly, the last one has to stay this long before it is loaded.
+const SETTLE: f64 = 0.09;
+/// What was shown before stays for up to this long while the next is on its way.
+const KEEP: f64 = 0.22;
+/// Between two looks at a file that is still being written.
+const PULSE: f64 = 0.7;
+/// No picture is made larger than this. Closer than that, it is only stretched.
+const MOST_SIDE: f32 = 3200.0;
+/// So many entries of a folder or an archive are listed.
+const ROWS: usize = 400;
+
+#[derive(Default)]
+pub struct Look {
+    /// The large view is open, since `born`.
+    pub open: bool,
+    pub born: f64,
+    /// What is selected, as a number that changes when anything about it does.
+    key: u64,
+    since: f64,
+    due: Option<f64>,
+    pub now: Option<Box<View>>,
+    next: Option<Box<View>>,
+    runs: u32,
+    /// Where the preview pane is, and nothing when it is closed.
+    pub pane: Rect,
+    /// Lines of code are broken when they don't fit.
+    pub wrap: Option<bool>,
+}
+
+/// What is looked at.
+#[derive(Clone)]
+pub struct Subject {
+    /// The same for the same file, and for the same version of it.
+    key: u64,
+    stamp: u64,
+    pub name: String,
+    pub kind: Kind,
+    pub dir: bool,
+    pub size: Option<u64>,
+    pub modified: Ticks,
+    pub created: Ticks,
+    /// The folder it is in, when that isn't the open one, or who sent it.
+    pub from: String,
+    pub at: At,
+    /// Only in the cloud, so reading it would download it.
+    far: bool,
+    /// The open folder itself, because nothing in it is selected.
+    pub here: bool,
+}
+
+#[derive(Clone)]
+pub enum At {
+    Nothing,
+    Many { files: u64, dirs: u64 },
+    Disk(PathBuf),
+    Inner(Inner),
+}
+
+impl Subject {
+    pub fn ext(&self) -> &[u8] {
+        if self.dir { &[] } else { list::extension(self.name.as_bytes()) }
+    }
+    pub fn disk(&self) -> Option<&Path> {
+        match &self.at {
+            At::Disk(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+pub enum Body {
+    Loading,
+    /// Only its icon and what is known about it.
+    Plain,
+    Picture(Art),
+    Text(Box<Source>),
+    Page(Doc),
+    Table(Grid),
+    List(Inside),
+    Failed(String),
+    /// It isn't on this PC, and getting it takes a moment.
+    Offer,
+}
+
+impl Body {
+    /// The names of the sheets, when there are several.
+    pub fn sheets(&self) -> Option<Vec<String>> {
+        match self {
+            Body::Table(g) if g.sheets.len() > 1 => Some(g.sheets.iter().map(|s| s.name.clone()).collect()),
+            _ => None,
+        }
+    }
+}
+
+/// What a folder or an archive holds.
+pub struct Inside {
+    /// The first ones, folders before files.
+    pub list: Listing,
+    /// How many there are, here and in all folders below when that is known.
+    pub count: usize,
+    pub files: u64,
+    pub dirs: u64,
+    pub bytes: Option<u64>,
+}
+
+pub struct View {
+    run: u32,
+    pub of: Subject,
+    pub body: Body,
+    /// What the file says about itself.
+    pub facts: Vec<(String, String)>,
+    pub scroll: Scroll,
+    /// The part of the window its bar belongs to.
+    pub area: Rect,
+    /// 1 fits the window. Then how far its middle was moved.
+    pub zoom: f32,
+    pub pan: (f32, f32),
+    pub page: u32,
+    pub pages: u32,
+    /// How far the wheel was turned towards another page.
+    pub turn: f32,
+    /// The size in pixels and the page that were asked for last, and when a better one should be.
+    asked: (u32, u32, u32),
+    ask_at: Option<f64>,
+    /// The picture is all there is, and not made smaller.
+    pub whole: bool,
+    /// What the helper is still busy with: the picture, the text, and the rest.
+    picture: Option<u32>,
+    reading: Option<u32>,
+    others: Vec<(Role, u32)>,
+    cancel: Cancel,
+    /// Where it can be read, and the folder that has it only for this.
+    file: Option<PathBuf>,
+    held: Option<Held>,
+    pub how: How,
+    pub other: Option<How>,
+    /// Shows what is added to the file as it happens, and stays at the end.
+    pub follow: bool,
+    pub stick: bool,
+    pub size: u64,
+    pub to: u64,
+    check_at: f64,
+    pub born: f64,
+}
+
+/// A folder for a copy of something from an archive or account. It goes when nobody looks at it
+/// any more.
+struct Held(PathBuf);
+impl Drop for Held {
+    fn drop(&mut self) {
+        let dir = std::mem::take(&mut self.0);
+        super::work::spawn("held", move || {
+            // Something may still be reading it.
+            for _ in 0..20 {
+                remote::remove(&dir);
+                if !dir.exists() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Way {
+    Picture,
+    Words,
+    Archive,
+    Plain,
+}
+
+/// How a file is best shown.
+fn way(kind: Kind, name: &str) -> Way {
+    let ext = list::extension(name.as_bytes()).to_ascii_lowercase();
+    match (&*ext, kind) {
+        // Subtitles and playlists are text, whatever they belong to.
+        (b"srt" | b"vtt" | b"ass" | b"m3u" | b"m3u8", _) => Way::Words,
+        (_, Kind::Image | Kind::Pdf | Kind::Video | Kind::Audio | Kind::Font | Kind::Model) => Way::Picture,
+        (b"epub" | b"cbz", _) => Way::Archive,
+        (_, Kind::Archive | Kind::Installer | Kind::App | Kind::DiskImage) if archive::is_archive(Path::new(name)) => Way::Archive,
+        (_, Kind::Archive | Kind::Installer | Kind::App | Kind::DiskImage | Kind::Shortcut) => Way::Plain,
+        _ => Way::Words,
+    }
+}
+
+/// Puts what Windows knows about a file into the words people use.
+fn tidy(list: Vec<(String, String)>) -> Vec<(String, String)> {
+    let get = |k: &str| list.iter().find(|f| f.0 == k).map(|f| f.1.as_str());
+    let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
+    let mut out = Vec::new();
+    if let Some((w, h)) = get("Width").zip(get("Height")).or(get("Frame width").zip(get("Frame height"))) {
+        out.push(("Dimensions".to_string(), format!("{} \u{d7} {}", digits(w), digits(h))));
+    }
+    let maker = get("Camera maker").unwrap_or_default().to_string();
+    for (k, v) in &list {
+        let (k, v) = match k.as_str() {
+            "Width" | "Height" | "Frame width" | "Frame height" | "Camera maker" => continue,
+            "Length" => ("Length", length(v)),
+            "Date taken" => ("Taken", v.clone()),
+            // "Canon Canon EOS 5D" helps nobody.
+            "Camera" if !maker.is_empty() && !v.to_lowercase().starts_with(&maker.to_lowercase()) => ("Camera", format!("{maker} {v}")),
+            k => (k, v.clone()),
+        };
+        out.push((k.to_string(), v));
+    }
+    out
+}
+
+/// "00:03:25" as people say it: "3:25".
+fn length(s: &str) -> String {
+    let parts: Vec<u32> = s.split(':').map_while(|p| p.trim().parse().ok()).collect();
+    match parts[..] {
+        [0, m, s] => format!("{m}:{s:02}"),
+        [h, m, s] => format!("{h}:{m:02}:{s:02}"),
+        _ => s.to_string(),
+    }
+}
+
+/// A pattern behind pictures with transparent parts, so that what is in them can be seen whatever
+/// colour it has.
+fn on_squares(px: &mut [u32], w: usize, side: usize, dark: bool) {
+    let (a, b) = if dark { (0xff50535bu32, 0xff5c5f68u32) } else { (0xffffffff, 0xffe6e8ec) };
+    for (y, row) in px.chunks_exact_mut(w.max(1)).enumerate() {
+        for (x, p) in row.iter_mut().enumerate().filter(|(_, p)| **p >> 24 < 255) {
+            let back = if (x / side + y / side) % 2 == 0 { a } else { b };
+            *p = gfx::over(back, *p);
+        }
+    }
+}
+
+impl Look {
+    pub fn view(&mut self, run: u32) -> Option<&mut View> {
+        [&mut self.next, &mut self.now].into_iter().flatten().find(|v| v.run == run).map(|v| &mut **v)
+    }
+
+    /// When something has to happen next.
+    pub fn next_due(&self) -> Option<f64> {
+        let grown = self.now.as_ref().filter(|v| v.follow && matches!(v.body, Body::Text(_))).map(|v| v.check_at);
+        let better = self.now.as_ref().and_then(|v| v.ask_at);
+        let swap = self.next.as_ref().map(|v| v.born + KEEP);
+        self.due.into_iter().chain(grown).chain(better).chain(swap).min_by(f64::total_cmp)
+    }
+}
+
+impl View {
+    fn new(run: u32, of: Subject, now: f64) -> Self {
+        Self {
+            run,
+            size: of.size.unwrap_or(0),
+            of,
+            body: Body::Loading,
+            facts: Vec::new(),
+            scroll: Scroll::default(),
+            area: Rect::default(),
+            zoom: 1.0,
+            pan: (0.0, 0.0),
+            page: 0,
+            pages: 1,
+            turn: 0.0,
+            asked: (0, 0, 0),
+            ask_at: None,
+            whole: false,
+            picture: None,
+            reading: None,
+            others: Vec::new(),
+            cancel: Cancel::new(),
+            file: None,
+            held: None,
+            how: How::Auto,
+            other: None,
+            follow: false,
+            stick: false,
+            to: 0,
+            check_at: 0.0,
+            born: now,
+        }
+    }
+
+    /// Whether there is something in it that only fits on a screen when it is zoomed out.
+    pub fn picture(&self) -> Option<&Art> {
+        match &self.body {
+            Body::Picture(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// How large the picture is on screen, in a room of a certain size.
+    pub fn shown(&self, room: (f32, f32), scale: f32) -> (f32, f32) {
+        let Some(a) = self.picture() else { return (0.0, 0.0) };
+        let (w, h) = (a.img.w.max(1) as f32, a.img.h.max(1) as f32);
+        let fit = (room.0 / w).min(room.1 / h);
+        // Small pictures aren't blown up. A frame of a video stands for something larger, though.
+        let k = if self.whole && self.of.kind != Kind::Video { fit.min(1.0 / scale) } else { fit } * self.zoom;
+        (w * k, h * k)
+    }
+}
+
+impl App {
+    /// The position in the list of what is looked at. The large view follows the keyboard, and the
+    /// pane shows what is selected.
+    fn looked_at(&self) -> Option<usize> {
+        let p = self.here();
+        let here = p.cursor.filter(|&c| c < p.len());
+        if self.look.open {
+            return here.or_else(|| p.chosen().first().copied());
+        }
+        match p.picked.count {
+            1 => here.filter(|&c| p.is_picked(c)).or_else(|| p.chosen().first().copied()),
+            _ => None,
+        }
+    }
+
+    fn look_key_now(&self) -> u64 {
+        let p = self.here();
+        if let Some(pos) = self.looked_at() {
+            let i = p.row(pos);
+            let e = &p.list.entries[i];
+            let dir = p.list.dirs.get(e.dir as usize).map(|d| d.as_os_str().as_encoded_bytes());
+            let id = p.list.remote.get(i).map(|r| r.id.as_str());
+            return hash_of(&(1u8, dir, p.list.name_bytes(i), id, e.modified, e.known_size().filter(|_| !e.is_dir()), e.attrs));
+        }
+        if p.picked.count > 1 {
+            return hash_of(&(2u8, p.id, p.list.len(), p.picked.iter().fold(0u64, |h, i| h.rotate_left(7) ^ (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))));
+        }
+        hash_of(&(3u8, p.id, p.place.to_text(), p.list.len()))
+    }
+
+    fn subject(&self) -> Subject {
+        let p = self.here();
+        if let Some(pos) = self.looked_at() {
+            let i = p.row(pos);
+            let e = &p.list.entries[i];
+            let remote = p.list.remote.get(i);
+            let dir = p.list.dirs.get(e.dir as usize);
+            let at = match p.bin.get(i) {
+                Some(b) => At::Disk(b.stored.clone()),
+                None if p.on_disk() => At::Disk(p.path(pos)),
+                None => Inner::at(p, &[pos]).map_or(At::Nothing, At::Inner),
+            };
+            let from = match &p.place {
+                Place::Folder(_) | Place::Archive { .. } => String::new(),
+                Place::Cloud { .. } => remote.map(|r| r.who.clone()).unwrap_or_default(),
+                _ => dir.map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
+            };
+            return Subject {
+                key: hash_of(&(dir.map(|d| d.as_os_str().as_encoded_bytes()), p.list.name_bytes(i), remote.map(|r| r.id.as_str()))),
+                stamp: hash_of(&(e.modified, e.size, e.attrs)),
+                name: p.list.name(i).into_owned(),
+                kind: e.kind,
+                dir: e.is_dir(),
+                size: e.known_size(),
+                modified: e.modified,
+                created: e.created,
+                from,
+                at,
+                far: e.attrs & CLOUD_ONLY != 0,
+                here: false,
+            };
+        }
+        let none = Subject { key: 0, stamp: 0, name: String::new(), kind: Kind::Folder, dir: true, size: None, modified: 0, created: 0, from: String::new(), at: At::Nothing, far: false, here: false };
+        if p.picked.count > 1 {
+            let (mut files, mut dirs, mut size) = (0, 0, 0);
+            for i in p.picked.iter().filter(|&i| i < p.list.len()) {
+                let e = &p.list.entries[i];
+                if e.is_dir() { dirs += 1 } else { files += 1 }
+                size += e.known_size().unwrap_or(0);
+            }
+            return Subject { key: 2, stamp: self.look_key_now(), name: fmt::plural(files + dirs, "item", "items"), size: Some(size), at: At::Many { files, dirs }, dir: false, kind: Kind::Other, ..none };
+        }
+        let at = p.place.folder().map_or(At::Nothing, |f| At::Disk(f.to_path_buf()));
+        Subject { key: hash_of(&p.place.to_text()), stamp: p.list.len() as u64, name: self.names().title(&p.place), at, here: true, ..none }
+    }
+
+    /// Keeps what is shown in step with what is selected. Runs before every frame.
+    pub fn look_tick(&mut self, now: f64) {
+        if self.look.open && (self.here().place.is_page() || self.looked_at().is_none() && !matches!(self.here().state, State::Loading)) {
+            self.look.open = false;
+        }
+        if !self.look.open && !self.preview_on() {
+            if self.look.now.is_some() || self.look.next.is_some() {
+                let (a, b) = (self.look.now.take(), self.look.next.take());
+                self.put_down(a);
+                self.put_down(b);
+            }
+            (self.look.key, self.look.due) = (0, None);
+            return;
+        }
+        if matches!(self.here().state, State::Loading) && self.here().list.is_empty() {
+            return;
+        }
+        let key = self.look_key_now();
+        if key != self.look.key {
+            let calm = now - self.look.since > 0.25;
+            (self.look.key, self.look.since) = (key, now);
+            self.look.due = Some(if calm { now } else { now + SETTLE });
+        }
+        if self.look.due.is_some_and(|d| d <= now) {
+            self.look.due = None;
+            self.load_look(now);
+        }
+        if self.look.next.as_ref().is_some_and(|n| !matches!(n.body, Body::Loading) || now - n.born >= KEEP || self.look.now.is_none()) {
+            self.swap_look();
+        }
+        self.look_grown(now);
+    }
+
+    fn swap_look(&mut self) {
+        let Some(mut v) = self.look.next.take() else { return };
+        let old = self.look.now.take();
+        if let Some(o) = old.as_ref().filter(|o| o.of.key == v.of.key && o.how == v.how) {
+            // The same file, only newer.
+            (v.scroll, v.pan, v.area) = (o.scroll, o.pan, o.area);
+            match (&mut v.body, &o.body) {
+                (Body::Text(a), Body::Text(b)) => (a.wrap, a.side) = (b.wrap, b.side),
+                (Body::Table(a), Body::Table(b)) => {
+                    a.show(b.at);
+                    a.side = b.side;
+                }
+                _ => {}
+            }
+        }
+        self.put_down(old);
+        self.look.now = Some(v);
+    }
+
+    /// Ends whatever is still being done for something that isn't looked at any more.
+    fn put_down(&mut self, v: Option<Box<View>>) {
+        let Some(mut v) = v else { return };
+        v.cancel.cancel();
+        let shell = v.picture.take().into_iter().chain(v.reading.take()).map(|id| (Role::Shell, id));
+        for (role, id) in shell.chain(std::mem::take(&mut v.others)).collect::<Vec<_>>() {
+            self.forget(role, id);
+        }
+    }
+
+    fn load_look(&mut self, now: f64) {
+        let of = self.subject();
+        let waiting = self.look.next.take();
+        self.put_down(waiting);
+        self.look.runs += 1;
+        let run = self.look.runs;
+        let mut v = View::new(run, of, now);
+        if let Some(o) = self.look.now.as_mut().filter(|o| o.of.key == v.of.key) {
+            if o.of.stamp == v.of.stamp || o.follow && matches!(o.body, Body::Text(_)) {
+                // Nothing changed after all, or it is being watched already.
+                o.of = v.of;
+                return;
+            }
+            (v.zoom, v.page, v.how, v.follow) = (o.zoom, o.page, o.how, o.follow);
+        }
+        self.look.next = Some(Box::new(v));
+        self.begin_look(run, false);
+    }
+
+    /// Finds out what can be shown. With `force` it is fetched, wherever it is.
+    fn begin_look(&mut self, run: u32, force: bool) {
+        let (large, private) = (self.look.open, self.is_mail_here());
+        let Some(v) = self.look.view(run) else { return };
+        match v.of.at.clone() {
+            At::Nothing | At::Many { .. } => v.body = Body::Plain,
+            At::Disk(_) if v.of.here => v.body = Body::Plain,
+            At::Disk(p) if v.of.dir => self.look_in_folder(run, p),
+            At::Disk(_) if v.of.far && !force => v.body = Body::Offer,
+            At::Disk(p) => {
+                v.file = Some(p);
+                self.show_file(run);
+            }
+            At::Inner(Inner::Zip { file, inner }) if v.of.dir => {
+                let Some(all) = self.archives.iter().find(|a| a.file == file).map(|a| a.entries.clone()) else { return v.body = Body::Plain };
+                let inner = inner.first().cloned().unwrap_or_default();
+                v.body = Body::List(inside(remote::rows(&all, &file, &inner), &all, &inner));
+            }
+            At::Inner(_) if v.of.dir => v.body = Body::Plain,
+            At::Inner(inner) => {
+                let most = match (&inner, large) {
+                    // What came with mails isn't kept anywhere, unless someone asks to see it.
+                    _ if private => 0,
+                    (Inner::Zip { .. }, false) => 8,
+                    (Inner::Zip { .. }, true) => 50,
+                    (Inner::Cloud { .. }, false) => 1,
+                    (Inner::Cloud { .. }, true) => 20,
+                };
+                if way(v.of.kind, &v.of.name) == Way::Plain {
+                    v.body = Body::Plain;
+                } else if force || v.of.size.is_some_and(|s| s <= most << 20) {
+                    self.look_fetch(run, inner);
+                } else {
+                    v.body = Body::Offer;
+                }
+            }
+        }
+    }
+
+    fn is_mail_here(&self) -> bool {
+        match &self.here().place {
+            Place::Cloud { account, .. } => self.cfg.accounts.iter().any(|a| a.id == *account && matches!(a.service, Service::Gmail | Service::Outlook | Service::Imap)),
+            _ => false,
+        }
+    }
+
+    /// Someone wants to see it although it has to be fetched first.
+    pub fn look_anyway(&mut self) {
+        let Some(v) = &mut self.look.now else { return };
+        (v.body, v.born) = (Body::Loading, self.ui.now);
+        let run = v.run;
+        self.begin_look(run, true);
+    }
+
+    /// Gets a copy of something that isn't on this PC, for as long as it is looked at.
+    fn look_fetch(&mut self, run: u32, inner: Inner) {
+        let dir = remote::open_dir().join(format!("look-{run}"));
+        let made = std::fs::create_dir_all(&dir);
+        let Some(v) = self.look.view(run) else { return };
+        if let Err(e) = made {
+            return v.body = Body::Failed(fileops::Error::from(e).to_string());
+        }
+        v.held = Some(Held(dir.clone()));
+        let cancel = v.cancel.clone();
+        match inner {
+            Inner::Zip { file, inner } => {
+                let password = self.passwords.get(&file).cloned();
+                let ask = Ask::Extract { archives: vec![file.clone()], inner: inner.clone(), to: Some(dir), password };
+                let id = self.ask(Role::Work, ask, move |app, tell, _| {
+                    match tell {
+                        Tell::Done(o) => match (o.password, o.done.into_iter().next()) {
+                            (Some(wrong), _) => app.look_locked(run, &file, wrong),
+                            (None, Some((_, to))) => app.look_came(run, Ok(to)),
+                            (None, None) => app.look_came(run, Err(o.failed.first().map(|f| f.text.clone()).unwrap_or_else(|| "It couldn\u{2019}t be taken out of the archive.".into()))),
+                        },
+                        Tell::Gone => app.look_came(run, Err("The archive couldn\u{2019}t be read.".into())),
+                        _ => return true,
+                    }
+                    false
+                });
+                if let Some(v) = self.look.view(run) {
+                    v.others.push((Role::Work, id));
+                }
+            }
+            Inner::Cloud { account, items } => {
+                let source = self.source(&account);
+                let Some(item) = items.into_iter().next() else { return };
+                self.work.slow(move |tx| {
+                    let path = dir.join(connect::safe_file_name(item.name.rsplit('/').next().unwrap_or(&item.name)));
+                    let got = source.open(&tx).and_then(|p| p.download(&item, &path, &cancel, &mut |_, _| {}));
+                    if !cancel.is_cancelled() {
+                        tx.send(move |app| app.look_came(run, got.map(|()| path).map_err(|e| e.to_string())));
+                    }
+                });
+            }
+        }
+    }
+
+    fn look_came(&mut self, run: u32, got: Result<PathBuf, String>) {
+        let Some(v) = self.look.view(run) else { return };
+        match got {
+            Ok(p) => {
+                v.file = Some(p);
+                self.show_file(run);
+            }
+            Err(e) => v.body = Body::Failed(e),
+        }
+    }
+
+    /// The archive has a password. It is only asked for when someone wants to see the file.
+    fn look_locked(&mut self, run: u32, file: &Path, wrong: bool) {
+        let knew = self.passwords.contains_key(file);
+        let Some(v) = self.look.view(run) else { return };
+        v.body = Body::Offer;
+        if v.of.far || knew {
+            self.ask_password(file, wrong, |app| app.look_anyway());
+        }
+        // The next press on "Show it" means it.
+        if let Some(v) = self.look.view(run) {
+            v.of.far = true;
+        }
+    }
+
+    /// The file is here: finds the best way to show it.
+    fn show_file(&mut self, run: u32) {
+        let Some(v) = self.look.view(run) else { return };
+        let Some(file) = v.file.clone() else { return };
+        let (kind, ext) = (v.of.kind, v.of.ext().to_ascii_lowercase());
+        let way = way(kind, &v.of.name);
+        if way == Way::Words && ext == b"log" {
+            v.follow = true;
+        }
+        match way {
+            _ if v.how != How::Auto && way != Way::Words => self.look_words(run, None),
+            Way::Picture => self.look_picture(run),
+            Way::Words => self.look_words(run, None),
+            Way::Archive => self.look_in_archive(run, file.clone()),
+            Way::Plain => v.body = Body::Plain,
+        }
+        if kind == Kind::Shortcut && ext == b"lnk" {
+            let id = self.ask(Role::Shell, Ask::Resolve(file), move |app, tell, _| {
+                if let (Tell::Done(o), Some(v)) = (tell, app.look.view(run)) {
+                    v.facts.extend(o.done.into_iter().map(|d| ("Leads to".to_string(), d.1.to_string_lossy().into_owned())));
+                }
+                false
+            });
+            self.look.view(run).into_iter().for_each(|v| v.others.push((Role::Shell, id)));
+        } else if matches!(kind, Kind::Image | Kind::Video | Kind::Audio | Kind::Pdf | Kind::Document | Kind::Sheet | Kind::Slides | Kind::App | Kind::Installer | Kind::System | Kind::Font) {
+            let id = self.ask(Role::Shell, Ask::Facts { path: file }, move |app, tell, _| {
+                if let (Tell::Facts(f), Some(v)) = (tell, app.look.view(run)) {
+                    v.facts = tidy(f);
+                }
+                false
+            });
+            self.look.view(run).into_iter().for_each(|v| v.others.push((Role::Shell, id)));
+        }
+    }
+
+    // Pictures
+
+    /// Asks for the picture at the size it has on screen.
+    fn look_picture(&mut self, run: u32) {
+        let (room, scale) = (self.look_room(), self.ui.c.scale);
+        let Some(v) = self.look.view(run) else { return };
+        v.ask_at = None;
+        let want = wanted(room, scale, v.zoom, v.page);
+        let Some(path) = v.file.clone().filter(|_| v.asked != want) else { return };
+        v.asked = want;
+        let old = v.picture.take();
+        let (w, h, page) = want;
+        if let Some(id) = old {
+            self.forget(Role::Shell, id);
+        }
+        let id = self.ask(Role::Shell, Ask::Look { path, w, h, page }, move |app, tell, blob| {
+            app.picture_came(run, want, tell, blob);
+            false
+        });
+        if let Some(v) = self.look.view(run) {
+            v.picture = Some(id);
+        }
+    }
+
+    fn picture_came(&mut self, run: u32, asked: (u32, u32, u32), tell: Tell, blob: Vec<u8>) {
+        let (dark, side) = (self.ui.t.dark, (9.0 * self.ui.c.scale) as usize);
+        let Some(v) = self.look.view(run) else { return };
+        v.picture = None;
+        match tell {
+            Tell::Picture { w, h, pages } if w > 0 && h > 0 && blob.len() == w as usize * h as usize * 4 => {
+                let mut px: Vec<u32> = blob.chunks_exact(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect();
+                drop(blob);
+                if matches!(v.of.kind, Kind::Image | Kind::Font) {
+                    on_squares(&mut px, w as usize, side.max(4), dark);
+                }
+                let solid = [0, w - 1, w * (h - 1), w * h - 1].iter().all(|&at| px[at as usize] >> 24 > 250);
+                v.pages = pages.max(1);
+                v.page = v.page.min(v.pages - 1);
+                // Less than there was room for means that this is all of it.
+                v.whole = w + 1 < asked.0 && h + 1 < asked.1;
+                v.body = Body::Picture(Art { img: Arc::new(Bitmap::new(w, h, px.into_boxed_slice())), solid });
+                if v.of.ext().eq_ignore_ascii_case(b"svg") {
+                    v.other = Some(How::Source);
+                }
+            }
+            // Nothing larger to be had, so the one that is there has to do.
+            _ if matches!(v.body, Body::Picture(_)) => {}
+            _ => {
+                v.other = Some(How::Hex);
+                v.body = Body::Plain;
+            }
+        }
+    }
+
+    /// Asks for a better picture when the one on screen doesn't suit its size any more, but not at
+    /// every step of a zoom or while the window is being resized.
+    pub fn better_picture(&mut self, v: &mut View, room: (f32, f32)) {
+        let (scale, now) = (self.ui.c.scale, self.ui.now);
+        let Some(a) = v.picture() else { return };
+        let want = wanted(room, scale, v.zoom, v.page);
+        let (w, h) = (a.img.w as f32, a.img.h as f32);
+        let k = (want.0 as f32 / w).min(want.1 as f32 / h);
+        let fits = (k - 1.0).abs() * w.max(h) < 2.0 || v.whole && k >= 1.0;
+        if want == v.asked || fits && want.2 == v.asked.2 {
+            v.ask_at = None;
+            return;
+        }
+        let at = *v.ask_at.get_or_insert(if want.2 != v.asked.2 { now } else { now + 0.14 });
+        if at <= now {
+            v.ask_at = None;
+            let run = v.run;
+            // The view is being drawn, and only comes back afterwards.
+            self.work.tx.send(move |app| app.look_picture(run));
+        }
+    }
+
+    // Text
+
+    /// Reads the file, or with `from` only what was added to it.
+    pub fn look_words(&mut self, run: u32, from: Option<u64>) {
+        let Some(v) = self.look.view(run) else { return };
+        let Some(path) = v.file.clone() else { return };
+        let ask = Ask::Read { path, name: v.of.name.clone(), how: v.how, from, end: v.follow };
+        let old = v.reading.take();
+        if let Some(id) = old {
+            self.forget(Role::Shell, id);
+        }
+        let id = self.ask(Role::Shell, ask, move |app, tell, blob| {
+            app.words_came(run, tell, blob, from.is_some());
+            false
+        });
+        if let Some(v) = self.look.view(run) {
+            v.reading = Some(id);
+        }
+    }
+
+    fn words_came(&mut self, run: u32, tell: Tell, blob: Vec<u8>, more: bool) {
+        let wrap = self.look.wrap;
+        let Some(v) = self.look.view(run) else { return };
+        v.reading = None;
+        let pictured = way(v.of.kind, &v.of.name) == Way::Picture;
+        let Tell::Read(r) = tell else {
+            if !more {
+                v.body = Body::Failed("Something went wrong while it was being read.".into());
+            }
+            return;
+        };
+        if !matches!(r.words, Words::Over | Words::Wrong(_)) {
+            (v.size, v.to) = (r.size, r.to);
+        }
+        match r.words {
+            Words::Text { lang, len } => {
+                let parts = unpack(blob.get(len..).unwrap_or_default());
+                let text = String::from_utf8(blob.get(..len).unwrap_or_default().to_vec()).unwrap_or_default();
+                match &mut v.body {
+                    Body::Text(s) if more => {
+                        v.stick = v.scroll.to >= v.scroll.max() - 2.0;
+                        s.add(&text, &parts);
+                    }
+                    _ => {
+                        let mut s = Source::new(text, parts, lang);
+                        if let Some(w) = wrap.filter(|_| s.lang.is_some()) {
+                            s.wrap = w;
+                        }
+                        v.other = if pictured { Some(How::Auto) } else { r.other };
+                        v.stick = v.follow;
+                        v.body = Body::Text(Box::new(s));
+                    }
+                }
+            }
+            Words::Page(b) => (v.body, v.other) = (Body::Page(Doc::new(b)), r.other),
+            Words::Table(t) => (v.body, v.other) = (Body::Table(Grid::new(t)), r.other),
+            // The log was started over.
+            Words::Over => self.look_words(run, None),
+            // Not text. Windows may know what it looks like.
+            Words::Nothing if v.asked == (0, 0, 0) && v.how == How::Auto => self.look_picture(run),
+            Words::Nothing => (v.body, v.other) = (Body::Plain, r.other),
+            Words::Wrong(_) if more => {}
+            Words::Wrong(e) => v.body = Body::Failed(e),
+        }
+    }
+
+    /// Shows it the other way: as it is written, or formatted.
+    pub fn look_other(&mut self, how: How) {
+        let Some(v) = &mut self.look.now else { return };
+        let picture = way(v.of.kind, &v.of.name) == Way::Picture;
+        (v.how, v.scroll) = (how, Scroll::default());
+        let run = v.run;
+        if picture && how == How::Auto {
+            v.asked = (0, 0, 0);
+            self.look_picture(run);
+        } else {
+            self.look_words(run, None);
+        }
+    }
+
+    /// Looks whether a file that is being followed has grown.
+    fn look_grown(&mut self, now: f64) {
+        let active = self.ui.window_active;
+        let Some(v) = self.look.now.as_mut().filter(|v| v.follow && v.check_at <= now && v.reading.is_none() && matches!(v.body, Body::Text(_))) else { return };
+        let Some(file) = v.file.clone() else { return };
+        v.check_at = now + if active { PULSE } else { PULSE * 3.0 };
+        let (run, size, to) = (v.run, v.size, v.to);
+        self.work.maybe(
+            move || list::stat(&file).ok().map(|m| m.size).filter(|s| *s != size),
+            move |app, _| app.look_words(run, Some(to)),
+        );
+    }
+
+    // Folders and archives
+
+    fn look_in_folder(&mut self, run: u32, dir: PathBuf) {
+        let Some(v) = self.look.view(run) else { return };
+        let (stop, index) = (v.cancel.clone(), self.index.open.clone());
+        let hidden = self.cfg.show_hidden;
+        let from = dir.clone();
+        self.work.run(
+            move || {
+                let mut l = list::read(&dir, &mut |_| !stop.is_cancelled()).map_err(|t| t.text().1.to_string())?;
+                if !hidden {
+                    let mut seen = Listing::of(dir.clone());
+                    for i in (0..l.len()).filter(|&i| !l.entries[i].is_hidden()) {
+                        seen.push_os(os(l.name_bytes(i)), meta(&l, i));
+                    }
+                    l = seen;
+                }
+                let bytes = l.entries.iter().filter(|e| !e.is_dir()).filter_map(|e| e.known_size()).sum();
+                let (files, dirs) = (l.entries.iter().filter(|e| !e.is_dir()).count(), l.entries.iter().filter(|e| e.is_dir()).count());
+                let mut out = Inside { count: l.len(), files: files as u64, dirs: dirs as u64, bytes: (dirs == 0).then_some(bytes), list: first(l) };
+                // The index knows what all of it adds up to.
+                if out.bytes.is_none() {
+                    let ix = index.get();
+                    out.bytes = ix.find(&dir).and_then(|id| ix.info(id)).map(|i| i.size).filter(|s| *s >= bytes);
+                }
+                Ok(out)
+            },
+            move |app, got: Result<Inside, String>| {
+                let Some(v) = app.look.view(run).filter(|v| v.of.disk() == Some(&from)) else { return };
+                match got {
+                    Ok(i) => {
+                        v.of.size = i.bytes;
+                        v.body = Body::List(i);
+                    }
+                    Err(e) => v.body = Body::Failed(e),
+                }
+            },
+        );
+    }
+
+    fn look_in_archive(&mut self, run: u32, file: PathBuf) {
+        let Some(v) = self.look.view(run) else { return };
+        if let Some(all) = self.archives.iter().find(|a| a.file == file).map(|a| a.entries.clone()) {
+            return v.body = Body::List(inside(remote::rows(&all, &file, ""), &all, ""));
+        }
+        let cancel = v.cancel.clone();
+        self.work.slow(move |tx| {
+            let stop = cancel.flag();
+            let got = archive::list(&file, None, &archive::Control { cancel: stop, progress: &|_, _, _| {} });
+            let got = got.map(|all| inside(remote::rows(&all, &file, ""), &all, "")).map_err(|e| e.to_string());
+            if !cancel.is_cancelled() {
+                tx.send(move |app| {
+                    let Some(v) = app.look.view(run) else { return };
+                    v.body = match got {
+                        Ok(i) => Body::List(i),
+                        Err(e) => Body::Failed(e),
+                    };
+                });
+            }
+        });
+    }
+
+    // Moving through it
+
+    /// Opens the large view for what is selected, or closes it.
+    pub fn toggle_look(&mut self) {
+        if self.look.open {
+            return self.look.open = false;
+        }
+        if self.here().place.is_page() || self.here().len() == 0 {
+            return;
+        }
+        let p = self.here_mut();
+        if p.cursor.is_none_or(|c| c >= p.len() || p.picked.count > 0 && !p.is_picked(c)) {
+            let first = p.chosen().first().copied().unwrap_or(0);
+            if p.picked.count == 0 {
+                p.pick_only(first);
+            }
+            p.cursor = Some(first);
+        }
+        (self.look.open, self.look.born, self.look.since) = (true, self.ui.now, 0.0);
+        if let Some(v) = &mut self.look.now {
+            (v.zoom, v.pan) = (1.0, (0.0, 0.0));
+        }
+    }
+
+    /// The items the large view goes through: those that are selected when there are several, and
+    /// otherwise all of them. Returns how many, and which one it is at.
+    pub fn look_place(&self) -> (usize, usize) {
+        let p = self.here();
+        let at = p.cursor.unwrap_or(0);
+        if p.picked.count > 1 && p.is_picked(at) {
+            let all = p.chosen();
+            return (all.len(), all.iter().position(|&c| c == at).unwrap_or(0));
+        }
+        (p.len(), at)
+    }
+
+    pub fn look_step(&mut self, by: i32) {
+        let (n, at) = self.look_place();
+        let to = (at as i64 + by as i64).clamp(0, n.max(1) as i64 - 1) as usize;
+        let p = self.here_mut();
+        if to == at || p.len() == 0 {
+            return;
+        }
+        if n < p.len() || p.picked.count > 1 {
+            p.cursor = p.chosen().get(to).copied();
+        } else {
+            p.pick_only(to);
+        }
+        p.reveal();
+    }
+
+    pub fn look_page(&mut self, by: i32) {
+        let Some(v) = &mut self.look.now else { return };
+        let to = (v.page as i64 + by as i64).clamp(0, v.pages.max(1) as i64 - 1) as u32;
+        if to != v.page {
+            (v.page, v.pan) = (to, (0.0, 0.0));
+        }
+    }
+
+    /// Follows what is added to a file, or stops doing that.
+    pub fn look_follow(&mut self) {
+        let Some(v) = &mut self.look.now else { return };
+        v.follow = !v.follow;
+        if v.follow {
+            (v.check_at, v.scroll.to) = (0.0, v.scroll.max());
+            if v.to < v.size {
+                // Only the beginning is here, and the end is what matters now.
+                let run = v.run;
+                self.look_words(run, None);
+            }
+        }
+    }
+}
+
+/// The size in pixels a picture should have, and its page.
+fn wanted(room: (f32, f32), scale: f32, zoom: f32, page: u32) -> (u32, u32, u32) {
+    let (w, h) = (room.0.max(16.0) * scale * zoom, room.1.max(16.0) * scale * zoom);
+    let k = (MOST_SIDE / w.max(h)).min(1.0);
+    ((w * k) as u32, (h * k) as u32, page)
+}
+
+fn meta(l: &Listing, i: usize) -> list::Meta {
+    let e = &l.entries[i];
+    list::Meta { size: e.size, modified: e.modified, created: e.created, attrs: e.attrs, dir: 0, link: e.link }
+}
+
+/// The first entries, with folders before files and in the usual order.
+fn first(l: Listing) -> Listing {
+    let mut order: Vec<usize> = (0..l.len()).collect();
+    let before = |a: &usize, b: &usize| l.entries[*b].is_dir().cmp(&l.entries[*a].is_dir()).then_with(|| natural(l.name_bytes(*a), l.name_bytes(*b)));
+    if order.len() > ROWS {
+        order.select_nth_unstable_by(ROWS, before);
+        order.truncate(ROWS);
+    }
+    order.sort_by(before);
+    let mut out = Listing::of(l.dirs.first().cloned().unwrap_or_default());
+    order.into_iter().for_each(|i| out.push_os(os(l.name_bytes(i)), meta(&l, i)));
+    out
+}
+
+/// A folder of an archive, and what all below it adds up to.
+fn inside(l: Listing, all: &[archive::Entry], inner: &str) -> Inside {
+    let below = |e: &&archive::Entry| inner.is_empty() || e.path.strip_prefix(inner).is_some_and(|r| r.starts_with('/'));
+    let (mut files, mut dirs, mut bytes) = (0, 0, 0);
+    for e in all.iter().filter(below) {
+        if e.is_dir { dirs += 1 } else { files += 1 }
+        bytes += e.size;
+    }
+    Inside { count: l.len(), files, dirs, bytes: Some(bytes), list: first(l) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::kind;
+
+    #[test]
+    fn each_file_is_shown_its_own_way() {
+        let of = |name: &str| way(kind::of(list::extension(name.as_bytes())), name);
+        for (name, want) in [
+            ("a.jpg", Way::Picture),
+            ("a.PDF", Way::Picture),
+            ("film.srt", Way::Words),
+            ("a.rs", Way::Words),
+            ("LICENSE", Way::Words),
+            ("a.docx", Way::Words),
+            ("a.xlsx", Way::Words),
+            ("a.zip", Way::Archive),
+            ("a.jar", Way::Archive),
+            ("a.apk", Way::Archive),
+            ("book.epub", Way::Archive),
+            ("setup.exe", Way::Plain),
+            ("a.lnk", Way::Plain),
+        ] {
+            assert_eq!(of(name), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn facts_are_put_into_words() {
+        let f = |list: &[(&str, &str)]| tidy(list.iter().map(|x| (x.0.to_string(), x.1.to_string())).collect());
+        let out = f(&[("Width", "4000 pixels"), ("Height", "3000 pixels"), ("Date taken", "1/2/2026 3:04 PM"), ("Camera maker", "Canon"), ("Camera", "Canon EOS R6")]);
+        let words: Vec<String> = out.iter().map(|x| format!("{}={}", x.0, x.1)).collect();
+        assert_eq!(words, ["Dimensions=4000 \u{d7} 3000", "Taken=1/2/2026 3:04 PM", "Camera=Canon EOS R6"]);
+        assert_eq!(f(&[("Camera maker", "Google"), ("Camera", "Pixel 9")])[0].1, "Google Pixel 9");
+        assert_eq!(f(&[("Length", "00:03:25")])[0].1, "3:25");
+        assert_eq!(f(&[("Length", "00:00:07")])[0].1, "0:07");
+        assert_eq!(f(&[("Length", "01:12:07")])[0].1, "1:12:07");
+    }
+
+    #[test]
+    fn pictures_are_asked_for_at_the_size_they_have() {
+        assert_eq!(wanted((800.0, 600.0), 1.25, 1.0, 2), (1000, 750, 2));
+        // Never more than there is a use for.
+        assert_eq!(wanted((800.0, 600.0), 2.0, 4.0, 0), (3200, 2400, 0));
+        assert_eq!(wanted((0.0, 0.0), 1.0, 1.0, 0), (16, 16, 0));
+    }
+
+    #[test]
+    fn a_long_folder_is_cut_after_sorting() {
+        let mut l = Listing::of("C:\\x".into());
+        for i in (0..1000).rev() {
+            l.push(&format!("file {i}.txt"), list::Meta { size: 1, ..Default::default() });
+        }
+        l.push("zoo", list::Meta { attrs: list::DIRECTORY, ..Default::default() });
+        let f = first(l);
+        assert_eq!(f.len(), ROWS);
+        assert_eq!((f.name(0), f.name(1), f.name(2)), ("zoo".into(), "file 0.txt".into(), "file 1.txt".into()));
+        assert_eq!(f.name(ROWS - 1), "file 398.txt");
+    }
+
+    #[test]
+    fn squares_only_show_through_what_is_clear() {
+        let mut px = vec![0u32, 0xff112233, 0, 0];
+        on_squares(&mut px, 2, 1, true);
+        assert_eq!(px, [0xff50535b, 0xff112233, 0xff5c5f68, 0xff50535b]);
+    }
+}
