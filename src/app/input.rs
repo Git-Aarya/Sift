@@ -112,10 +112,15 @@ impl App {
                 self.save_at = Some(self.ui.now + 0.8);
             }
             Grab::PreviewEdge => {
-                let w = self.ui.c.size().0;
-                self.cfg.preview_width = (w - x - 8.0).clamp(220.0, (w * 0.6).max(220.0));
+                let ((w, h), r) = (self.ui.c.size(), self.look.pane);
+                if self.cfg.preview_below {
+                    self.cfg.preview_height = (r.bottom() - y - 4.0).clamp(140.0, (h * 0.65).max(140.0));
+                } else {
+                    self.cfg.preview_width = (r.right() - x - 4.0).clamp(220.0, (w * 0.65).max(220.0));
+                }
                 self.save_at = Some(self.ui.now + 0.8);
             }
+            Grab::Look { at, pan } => self.look_drag(at, pan, x, y),
             Grab::PaneEdge => {
                 let t = &mut self.tabs[self.tab];
                 let (a, b) = (t.panes[0].area, t.panes[t.panes.len() - 1].area);
@@ -197,6 +202,7 @@ impl App {
             Bar::Menu(l) => self.menu_scroll(l),
             Bar::Dialog => self.dialog_scroll(),
             Bar::Palette => self.palette.as_mut().map(|p| (&mut p.scroll, p.area)),
+            Bar::Preview => self.look.now.as_mut().map(|v| (&mut v.scroll, v.area)),
             _ => None,
         }
     }
@@ -255,7 +261,9 @@ impl App {
         }
         match b {
             Mouse::Back | Mouse::Forward => {
-                if self.dialogs.is_empty() && self.palette.is_none() {
+                if self.look.open {
+                    self.look_step(if b == Mouse::Forward { 1 } else { -1 });
+                } else if self.dialogs.is_empty() && self.palette.is_none() {
                     self.go_back(b == Mouse::Forward);
                 }
                 return;
@@ -272,6 +280,10 @@ impl App {
             }
             // Typing still goes to the filter, but shortcuts are for the files now.
             self.on_rows = true;
+        }
+        // Text stays marked while a menu or a button does something with it.
+        if !matches!(id, Wid::Look(_) | Wid::Menu(..) | Wid::Solid | Wid::Bar(Bar::Preview)) {
+            self.look_unmark();
         }
         if b == Mouse::Right {
             match id {
@@ -331,6 +343,7 @@ impl App {
             }
             Wid::SideEdge => self.grab = Grab::SideEdge,
             Wid::PreviewEdge => self.grab = Grab::PreviewEdge,
+            Wid::Look(0) => self.look_press(x, y, clicks, m),
             Wid::PaneEdge => self.grab = Grab::PaneEdge,
             Wid::HeadEdge(side, c) => {
                 let p = &self.tabs[self.tab].panes[side as usize];
@@ -451,7 +464,7 @@ impl App {
                     return;
                 }
                 Grab::Carry => return self.drop_carried(),
-                Grab::Tab { moved: true, .. } | Grab::Marquee { .. } | Grab::Bar { .. } | Grab::SideEdge | Grab::PreviewEdge | Grab::PaneEdge | Grab::Column { .. } | Grab::Text(_) | Grab::Slide(_) | Grab::Order { .. } | Grab::Zoom => return,
+                Grab::Tab { moved: true, .. } | Grab::Marquee { .. } | Grab::Bar { .. } | Grab::SideEdge | Grab::PreviewEdge | Grab::PaneEdge | Grab::Column { .. } | Grab::Text(_) | Grab::Slide(_) | Grab::Order { .. } | Grab::Look { .. } | Grab::Zoom => return,
                 _ => {}
             }
         }
@@ -494,6 +507,7 @@ impl App {
     fn right_click(&mut self, id: Wid) {
         match id {
             Wid::PaletteRow(i) => self.palette_menu(i as usize),
+            Wid::Look(0) | Wid::LookRow(_) | Wid::Link(_) => self.look_menu(),
             Wid::Act(_) => self.form_menu(id),
             Wid::Do(c) if self.cfg.toolbar.iter().any(|t| t == c.id()) => {
                 let items = self.toolbar_items(Some(c));
@@ -632,6 +646,10 @@ impl App {
             Wid::DialogCancel => self.dismiss_dialog(),
             Wid::DialogOther => self.dialog_other(),
             Wid::Scrim if self.dialogs.last().is_some_and(|d| d.light) => self.dismiss_dialog(),
+            Wid::Scrim if self.dialogs.is_empty() => self.look.open = false,
+            Wid::Look(n) => self.look_click(n),
+            Wid::LookRow(i) => self.look_row(i as usize),
+            Wid::Link(i) => self.look_link(i),
             Wid::ToastAction(i) => self.toast_action(i),
             Wid::ToastClose(i) => self.close_toast(i),
             Wid::JobStop(i) => self.stop_job(i),
@@ -645,6 +663,9 @@ impl App {
         self.ui.mouse = Some((x, y));
         if self.menu.is_some() {
             return self.menu_wheel(dy * 60.0);
+        }
+        if self.dialogs.is_empty() && self.palette.is_none() && (self.look.open || self.look.pane.contains(x, y)) {
+            return self.look_wheel(x, y, dy, m);
         }
         if m.ctrl && self.dialogs.is_empty() && self.palette.is_none() {
             return self.run(if dy < 0.0 { Cmd::Bigger } else { Cmd::Smaller });
@@ -689,6 +710,17 @@ impl App {
         if k.code == 0x1b && self.grab == Grab::Carry {
             self.drop_grab();
             return true;
+        }
+        if self.look.open && self.dialogs.is_empty() {
+            return self.look_key(k);
+        }
+        // Text that was marked in the preview is what someone wants to copy.
+        if k.code == 0x43 && k.ctrl && !k.alt && !k.shift && self.dialogs.is_empty() && self.look_copy(false) {
+            return true;
+        }
+        // In the middle of a name that is typed to jump to it, a space is part of the name.
+        if k == Key::new(0x20) && self.focus == Focus::Files && self.jumping() {
+            return false;
         }
         let files = self.for_files(k);
         self.on_rows |= files;
@@ -951,7 +983,7 @@ impl App {
             }
             return;
         }
-        if ch == ' ' || !self.dialogs.is_empty() {
+        if ch == ' ' && !self.jumping() || !self.dialogs.is_empty() || self.look.open {
             return;
         }
         match self.here().place {
@@ -984,6 +1016,11 @@ impl App {
             }
             Typing::Jump => self.jump_to(ch),
         }
+    }
+
+    /// Whether someone is typing a name to jump to it.
+    fn jumping(&self) -> bool {
+        self.cfg.typing == Typing::Jump && !self.jump.0.is_empty() && self.ui.now - self.jump.1 < 0.9
     }
 
     /// Moves to the next name that starts with what was typed in quick succession.

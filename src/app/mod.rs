@@ -6,6 +6,7 @@ pub mod arrange;
 pub mod chrome;
 pub mod desktop;
 pub mod dialog;
+pub mod doc;
 pub mod dragging;
 pub mod files;
 pub mod flow;
@@ -15,6 +16,7 @@ pub mod input;
 pub mod jobs;
 pub mod keys;
 pub mod load;
+pub mod look;
 pub mod looks;
 pub mod menu;
 pub mod ops;
@@ -27,10 +29,13 @@ pub mod run;
 pub mod search;
 pub mod settings;
 pub mod side;
+pub mod source;
 pub mod space;
+pub mod table;
 pub mod thumbs;
 pub mod tools;
 pub mod undo;
+pub mod viewer;
 pub mod work;
 pub mod world;
 
@@ -129,6 +134,8 @@ pub enum Grab {
     Slide(u16),
     /// A row of a list that is put in order.
     Order { list: u16, row: usize },
+    /// Marks text in what is looked at, or moves a picture. From where, and where the picture was.
+    Look { at: (f32, f32), pan: (f32, f32) },
     Zoom,
 }
 
@@ -227,6 +234,8 @@ pub struct App {
     opened: FxMap<String, Vec<PathBuf>>,
     pub index: search::Indexer,
     pub home: home::Home,
+    /// What the preview shows.
+    pub look: look::Look,
     /// Buttons of the toolbar that the window is too narrow for.
     overflow: Vec<crate::cmd::Cmd>,
     /// What this PC can convert with, once somebody asked.
@@ -314,6 +323,7 @@ impl App {
             opened: FxMap::default(),
             index,
             home: Default::default(),
+            look: Default::default(),
             overflow: Vec::new(),
             tools: None,
             acts: Vec::new(),
@@ -472,6 +482,7 @@ impl App {
             self.work.run(|| remote::clean_up(false), |_, ()| {});
         }
         self.drag_tick();
+        self.look_tick(now);
         if self.close_when_done && self.jobs.is_empty() && self.dialogs.is_empty() {
             self.close_when_done = false;
             self.acts.push(Act::Close);
@@ -544,7 +555,7 @@ impl App {
     /// When something is due next, on the app's own clock.
     pub fn next_due(&self) -> Option<f64> {
         let panes = self.tabs.iter().flat_map(|t| &t.panes).filter_map(|p| p.stale);
-        panes.chain(self.ui.wake).chain(self.save_at).chain(self.rest_at).chain(self.index.next).min_by(f64::total_cmp)
+        panes.chain(self.ui.wake).chain(self.save_at).chain(self.rest_at).chain(self.index.next).chain(self.look.next_due()).min_by(f64::total_cmp)
     }
 
     /// Describes one frame. `scale` is the monitor's.
@@ -597,6 +608,7 @@ impl App {
         if left < 8.0 {
             all.cut_left(8.0 - left);
         }
+        let preview = self.preview_room(&mut all);
         // A page keeps its controls apart from those of a dialog above it, and has no focus then.
         let below = !self.dialogs.is_empty();
         let focus = self.ui.focus;
@@ -610,8 +622,12 @@ impl App {
             std::mem::swap(&mut self.form, &mut self.page_form);
             self.ui.focus = focus;
         }
+        if let Some((seen, card)) = preview {
+            self.draw_preview(seen, card);
+        }
         self.draw_path_hints();
         self.draw_drop();
+        self.draw_quick();
         self.draw_cards();
         self.draw_dialogs();
         self.draw_palette();

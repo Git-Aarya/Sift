@@ -235,7 +235,12 @@ impl App {
             Cmd::Quit => self.acts.push(Act::Quit),
             Cmd::Search => self.open_palette(),
             Cmd::CopyTo | Cmd::MoveTo => self.send_to(c == Cmd::MoveTo),
-            Cmd::BulkRename | Cmd::Shelve | Cmd::Tidy | Cmd::QuickLook | Cmd::TogglePreview => {
+            Cmd::QuickLook => self.toggle_look(),
+            Cmd::TogglePreview => {
+                self.cfg.preview = !self.cfg.preview;
+                self.changed();
+            }
+            Cmd::BulkRename | Cmd::Shelve | Cmd::Tidy => {
                 self.toast(c.icon(), format!("\u{201c}{}\u{201d} isn't ready yet", c.title().trim_end_matches('\u{2026}')));
             }
         }
