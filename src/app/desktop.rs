@@ -244,22 +244,14 @@ impl App {
 
     /// Another window changed the settings.
     pub fn read_settings(&mut self) {
-        // Changes of its own that aren't written yet win, and get written in a moment.
-        if self.save_at.is_some() || self.gone {
-            return;
+        let new = if self.gone { None } else { super::lock(&self.store).again(&self.cfg) };
+        if let Some(new) = new {
+            self.take_settings(new);
         }
-        let mut new = Config::load(&Config::file());
-        new.tabs.clone_from(&self.cfg.tabs);
-        new.active_tab = self.cfg.active_tab;
-        new.window = self.cfg.window.clone();
-        if self.keeper.on_duty() && new.put_away != self.cfg.put_away {
-            // Only this window adds to it, so the other one has written down an older one.
-            new.put_away.clone_from(&self.cfg.put_away);
-            self.changed();
-        }
-        if new == self.cfg {
-            return;
-        }
+    }
+
+    /// Puts settings to use that were changed somewhere else.
+    pub(super) fn take_settings(&mut self, new: Config) {
         // Where people went and what they opened changes all the time and redraws nothing.
         let old = std::mem::replace(&mut self.cfg, new);
         if old.tidy != self.cfg.tidy {
@@ -284,7 +276,42 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::super::stage::Stage;
+    use super::super::{lock, Store};
     use super::*;
+
+    #[test]
+    fn settings_of_two_windows() {
+        let (mut a, mut b) = (Stage::new("window-one", &["x"]), Stage::new("window-two", &["x"]));
+        let file = b.1.join("home").join("settings.json");
+        for s in [&mut a, &mut b] {
+            s.0.use_store(Store::open(file.clone()).0, None);
+        }
+        b.0.cfg.notes.insert("k".into(), "v".into());
+        b.0.cfg.show_hidden = true;
+        let sent = b.0.cfg.clone();
+        let done = lock(&b.0.store).save(&sent, 1);
+        // Something else is changed while that is on its way to the disk.
+        b.0.cfg.zoom = 1.25;
+        b.0.saved(done, Some(sent));
+        assert!(b.0.acts.contains(&Act::Saved) && b.0.cfg.zoom == 1.25);
+        a.0.cfg.accent = "#ff0000".into();
+        a.0.read_settings();
+        assert_eq!((a.0.cfg.notes.len(), a.0.cfg.show_hidden, a.0.cfg.zoom, &*a.0.cfg.accent), (1, true, 1.0, "#ff0000"));
+        let done = lock(&a.0.store).save(&a.0.cfg, 1);
+        a.0.saved(done, None);
+        let sent = b.0.cfg.clone();
+        let done = lock(&b.0.store).save(&sent, 2);
+        b.0.cfg.notes.insert("later".into(), "w".into());
+        b.0.saved(done, Some(sent));
+        assert_eq!((b.0.cfg.notes.len(), b.0.cfg.zoom, &*b.0.cfg.accent), (2, 1.25, "#ff0000"));
+        // What can't be written is said once and tried again.
+        for _ in 0..2 {
+            b.0.saved(Err(std::io::Error::from_raw_os_error(5)), None);
+        }
+        assert_eq!(b.0.toasts.iter().filter(|t| t.text().starts_with("Your settings can")).count(), 1);
+        assert!(b.0.save_at.is_some());
+    }
 
     #[test]
     fn keys_go_to_windows_and_back() {
