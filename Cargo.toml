@@ -82,6 +82,7 @@ features = [
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_RestartManager",
     "Win32_System_Search",
     "Win32_System_SystemInformation",
@@ -125,6 +126,7 @@ serde_json.workspace = true
 share.workspace = true
 syntax.workspace = true
 windows.workspace = true
+windows-core.workspace = true
 
 # Quick local builds: optimised enough to feel right, incremental so rebuilds are short.
 [profile.dev]

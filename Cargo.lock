@@ -231,6 +231,7 @@ dependencies = [
  "share",
  "syntax",
  "windows",
+ "windows-core",
 ]
 
 [[package]]
