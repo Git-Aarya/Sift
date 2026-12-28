@@ -490,7 +490,12 @@ impl Ui {
         let f = self.f.small;
         let (sw, sh) = self.c.size();
         let pad = 9.0;
-        let lines: Vec<&str> = tip.lines().collect();
+        let mut lines: Vec<&str> = Vec::new();
+        for l in tip.lines() {
+            // Long paths go on in the next line.
+            let cut = self.c.wrap(l, f, (sw - 30.0).clamp(80.0, 420.0), 4);
+            lines.extend(cut.into_iter().map(|(a, b)| l[a..b].trim_end()));
+        }
         let lh = 17.0;
         let w = lines.iter().map(|l| self.c.measure(l, f)).fold(0.0, f32::max).min(420.0) + pad * 2.0;
         let h = lh * lines.len() as f32 + 9.0;
