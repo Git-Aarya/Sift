@@ -146,13 +146,33 @@ fn pdfs() {
     let pages = to(&all, "png");
     assert_eq!(pages.len(), 3);
     assert_eq!(pages[1].file_name().unwrap(), "all - page 02.png");
-    let parts = quiet(|c| split(&all, &d.0, c)).unwrap();
-    assert_eq!(parts.len(), 3);
+    let names = |v: &[PathBuf]| v.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+    let parts = quiet(|c| split(&all, &d.0, &Parts::Every(1), c)).unwrap();
+    assert_eq!(names(&parts), ["all - page 01.pdf", "all - page 02.pdf", "all - page 03.pdf"]);
     assert_eq!(look(&parts[2], 500, 500, 0).unwrap().w, l.w);
+    let parts = quiet(|c| split(&all, &d.0, &Parts::Every(2), c)).unwrap();
+    assert_eq!(names(&parts), ["all - pages 01-02.pdf", "all - page 03 (2).pdf"]);
+    assert_eq!(parts.iter().map(|p| look(p, 50, 50, 0).unwrap().pages).collect::<Vec<_>>(), [2, 1]);
+    let parts = quiet(|c| split(&all, &d.0, &Parts::Only(vec![2, 0, 1]), c)).unwrap();
+    assert_eq!(names(&parts), ["all - pages 3, 1-2.pdf"]);
+    let turned = look(&parts[0], 500, 500, 0).unwrap();
+    assert_eq!((turned.w, turned.h, turned.pages), (l.w, l.h, 3), "in the order that was asked for");
+    assert!(quiet(|c| split(&all, &d.0, &Parts::Only(vec![3]), c)).is_err());
     let gif = d.0.join("all.gif");
     quiet(|c| combine(&[a, pages[2].clone()], Combine::Gif { frame_ms: 100 }, &gif, &Options::default(), c)).unwrap();
     let bytes = fs::read(&gif).unwrap();
     assert!(bytes.windows(11).any(|w| w == b"NETSCAPE2.0"), "repeats");
+}
+
+#[test]
+fn pages_in_words() {
+    let list = |s| page_list(s, 12);
+    assert_eq!(list("1-3, 7; 11-"), Some(vec![0, 1, 2, 6, 10, 11]));
+    assert_eq!(list("-2,2"), Some(vec![0, 1, 1]));
+    assert_eq!(list("3-1"), Some(vec![2, 1, 0]));
+    assert_eq!((list(""), list("0"), list("13"), list("1-13"), list("a")), (None, None, None, None, None));
+    assert_eq!(page_names(&[0, 1, 2, 6], 1), "pages 1-3, 7");
+    assert_eq!(page_names(&(0..60).step_by(2).collect::<Vec<_>>(), 1), "30 pages");
 }
 
 /// A Word document made by hand.

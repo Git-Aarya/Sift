@@ -393,22 +393,76 @@ pub fn combine(sources: &[PathBuf], into: Combine, dest: &Path, options: &Option
     Ok(())
 }
 
-/// Writes each page of a PDF to a file of its own.
-pub fn split(source: &Path, dest_dir: &Path, c: &Control) -> Result<Vec<PathBuf>> {
+/// How to take a PDF apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Parts {
+    /// Files with this many pages each.
+    Every(usize),
+    /// One file with only these pages, counted from zero.
+    Only(Vec<usize>),
+}
+
+/// Reads "1-3, 7, 10-" as pages counted from zero. None when it says nothing, or names a page that
+/// isn't there.
+pub fn page_list(text: &str, count: usize) -> Option<Vec<usize>> {
+    let mut out = Vec::new();
+    for part in text.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
+        let one = |s: &str| s.trim().parse::<usize>().ok().filter(|n| (1..=count).contains(n));
+        match part.split_once(['-', '\u{2013}']) {
+            None => out.push(one(part)? - 1),
+            Some((a, b)) => {
+                let a = if a.trim().is_empty() { 1 } else { one(a)? };
+                let b = if b.trim().is_empty() { count } else { one(b)? };
+                if a <= b { out.extend(a - 1..b) } else { out.extend((b - 1..a).rev()) }
+            }
+        }
+        if out.len() > 100_000 {
+            return None;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Pages the way people write them: "2", or "1-3, 7".
+fn page_names(pages: &[usize], digits: usize) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &p in pages {
+        match runs.last_mut() {
+            Some(r) if r.1 + 1 == p => r.1 = p,
+            _ => runs.push((p, p)),
+        }
+    }
+    let name = |&(a, b): &(usize, usize)| if a == b { format!("{:0digits$}", a + 1) } else { format!("{:0digits$}-{:0digits$}", a + 1, b + 1) };
+    let text = runs.iter().map(name).collect::<Vec<_>>().join(", ");
+    match pages.len() {
+        1 => format!("page {text}"),
+        _ if text.len() > 40 => format!("{} pages", pages.len()),
+        _ => format!("pages {text}"),
+    }
+}
+
+/// Writes pages of a PDF to files of their own.
+pub fn split(source: &Path, dest_dir: &Path, parts: &Parts, c: &Control) -> Result<Vec<PathBuf>> {
     let bytes = fs::read(source)?;
     let stem = source.file_stem().and_then(|s| s.to_str()).ok_or_else(bad)?;
     let temp = Temp::new(dest_dir)?;
     let doc = pdf::Reader::open(&bytes)?;
     let count = doc.pages().len();
+    let all: Vec<usize> = (0..count).collect();
+    let (files, digits): (Vec<&[usize]>, usize) = match parts {
+        Parts::Every(n) => (all.chunks((*n).max(1)).collect(), count.to_string().len().max(2)),
+        Parts::Only(v) if !v.is_empty() && v.iter().all(|&p| p < count) => (vec![v], 1),
+        Parts::Only(_) => return Err(Error::Unsupported),
+    };
     let mut made = Vec::new();
-    for i in 0..count {
+    for (i, pages) in files.iter().enumerate() {
         c.check()?;
         let out = temp.0.join(format!("{i}"));
         let mut w = pdf::Writer::new(&out)?;
-        w.append_pages(&doc, &[i])?;
+        w.append_pages(&doc, pages)?;
         w.finish()?;
-        made.push(publish(&out, dest_dir, &format!("{stem} - {}", page_note(i, count)), "pdf")?);
-        (c.progress)((i + 1) as f32 / count as f32);
+        made.push(publish(&out, dest_dir, &format!("{stem} - {}", page_names(pages, digits)), "pdf")?);
+        (c.progress)((i + 1) as f32 / files.len() as f32);
     }
     Ok(made)
 }
