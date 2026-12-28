@@ -777,7 +777,6 @@ impl App {
 
     pub fn side_items(&self, i: usize) -> Vec<Item> {
         let Some(row) = self.side.rows.get(i) else { return Vec::new() };
-        let section = row.section;
         let mut out = Vec::new();
         if let What::Go(p) = &row.what {
             let (a, b, c) = (p.clone(), p.clone(), p.clone());
@@ -801,10 +800,9 @@ impl App {
         if let What::Workspace(w) = row.what {
             out.push(Item::new("Open", glyph::OPEN, move |app| app.open_workspace(w)));
         }
-        if row.own.is_some() || matches!(row.what, What::Go(Place::Tag(_))) {
-            out.push(Item::new("Rename\u{2026}", glyph::RENAME, move |app| app.name_row(i)).keys("F2").line());
+        if let Some(rename) = self.row_rename(i) {
+            out.push(Item::new("Rename\u{2026}", glyph::RENAME, rename).keys("F2").line());
         }
-        let name = row.title.clone();
         match (&row.what, row.section, row.own) {
             (What::Go(Place::Cloud { account, .. }), ..) => out.extend(self.account_items(account)),
             (_, "pinned", Some(n)) => {
@@ -815,11 +813,19 @@ impl App {
                     }));
                 }
             }
-            (_, "smart" | "workspaces", Some(_)) => out.push(Item { danger: true, ..Item::new("Remove", glyph::DELETE, move |app| {
-                app.cfg.workspaces.retain(|w| section != "workspaces" || w.name != name);
-                app.cfg.searches.retain(|s| section != "smart" || s.name != name);
-                app.changed();
-            }) }),
+            (_, "smart" | "workspaces", Some(n)) => {
+                let search = (row.section == "smart").then(|| self.cfg.searches.get(n).cloned()).flatten();
+                let space = (row.section == "workspaces").then(|| self.cfg.workspaces.get(n).cloned()).flatten();
+                out.push(Item { danger: true, ..Item::new("Remove", glyph::DELETE, move |app| {
+                    if let Some(i) = app.cfg.searches.iter().position(|s| Some(s) == search.as_ref()) {
+                        app.cfg.searches.remove(i);
+                    }
+                    if let Some(i) = app.cfg.workspaces.iter().position(|w| Some(w) == space.as_ref()) {
+                        app.cfg.workspaces.remove(i);
+                    }
+                    app.changed();
+                }) });
+            }
             (What::Go(Place::Tag(_)), ..) => out.push(self.item(Cmd::TagNames)),
             _ => {}
         }
@@ -915,6 +921,34 @@ impl super::side::Row {
 mod tests {
     use super::*;
 
+    #[test]
+    fn remove_one_saved_search() {
+        let mut s = super::super::stage::Stage::new("remove-one-search", &[]);
+        s.0.cfg.sections = vec!["smart".into()];
+        s.0.cfg.searches = ["a", "b"].map(|t| crate::config::SavedSearch { name: "Files".into(), text: t.into(), within: None }).into();
+        s.0.changed();
+        s.frame();
+        let i = s.0.side.rows.iter().position(|r| r.own == Some(1)).unwrap();
+        let remove = s.0.side_items(i).into_iter().find(|i| i.label == "Remove").unwrap().run.unwrap();
+        s.0.cfg.searches.swap(0, 1);
+        remove(&mut s.0);
+        assert_eq!(s.0.cfg.searches.iter().map(|s| &*s.text).collect::<Vec<_>>(), ["a"]);
+    }
+    #[test]
+    fn rename_after_sidebar_shift() {
+        let mut s = super::super::stage::Stage::new("rename-shift", &["one/file", "two/file"]);
+        s.0.cfg.sections = vec!["pinned".into()];
+        s.0.cfg.pins = ["one", "two"].map(|n| Pin { name: n.into(), path: s.1.join(n) }).into();
+        s.0.changed();
+        s.frame();
+        let i = s.0.side.rows.iter().position(|r| r.own == Some(1)).unwrap();
+        let rename = s.0.side_items(i).into_iter().find(|i| i.label.starts_with("Rename")).unwrap().run.unwrap();
+        s.0.cfg.pins.swap(0, 1);
+        s.0.changed();
+        s.frame();
+        rename(&mut s.0);
+        assert_eq!(s.0.form.text("text"), "two");
+    }
     #[test]
     fn folders_that_go_on() {
         for typed in ["c:\\us", "C:/Users", "users", "US", "\\us"] {
