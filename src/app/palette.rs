@@ -1459,6 +1459,7 @@ pub fn needs_files(c: Cmd) -> bool {
             | Extract
             | ExtractTo
             | Convert
+            | Shrink
             | ToPdf
             | SplitPdf
             | ToGif

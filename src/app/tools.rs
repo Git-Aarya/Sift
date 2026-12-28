@@ -36,6 +36,13 @@ fn packed_all(o: &Outcome) -> bool {
     o.failed.is_empty() && !o.stopped && o.skipped == 0
 }
 
+/// What a smaller copy of something with these ways to go would be: the same again, or else what
+/// people send each other.
+fn smaller(all: &[convert::Target]) -> Option<usize> {
+    let find = |f: &dyn Fn(&convert::Target) -> bool| all.iter().position(f);
+    find(&|t| t.again).or_else(|| find(&|t| t.ext == "jpg")).or_else(|| find(&|t| t.ext == "mp4"))
+}
+
 /// Never replaces something that got the name in the meantime.
 fn save_picture(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -284,15 +291,24 @@ impl App {
         convert::targets(&ends(&files).iter().map(String::as_str).collect::<Vec<_>>(), t)
     }
 
-    pub fn convert(&mut self) {
+    /// Whether what is selected can get a smaller copy, which only pictures and videos can.
+    pub fn can_shrink(&self, all: &[convert::Target]) -> bool {
+        let p = self.here();
+        let chosen = p.chosen();
+        let is = |kind: Kind| chosen.iter().all(|&c| p.entry(c).kind == kind);
+        (is(Kind::Image) || is(Kind::Video)) && smaller(all).is_some()
+    }
+
+    /// Asks what the selection should become. With `small` that is a smaller copy at first.
+    pub fn convert(&mut self, small: bool) {
         let files = self.chosen_on_disk();
         if files.is_empty() {
             return self.toast(glyph::CONVERT, "Select some files first");
         }
-        self.with_tools(move |app, t| app.convert_dialog(files, &t));
+        self.with_tools(move |app, t| app.convert_dialog(files, &t, small));
     }
 
-    fn convert_dialog(&mut self, files: Vec<PathBuf>, tools: &convert::Tools) {
+    fn convert_dialog(&mut self, files: Vec<PathBuf>, tools: &convert::Tools, small: bool) {
         let exts = ends(&files);
         let all = convert::targets(&exts.iter().map(String::as_str).collect::<Vec<_>>(), tools);
         if all.is_empty() {
@@ -313,12 +329,20 @@ impl App {
             strip: bool,
             more: bool,
         }
+        let small = smaller(&all).filter(|_| small);
         let first = all.iter().filter(|t| t.common).count().max(6).min(all.len());
-        let say = Rc::new(RefCell::new(Say { pick: 0, quality: 1, side: 0, strip: false, more: all.len() <= first + 2 }));
+        let pick = small.or_else(|| all.iter().position(|t| !t.again)).unwrap_or(0);
+        let side = if small.is_some() { SIDES.iter().position(|s| s.0 == "1920").unwrap_or(0) } else { 0 };
+        let say = Rc::new(RefCell::new(Say { pick, quality: 1, side, strip: false, more: all.len() <= first + 2 || pick >= first }));
         let pictures = exts.iter().all(|e| kind::of(e.as_bytes()) == Kind::Image);
         let all: Rc<[convert::Target]> = all.into();
         let (s, list) = (say.clone(), all.clone());
-        let d = Dialog::new(format!("Convert {}", things(&files)), glyph::CONVERT, move |app| {
+        let title = match (small, files.len()) {
+            (None, _) => format!("Convert {}", things(&files)),
+            (_, 1) => format!("Smaller copy of {}", things(&files)),
+            _ => format!("Smaller copies of {}", things(&files)),
+        };
+        let d = Dialog::new(title, glyph::CONVERT, move |app| {
             let now = s.borrow().clone();
             let shown = if now.more { list.len() } else { first };
             let mut names: Vec<String> = list[..shown].iter().map(|t| t.ext.to_uppercase()).collect();
@@ -337,6 +361,7 @@ impl App {
             let to = &list[now.pick];
             let c = app.ui.t.text3;
             let about = match to.with {
+                _ if to.again => format!("{} again, but smaller", to.label),
                 Some(w) => format!("{}, made with {w}", to.label),
                 None => to.label.to_string(),
             };
@@ -348,7 +373,7 @@ impl App {
                 let t = s.clone();
                 app.f_choice("Quality", "", &["Smaller file", "Balanced", "Best"], now.quality, move |_, i| t.borrow_mut().quality = i);
             }
-            if picture && to.ext != "svg" && to.ext != "ico" {
+            if picture && to.ext != "svg" && to.ext != "ico" || kind::of(to.ext.as_bytes()) == Kind::Video {
                 let t = s.clone();
                 app.f_choice("Longest side", "", &SIDES.map(|s| s.0), now.side, move |_, i| t.borrow_mut().side = i);
             }
@@ -364,7 +389,7 @@ impl App {
             app.ui.small("The original stays as it is.", r, c);
         })
         .wide(520.0)
-        .ok("Convert", move |app| {
+        .ok(if small.is_some() { "Create" } else { "Convert" }, move |app| {
             let now = say.borrow().clone();
             app.convert_to(files.clone(), all[now.pick].ext, now.quality as u8, SIDES[now.side].1, now.strip);
         });
@@ -380,10 +405,26 @@ impl App {
         if from.is_empty() {
             return;
         }
-        let what = format!("converting {} to {}", things(&from), ext.to_uppercase());
+        let again = from.iter().all(|f| convert::is_already(f, ext));
+        let what = if again { format!("making a smaller copy of {}", things(&from)) } else { format!("converting {} to {}", things(&from), ext.to_uppercase()) };
         self.start(capital(&what), glyph::CONVERT, Ask::Convert { from, ext: ext.into(), to: None, quality, max_side, strip }, move |app, o| {
             app.made(&what, "Some files couldn't be converted", &o);
+            if again && !strip && !o.done.is_empty() {
+                app.say_smaller(o.done);
+            }
         });
+    }
+
+    /// Tells how much room copies take up compared to what they are of.
+    fn say_smaller(&mut self, made: Vec<(PathBuf, PathBuf)>) {
+        let size = |p: &PathBuf| std::fs::metadata(p).map_or(0, |m| m.len());
+        self.work.run(
+            move || (made.iter().map(|m| size(&m.0)).sum::<u64>(), made.iter().map(|m| size(&m.1)).sum::<u64>()),
+            |app, (old, new)| {
+                let text = if new < old { format!("{} instead of {}", fmt::size(new), fmt::size(old)) } else { "This is as small as it gets".into() };
+                app.toast(glyph::CHECK, text);
+            },
+        );
     }
 
     /// One PDF or animation out of several files, in the order they are listed.
@@ -396,7 +437,10 @@ impl App {
         const SPEEDS: [(&str, u32); 4] = [("Slow", 1000), ("Normal", 500), ("Fast", 200), ("Film", 80)];
         let speed = Rc::new(RefCell::new(1usize));
         let s = speed.clone();
-        let list = from.iter().take(6).map(|p| name_of(p)).collect::<Vec<_>>().join(", ") + if from.len() > 6 { "\u{2026}" } else { "" };
+        let order = match &from[..] {
+            [first, .., last] if from.len() > 4 => format!("All {} in the order they are listed, from \u{201c}{}\u{201d} to \u{201c}{}\u{201d}.", from.len(), name_of(first), name_of(last)),
+            few => format!("In the order they are listed: {}", few.iter().map(|p| name_of(p)).collect::<Vec<_>>().join(", ")),
+        };
         let d = Dialog::new(if gif { "Make an animated GIF" } else { "Combine into one PDF" }, if gif { glyph::PICTURE } else { glyph::DOCUMENT }, move |app| {
             app.f_field("Name", "name", "");
             if gif {
@@ -404,7 +448,7 @@ impl App {
                 app.f_choice("Speed", "", &SPEEDS.map(|s| s.0), *s.borrow(), move |_, i| *t.borrow_mut() = i);
             }
             app.f_gap(4.0);
-            app.f_note(&format!("In the order they are listed: {list}"));
+            app.f_note(&order);
         })
         .field("name", if gif { "Animation" } else { "Combined" })
         .ready(|app| fileops::name_problem(app.said("name").trim()).is_none())
@@ -427,11 +471,16 @@ impl App {
         if files.is_empty() {
             return self.toast(glyph::ROTATE, "Select some pictures first");
         }
-        let dirs: Vec<PathBuf> = files.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
-        let title = format!("Rotating {}", things(&files));
-        self.start(title, glyph::ROTATE, Ask::Rotate { files, turns: if left { 3 } else { 1 } }, move |app, o| {
+        let turns = if left { 3 } else { 1 };
+        self.start(format!("Rotating {}", things(&files)), glyph::ROTATE, Ask::Rotate { files, turns }, move |app, o| {
             app.say_failures("Some pictures couldn't be rotated", &o);
-            app.touch(&dirs);
+            let files: Vec<PathBuf> = o.done.into_iter().map(|d| d.1).collect();
+            if !files.is_empty() {
+                let (what, change) = (things(&files), Change::Turned(files, turns));
+                app.touch(&change.dirs());
+                app.toast_with(glyph::ROTATE, format!("Rotated {what}"), "Undo", App::undo);
+                app.did(format!("rotating {what}"), change);
+            }
         });
     }
 
@@ -800,6 +849,136 @@ mod tests {
             s.settle();
             assert!(matches!(&s.0.here().state, super::super::pane::State::Failed { text, .. } if text.contains("damaged")), "{ext}");
         }
+    }
+
+    #[test]
+    fn working_inside_a_zip() {
+        let mut s = Stage::new("inside-zip", &["Work\\a.txt", "Work\\b.txt", "Work\\deep\\c.txt", "new.txt", "Set\\1.txt", "Set\\2.txt"]);
+        let zip = s.1.join("Work.zip");
+        s.0.pack(vec![s.1.join("Work")], zip.clone(), 2, None, false);
+        s.settle();
+        s.0.go(Place::Archive { file: zip.clone(), inner: "Work".into() });
+        s.settle();
+        assert_eq!(shown(&s), ["deep", "a.txt", "b.txt"]);
+        // Another name, typed into the list as in any other folder.
+        s.0.here_mut().pick_only(1);
+        s.0.run(Cmd::Rename);
+        "first".chars().for_each(|c| s.0.typed(c));
+        s.0.finish_rename(true);
+        assert_eq!(shown(&s)[1], "*first.txt", "it shows at once");
+        s.settle();
+        assert_eq!(shown(&s), ["deep", "b.txt", "*first.txt"]);
+        // Adding selects what is new, and that can be undone. So can the name.
+        s.0.add_to_zip(zip.clone(), "Work".into(), vec![s.1.join("new.txt"), s.1.join("Set")]);
+        s.settle();
+        assert_eq!(shown(&s), ["deep", "*Set", "b.txt", "first.txt", "*new.txt"]);
+        s.0.undo();
+        s.settle();
+        assert_eq!(shown(&s), ["deep", "b.txt", "first.txt"]);
+        s.0.undo();
+        s.settle();
+        assert_eq!(shown(&s), ["deep", "*a.txt", "b.txt"]);
+        s.0.redo();
+        s.settle();
+        assert_eq!(shown(&s), ["deep", "b.txt", "*first.txt"]);
+        // Many names at once.
+        s.0.here_mut().pick_all();
+        s.0.run(Cmd::BulkRename);
+        s.settle();
+        s.write(super::super::renaming::FIND, "t");
+        s.write(super::super::renaming::WITH, "_");
+        s.settle();
+        s.0.accept_dialog();
+        s.settle();
+        assert_eq!(shown(&s), ["deep", "b.txt", "*firs_.txt"]);
+        // A name that is taken stays as it was.
+        s.0.here_mut().pick_only(1);
+        s.0.run(Cmd::Rename);
+        "firs_".chars().for_each(|c| s.0.typed(c));
+        assert!(s.0.rename.as_ref().unwrap().problem.is_some());
+        s.0.finish_rename(true);
+        s.settle();
+        assert_eq!(shown(&s)[1], "*b.txt");
+        // A list that shows a folder goes on doing that when it gets another name.
+        s.0.go(Place::Archive { file: zip.clone(), inner: "Work/deep".into() });
+        s.settle();
+        s.0.rename_inside(zip.clone(), "", vec![("Work".into(), "Play".into())]);
+        s.settle();
+        assert_eq!(shown(&s), ["c.txt"]);
+        s.0.go(Place::Archive { file: zip.clone(), inner: "Play".into() });
+        s.settle();
+        s.0.run(Cmd::NewFolder);
+        s.settle();
+        s.0.accept_dialog();
+        s.settle();
+        assert_eq!(shown(&s), ["deep", "*New folder", "b.txt", "firs_.txt"]);
+        // Deleting is for good, so it is asked first.
+        s.0.here_mut().pick_only(0);
+        s.0.run(Cmd::Delete);
+        s.settle();
+        assert_eq!(shown(&s).len(), 4);
+        s.0.accept_dialog();
+        s.settle();
+        assert_eq!(shown(&s), ["New folder", "b.txt", "firs_.txt"]);
+        s.0.extract(vec![zip.clone()], None);
+        s.settle();
+        assert_eq!(std::fs::read_to_string(s.1.join("Play\\firs_.txt")).unwrap(), "Work\\a.txt");
+        // Other archives can only be read.
+        s.0.go(Place::Folder(s.1.clone()));
+        s.settle();
+        s.0.pack(vec![s.1.join("Set")], s.1.join("Set.7z"), 2, None, false);
+        s.settle();
+        s.0.go(Place::Archive { file: s.1.join("Set.7z"), inner: "Set".into() });
+        s.settle();
+        s.0.here_mut().pick_all();
+        for cmd in [Cmd::Delete, Cmd::Rename, Cmd::NewFolder] {
+            s.0.toasts.clear();
+            s.0.run(cmd);
+            s.settle();
+            assert!(s.0.dialogs.is_empty() && s.0.rename.is_none() && shown(&s) == ["*1.txt", "*2.txt"], "{cmd:?}");
+            assert_eq!(s.0.toasts.len(), 1, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn smaller_copies_and_turning() {
+        let mut s = Stage::new("smaller", &["Notes.txt"]);
+        let file = s.1.join("a photo.png");
+        let px: Vec<u32> = (0..300 * 200).map(|i| if i % 300 < 150 { 0xffff_0000 } else { 0xff00_00ff }).collect();
+        std::fs::write(&file, crate::sys::png::encode(300, 200, &px).unwrap()).unwrap();
+        s.0.reload(s.0.here().id);
+        s.settle();
+        assert_eq!(shown(&s), ["a photo.png", "Notes.txt"]);
+        s.0.here_mut().pick_only(0);
+        s.0.run(Cmd::Shrink);
+        s.until(|a| !a.dialogs.is_empty());
+        assert!(s.0.dialogs[0].title.starts_with("Smaller copy of"));
+        s.0.close_dialog();
+        s.0.convert_to(vec![file.clone()], "png", 1, Some(1280), false);
+        s.until(|a| a.jobs.is_empty() && a.toasts.iter().any(|t| t.text().contains("as small as it gets")));
+        s.until(|a| a.here().len() == 3);
+        assert_eq!(shown(&s), ["*a photo - copy.png", "a photo.png", "Notes.txt"]);
+        // Together with others, one that is right already is left alone.
+        s.0.convert_to(vec![file.clone(), s.1.join("Notes.txt")], "png", 1, None, false);
+        s.settle();
+        assert_eq!(s.0.here().len(), 3);
+        // Turning and back.
+        let size = |p: &Path| convert::look(p, 999, 999, 0).map(|l| (l.w, l.h)).unwrap();
+        for n in [1, 2] {
+            s.0.here_mut().pick_only(1);
+            s.0.run(Cmd::RotateRight);
+            s.until(|a| a.undo.len() == 1 + n);
+            s.settle();
+        }
+        assert_eq!(size(&file), (300, 200));
+        s.0.undo();
+        s.until(|a| a.redo.len() == 1);
+        s.settle();
+        assert_eq!(size(&file), (200, 300));
+        s.0.undo();
+        s.until(|a| a.redo.len() == 2);
+        assert_eq!(size(&file), (300, 200));
+        assert!(!s.0.toasts.iter().any(|t| t.text().contains("left alone")));
     }
 
     #[test]

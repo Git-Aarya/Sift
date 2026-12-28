@@ -550,6 +550,9 @@ impl App {
             out.push(self.item(Cmd::MoveTo));
         }
         out.push(self.item(Cmd::CopyTo));
+        if matches!(p.place, Place::Archive { .. }) {
+            out.push(self.item(Cmd::Extract));
+        }
         if one && e.is_dir() && disk {
             // On a folder, this means into it.
             let to = p.path(first);
@@ -560,6 +563,9 @@ impl App {
             out.push(Item::sub("Copy as", glyph::LINK, self.copy_as_items()));
             out.push(self.item(if one { Cmd::Rename } else { Cmd::BulkRename }).line());
             out.push(self.item(Cmd::Duplicate));
+        }
+        if !disk && p.caps.rename {
+            out.push(self.item(if one { Cmd::Rename } else { Cmd::BulkRename }).line());
         }
         if disk || p.caps.delete {
             out.push(Item { danger: true, ..self.item(Cmd::Delete) });
@@ -613,12 +619,15 @@ impl App {
         }
         let common = all.iter().any(|t| t.common);
         let mut items: Vec<Item> = Vec::new();
-        for t in all.iter().filter(|t| t.common || !common).take(10) {
+        for t in all.iter().filter(|t| !t.again && (t.common || !common)).take(10) {
             let ext = t.ext;
             items.push(Item::plain(ext.to_uppercase(), move |app| app.convert_now(ext)).keys(t.label));
         }
         let files = self.here().picked.count;
         let kinds = self.here().chosen().iter().map(|&c| self.here().entry(c).kind).collect::<Vec<_>>();
+        if self.can_shrink(&all) {
+            items.push(self.item(Cmd::Shrink).line());
+        }
         if files > 1 {
             let pages = kinds.iter().all(|k| matches!(k, Kind::Image | Kind::Pdf));
             if pages {

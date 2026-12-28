@@ -106,6 +106,7 @@ commands! {
     Extract, "Extract here", g::ZIP, "Ctrl+E", "unzip unpack";
     ExtractTo, "Extract to\u{2026}", g::ZIP, "", "unzip unpack";
     Convert, "Convert to\u{2026}", g::CONVERT, "Ctrl+Shift+E", "change type format export pdf png mp3 jpg";
+    Shrink, "Smaller copy\u{2026}", g::PICTURE, "", "resize shrink compress picture photo video size email remove location camera";
     ToPdf, "Combine into one PDF", g::DOCUMENT, "", "merge join";
     SplitPdf, "Split PDF\u{2026}", g::CUT, "", "pages separate extract take apart";
     ToGif, "Make an animated GIF", g::PICTURE, "", "images frames";
