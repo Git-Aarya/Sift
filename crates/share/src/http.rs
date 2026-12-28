@@ -300,9 +300,11 @@ fn decode(value: &str) -> Option<String> {
     }
     String::from_utf8(buf).ok()
 }
-/// Other systems allow a few characters in names that Windows doesn't.
+/// Other systems allow a few characters in names that Windows doesn't. Marks that turn the
+/// direction of writing around can make a program look like a picture, so they go.
 fn clean(name: &str) -> String {
     name.chars()
+        .filter(|c| !matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         .map(|c| if r#"<>:"|?*"#.contains(c) { '_' } else { c })
         .collect()
 }

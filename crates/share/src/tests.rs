@@ -235,8 +235,13 @@ fn upload() {
             "Content-Length: 18446744073709551615\r\n\r\n"
         ))
         .starts_with(b"HTTP/1.1 507"));
-    for (name, data) in [("夏.txt", "one"), ("夏 (2).txt", "two"), ("9_41_ok_.txt", "odd")] {
-        let upload = if data == "odd" { "upload/9:41%3Fok%2A.txt" } else { upload };
+    for (name, data) in [("夏.txt", "one"), ("夏 (2).txt", "two"), ("9_41_ok_.txt", "odd"), ("atxt.exe", "rtl")] {
+        let upload = match data {
+            "odd" => "upload/9:41%3Fok%2A.txt",
+            // It would be shown as "aexe.txt".
+            "rtl" => "upload/a%E2%80%AEtxt.exe",
+            _ => upload,
+        };
         let req = srv.req(
             "PUT",
             upload,
@@ -260,7 +265,7 @@ fn upload() {
     assert!(rx
         .try_iter()
         .any(|e| matches!(e,Event::Failed{name,why} if name=="broken" && why.starts_with("The other device"))));
-    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 5);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 6);
 }
 #[test]
 fn expiry() {
