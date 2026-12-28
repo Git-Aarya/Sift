@@ -70,6 +70,22 @@ impl App {
         }
     }
 
+    /// Everything on the shelf in one ZIP, in the open folder or else beside the first of them.
+    pub fn zip_shelf(&mut self) {
+        let from = self.cfg.shelf.clone();
+        let here = match &self.here().place {
+            Place::Folder(d) => Some(d.clone()),
+            _ => None,
+        };
+        match here.or_else(|| from.first()?.parent().map(PathBuf::from)) {
+            Some(dir) if !from.is_empty() => {
+                let stem = if let [one] = &from[..] { one.file_stem().map(|s| s.to_string_lossy().into_owned()) } else { None };
+                self.pack(from, dir.join(format!("{}.zip", stem.unwrap_or_else(|| "Shelf".into()))), 2, None, false);
+            }
+            _ => self.toast(glyph::SHELF, "There is nothing on the shelf"),
+        }
+    }
+
     fn pack(&mut self, from: Vec<PathBuf>, to: PathBuf, level: u8, password: Option<String>, erase: bool) {
         let what = format!("compressing {}", things(&from));
         let since = fileops::now();

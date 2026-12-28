@@ -537,8 +537,8 @@ impl App {
     }
 
     /// The same for files that don't have to be on screen.
-    pub fn move_files(&mut self, files: Vec<PathBuf>) {
-        self.send(None, files, true);
+    pub fn send_files(&mut self, files: Vec<PathBuf>, moving: bool) {
+        self.send(None, files, moving);
     }
 
     fn send(&mut self, inner: Option<Inner>, files: Vec<PathBuf>, moving: bool) {

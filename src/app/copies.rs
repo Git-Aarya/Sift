@@ -146,7 +146,7 @@ impl App {
             |app, found| {
                 app.told_copies.extend(found.iter().cloned());
                 let text = format!("{} {} in a temporary folder", super::ops::capital(&things(&found)), if found.len() == 1 { "was saved" } else { "were saved" });
-                app.toast_with(glyph::SAVE, text, "Move\u{2026}", move |app| app.move_files(found.clone()));
+                app.toast_with(glyph::SAVE, text, "Move\u{2026}", move |app| app.send_files(found.clone(), true));
             },
         );
     }
