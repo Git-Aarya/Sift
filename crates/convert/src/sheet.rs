@@ -47,7 +47,7 @@ pub fn read(src: &Path, c: &Control) -> Result<Vec<(String, Table)>> {
     let mut cells = 0;
     for (name, path) in sheets {
         c.check()?;
-        let Some(xml) = z.text(&path) else { continue };
+        let xml = z.text(&path).ok_or_else(bad)?;
         let t = rows(&xml, &shared, &dates, old_dates, &mut cells, c)?;
         if t.iter().flatten().any(|v| !v.is_empty()) {
             out.push((name, t));
@@ -152,7 +152,7 @@ fn date_styles(xml: &str) -> Vec<Shown> {
 
 /// A day count from Excel as a date everyone can read.
 fn date(v: f64, how: Shown, old: bool) -> Option<String> {
-    let v = if old { v + 1462.0 } else { v };
+    let v = if old && how != Shown::Time { v + 1462.0 } else { v };
     if !(0.0..2_958_466.0).contains(&v) {
         return None;
     }
@@ -207,7 +207,7 @@ fn rows(xml: &str, shared: &[String], dates: &[Shown], old: bool, cells: &mut us
             Part::Open(t) if t.name == "c" => {
                 let row = out.last_mut().ok_or_else(bad)?;
                 col = match t.attr("r") {
-                    Some(r) => r.bytes().take_while(u8::is_ascii_uppercase).fold(0usize, |n, b| n.saturating_mul(26) + (b - b'A' + 1) as usize).saturating_sub(1),
+                    Some(r) => r.bytes().take_while(u8::is_ascii_uppercase).fold(0usize, |n, b| n.saturating_mul(26).saturating_add((b - b'A' + 1) as usize)).saturating_sub(1),
                     None => row.len(),
                 };
                 if col >= 16384 {
@@ -222,7 +222,8 @@ fn rows(xml: &str, shared: &[String], dates: &[Shown], old: bool, cells: &mut us
             Part::Text(s) if reading => value.push_str(&decode(s)),
             Part::Close("c") => {
                 let text = match kind.as_str() {
-                    "s" => value.trim().parse::<usize>().ok().and_then(|i| shared.get(i)).cloned().unwrap_or_default(),
+                    "s" if value.trim().is_empty() => String::new(),
+                    "s" => value.trim().parse::<usize>().ok().and_then(|i| shared.get(i)).cloned().ok_or_else(bad)?,
                     "b" => if value == "1" { "TRUE" } else { "FALSE" }.into(),
                     "str" | "inlineStr" | "e" | "d" => std::mem::take(&mut value),
                     _ => {
@@ -329,7 +330,10 @@ pub fn workbook(t: &Table, c: &Control) -> Result<Vec<u8>> {
                 xml.push_str(&format!("<c r=\"{at}\" s=\"2\"><v>{d}</v></c>"));
             } else {
                 // Excel refuses the whole file over a control character or a cell that is too long.
-                let v: String = v.chars().filter(|c| *c >= ' ' || matches!(c, '\n' | '\t')).take(32_000).collect();
+                let v: String = v.chars().filter(|c| *c >= ' ' || matches!(c, '\n' | '\t')).collect();
+                if v.encode_utf16().count() > 32_767 {
+                    return Err(Error::Other("A cell has more text than Excel allows.".into()));
+                }
                 xml.push_str(&format!("<c r=\"{at}\" t=\"inlineStr\"{}><is><t xml:space=\"preserve\">{}</t></is></c>", if head { " s=\"1\"" } else { "" }, encode(&v)));
             }
         }
@@ -356,6 +360,20 @@ pub fn workbook(t: &Table, c: &Control) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_in_1904_workbooks() {
+        assert_eq!(date(0.5, Shown::Time, true).unwrap(), "12:00:00");
+        assert_eq!(date(1.5, Shown::Time, true).unwrap(), "36:00:00");
+        assert_eq!(date(0.5, Shown::Both, true).unwrap(), "1904-01-01 12:00:00");
+    }
+
+    #[test]
+    fn invalid_column() {
+        let xml = r#"<row><c r="ZZZZZZZZZZZZZZZZZZ1"><v>1</v></c></row>"#;
+        let c = Control { cancel: &std::sync::atomic::AtomicBool::new(false), progress: &|_| {} };
+        assert!(rows(xml, &[], &[], false, &mut 0, &c).is_err());
+    }
 
     #[test]
     fn numbers_and_dates() {

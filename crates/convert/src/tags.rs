@@ -189,7 +189,7 @@ impl<'a> Iterator for Parts<'a> {
 /// The files inside a ZIP that is held in memory.
 pub struct Zip<'a> {
     b: &'a [u8],
-    files: HashMap<String, (u16, usize, usize, usize)>,
+    files: HashMap<String, (u16, usize, usize, usize, u32)>,
 }
 
 /// No part of a document is reasonably larger than this.
@@ -212,28 +212,31 @@ impl<'a> Zip<'a> {
             let text = String::from_utf8_lossy(b.get(at + 46..at + 46 + name).ok_or_else(bad)?).into_owned();
             let start = local + 30 + n2(local + 26)? as usize + n2(local + 28)? as usize;
             if flags & 1 == 0 {
-                files.insert(text, (method, start, packed, size));
+                files.insert(text, (method, start, packed, size, n4(at + 16)? as u32));
             }
             at += 46 + name + extra + note;
         }
         Ok(Self { b, files })
     }
     pub fn read(&self, name: &str) -> Option<Vec<u8>> {
-        let &(method, start, packed, size) = self.files.get(name)?;
+        let &(method, start, packed, size, expected) = self.files.get(name)?;
         let raw = self.b.get(start..start.checked_add(packed)?)?;
         if size > MOST {
             return None;
         }
-        match method {
-            0 => Some(raw.to_vec()),
+        let data = match method {
+            0 if packed == size => raw.to_vec(),
             8 => {
                 let mut v = Vec::with_capacity(size.min(16 << 20));
-                // The size in the list can be a lie, so never go beyond it.
-                flate2::read::DeflateDecoder::new(raw).take(size as u64).read_to_end(&mut v).ok()?;
-                Some(v)
+                // One extra byte tells us if the size in the list was too small.
+                flate2::read::DeflateDecoder::new(raw).take(size as u64 + 1).read_to_end(&mut v).ok()?;
+                v
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        let mut crc = flate2::Crc::new();
+        crc.update(&data);
+        (data.len() == size && crc.sum() == expected).then_some(data)
     }
     pub fn text(&self, name: &str) -> Option<String> {
         self.read(name).map(|v| String::from_utf8_lossy(&v).trim_start_matches('\u{feff}').to_string())
