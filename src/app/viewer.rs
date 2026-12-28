@@ -76,8 +76,10 @@ fn facts(v: &View) -> Vec<(String, String)> {
         At::Nothing => {}
         _ => {
             put("Kind", if of.dir { "Folder".into() } else { kind::type_name(of.kind, of.ext()).to_string() });
-            if let Body::List(i) = &v.body {
-                put("Holds", holds(i.files, i.dirs));
+            match (&v.body, of.here) {
+                (Body::List(i), _) => put("Holds", holds(i.files, i.dirs)),
+                (_, Some((files, dirs))) => put("Holds", holds(files, dirs)),
+                _ => {}
             }
             put("Size", of.size.map(fmt::size).unwrap_or_default());
         }
@@ -197,7 +199,9 @@ impl App {
         }
         let r = self.look.pane;
         let r = if r.is_empty() { Rect::new(0.0, 0.0, self.cfg.preview_width, self.ui.c.size().1 - 130.0) } else { r };
-        ((r.w - 26.0).max(40.0), ((r.h - SMALL_HEAD) * if self.cfg.preview_below { 1.0 } else { 0.62 } - 26.0).max(40.0))
+        // What is known about it takes the rest: at its right, or below.
+        let (w, h) = if self.cfg.preview_below { (0.6, 1.0) } else { (1.0, 0.62) };
+        ((r.w * w - 26.0).max(40.0), ((r.h - SMALL_HEAD) * h - 26.0).max(40.0))
     }
 
     /// The preview pane.
@@ -215,7 +219,7 @@ impl App {
         let b = head.cut_right(28.0).center(26.0, 26.0);
         ui.icon_button(Wid::Look(HIDE), b, glyph::CLOSE, 9.5, "Close the preview pane", true, false);
         let b = head.cut_right(28.0).center(26.0, 26.0);
-        let can = self.look.now.as_ref().is_some_and(|v| !v.of.here && !matches!(v.of.at, At::Nothing));
+        let can = self.look.now.as_ref().is_some_and(|v| v.of.here.is_none() && !matches!(v.of.at, At::Nothing));
         ui.icon_button(Wid::Look(EXPAND), b, glyph::FULLSCREEN, 12.0, "Quick look", can, false);
         head.cut_left(12.0);
         head.cut_right(6.0);
@@ -363,7 +367,8 @@ impl App {
             Body::Plain | Body::Offer => self.draw_plain(v, r, large),
             Body::Failed(why) => {
                 let why = why.clone();
-                super::files::notice(&mut self.ui, r, glyph::WARNING, "It can\u{2019}t be shown", &why, &[]);
+                let bytes = [(Wid::Look(BYTES), "Look at its bytes", Button::Plain)];
+                super::files::notice(&mut self.ui, r, glyph::WARNING, "It can\u{2019}t be shown", &why, if v.is_here() { &bytes } else { &[] });
             }
             Body::Picture(_) => self.draw_picture(v, r, large),
             Body::Text(s) => {
@@ -415,8 +420,7 @@ impl App {
         let title = ui.f.title;
         y += ui.para(&v.of.name, Rect::new(x, y, w, 80.0), title, 23.0, 3, Align::Center, c1);
         let say = match (&v.of.at, v.of.here) {
-            (At::Nothing, _) => "Select a file to see what is in it",
-            (_, true) => "Select a file to see what is in it",
+            (At::Nothing, _) | (_, Some(_)) => "Select a file to see what is in it",
             _ if matches!(v.body, Body::Offer) => "This file isn\u{2019}t on this PC. Showing it downloads it.",
             _ => "",
         };
@@ -951,15 +955,12 @@ impl App {
             let (ch, tip) = other_way(h);
             items.push(Item::new(tip, ch, |app| app.look_click(OTHER)));
         }
-        if !matches!(v.of.at, At::Nothing | At::Many { .. }) && !v.of.here {
+        if !matches!(v.of.at, At::Nothing | At::Many { .. }) && v.of.here.is_none() {
             items.push(Item::new("Open", glyph::OPEN, |app| app.look_click(OPEN)).line());
         }
         let below = self.cfg.preview_below;
         if !self.look.open {
-            items.push(Item::new(if below { "Move the preview to the right" } else { "Move the preview below the files" }, if below { glyph::PANEL_RIGHT } else { glyph::DOWN }, move |app| {
-                app.cfg.preview_below = !below;
-                app.changed();
-            }));
+            items.push(Item::new(if below { "Move the preview to the right" } else { "Move the preview below the files" }, if below { glyph::PANEL_RIGHT } else { glyph::DOWN }, move |app| app.set(|c| c.preview_below = !below)));
         }
         if !items.is_empty() {
             self.menu_at_mouse(items);

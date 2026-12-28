@@ -73,8 +73,9 @@ pub struct Subject {
     pub at: At,
     /// Only in the cloud, so reading it would download it.
     far: bool,
-    /// The open folder itself, because nothing in it is selected.
-    pub here: bool,
+    /// The open folder itself, because nothing in it is selected. Then how many files and folders
+    /// are in it.
+    pub here: Option<(u64, u64)>,
 }
 
 #[derive(Clone)]
@@ -273,6 +274,11 @@ impl Look {
 }
 
 impl View {
+    /// Whether it can be read right now, even if only byte by byte.
+    pub fn is_here(&self) -> bool {
+        self.file.is_some()
+    }
+
     fn new(run: u32, of: Subject, now: f64) -> Self {
         Self {
             run,
@@ -352,7 +358,7 @@ impl App {
         if p.picked.count > 1 {
             return hash_of(&(2u8, p.id, p.list.len(), p.picked.iter().fold(0u64, |h, i| h.rotate_left(7) ^ (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))));
         }
-        hash_of(&(3u8, p.id, p.place.to_text(), p.list.len()))
+        hash_of(&(3u8, p.id, p.place.to_text(), p.list.len(), p.list.entries.iter().all(|e| e.known_size().is_some())))
     }
 
     fn subject(&self) -> Subject {
@@ -384,10 +390,10 @@ impl App {
                 from,
                 at,
                 far: e.attrs & CLOUD_ONLY != 0,
-                here: false,
+                here: None,
             };
         }
-        let none = Subject { key: 0, stamp: 0, name: String::new(), kind: Kind::Folder, dir: true, size: None, modified: 0, created: 0, from: String::new(), at: At::Nothing, far: false, here: false };
+        let none = Subject { key: 0, stamp: 0, name: String::new(), kind: Kind::Folder, dir: true, size: None, modified: 0, created: 0, from: String::new(), at: At::Nothing, far: false, here: None };
         if p.picked.count > 1 {
             let (mut files, mut dirs, mut size) = (0, 0, 0);
             for i in p.picked.iter().filter(|&i| i < p.list.len()) {
@@ -398,7 +404,10 @@ impl App {
             return Subject { key: 2, stamp: self.look_key_now(), name: fmt::plural(files + dirs, "item", "items"), size: Some(size), at: At::Many { files, dirs }, dir: false, kind: Kind::Other, ..none };
         }
         let at = p.place.folder().map_or(At::Nothing, |f| At::Disk(f.to_path_buf()));
-        Subject { key: hash_of(&p.place.to_text()), stamp: p.list.len() as u64, name: self.names().title(&p.place), at, here: true, ..none }
+        let dirs = p.list.entries.iter().filter(|e| e.is_dir()).count();
+        // What all of it adds up to is only known when nothing in it is still being measured.
+        let size = p.list.entries.iter().try_fold(0, |n, e| e.known_size().map(|s| n + s)).filter(|_| !p.list.is_empty());
+        Subject { key: hash_of(&p.place.to_text()), stamp: hash_of(&(p.list.len(), size)), name: self.names().title(&p.place), size, at, here: Some(((p.list.len() - dirs) as u64, dirs as u64)), ..none }
     }
 
     /// Keeps what is shown in step with what is selected. Runs before every frame.
@@ -488,7 +497,7 @@ impl App {
         let Some(v) = self.look.view(run) else { return };
         match v.of.at.clone() {
             At::Nothing | At::Many { .. } => v.body = Body::Plain,
-            At::Disk(_) if v.of.here => v.body = Body::Plain,
+            At::Disk(_) if v.of.here.is_some() => v.body = Body::Plain,
             At::Disk(p) if v.of.dir => self.look_in_folder(run, p),
             At::Disk(_) if v.of.far && !force => v.body = Body::Offer,
             At::Disk(p) => {
@@ -672,7 +681,7 @@ impl App {
             Tell::Picture { w, h, pages } if w > 0 && h > 0 && blob.len() == w as usize * h as usize * 4 => {
                 let mut px: Vec<u32> = blob.chunks_exact(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect();
                 drop(blob);
-                if matches!(v.of.kind, Kind::Image | Kind::Font) {
+                if v.of.kind == Kind::Image {
                     on_squares(&mut px, w as usize, side.max(4), dark);
                 }
                 let solid = [0, w - 1, w * (h - 1), w * h - 1].iter().all(|&at| px[at as usize] >> 24 > 250);
