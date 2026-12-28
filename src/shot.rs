@@ -8,9 +8,11 @@ use gfx::Screen;
 
 use crate::app::input::{Mods, Mouse};
 use crate::app::place::Place;
-use crate::app::App;
+use crate::app::{Act, App};
 use crate::cmd::{Cmd, Key};
 use crate::config::Config;
+use crate::sys::data::Data;
+use crate::sys::drag::Held;
 use crate::sys::png;
 
 struct Stage {
@@ -91,21 +93,58 @@ impl Stage {
                     self.frame();
                 }
             }
+            // Keys count once things are on their way, as people press them. "hold-" doesn't let go.
             "drag" => {
+                let right = word.contains("right-");
+                let b = if right { Mouse::Right } else { Mouse::Left };
+                let held = Held { ctrl: m.ctrl, shift: m.shift, alt: word.contains("alt-"), right };
                 app.mouse_move(at.0, at.1);
-                self.app.mouse_down(Mouse::Left, at.0, at.1, 1, m);
+                self.app.mouse_down(b, at.0, at.1, 1, Mods::default());
                 self.frame();
+                // Where a window would now hand over to Windows, this carries on by itself.
+                let mut files: Option<Vec<PathBuf>> = None;
                 for w in points.windows(2) {
                     for i in 1..=8 {
                         let t = i as f32 / 8.0;
-                        self.app.mouse_move(w[0].0 + (w[1].0 - w[0].0) * t, w[0].1 + (w[1].1 - w[0].1) * t);
+                        let (x, y) = (w[0].0 + (w[1].0 - w[0].0) * t, w[0].1 + (w[1].1 - w[0].1) * t);
+                        if let Some(f) = &files {
+                            self.app.drag_over(f, x, y, held);
+                        } else {
+                            self.app.mouse_move(x, y);
+                        }
+                        if let Some(i) = self.app.acts.iter().position(|a| matches!(a, Act::Drag(..))) {
+                            if let Act::Drag(f, _) = self.app.acts.remove(i) {
+                                files = Some(f);
+                                self.app.giving = true;
+                            }
+                        }
                         self.frame();
                     }
                 }
                 if !word.contains("hold-") {
                     let (x, y) = *points.last().unwrap_or(&at);
-                    self.app.mouse_up(Mouse::Left, x, y, m);
+                    match files {
+                        Some(paths) => {
+                            self.app.drag_dropped(Data::Files { paths, cut: false }, x, y, held);
+                            self.app.giving = false;
+                        }
+                        None => self.app.mouse_up(b, x, y, Mods::default()),
+                    }
                 }
+            }
+            // Files from another program: "drop 400,300 C:\\a.txt|C:\\b.txt", and "over-drop" to stay.
+            "drop" => {
+                let held = Held { ctrl: m.ctrl, shift: m.shift, alt: word.contains("alt-"), right: false };
+                let paths: Vec<PathBuf> = rest.split_once(' ').map(|(_, p)| p.split('|').map(PathBuf::from).collect()).unwrap_or_default();
+                app.drag_over(&paths, at.0, at.1, held);
+                self.frame();
+                if !word.contains("over-") {
+                    self.app.drag_dropped(Data::Files { paths, cut: false }, at.0, at.1, held);
+                }
+            }
+            // Puts something on the clipboard of this run, which is not the real one.
+            "clip" => {
+                app.set_clip(Data::Text(rest.replace("\\n", "\n")));
             }
             "wheel" => {
                 let n = rest.split_whitespace().nth(1).and_then(|n| n.parse().ok()).unwrap_or(1.0);
@@ -127,6 +166,8 @@ impl Stage {
             "say" => {
                 let p = app.here();
                 println!("{} | {} rows, {} picked | tabs {} | focus {:?} | acts {:?}", p.place.to_text(), p.len(), p.picked.count, app.tabs.len(), app.focus, app.acts);
+                let toasts: Vec<&str> = app.toasts.iter().map(|t| t.text()).collect();
+                println!("  undo {:?} | jobs {} | dialog {:?} | said {toasts:?} | asked {:?}", app.undo_label(), app.jobs.len(), app.dialogs.last().map(|d| &d.title), app.asked);
             }
             "names" => {
                 let p = app.here();
