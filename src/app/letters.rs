@@ -48,6 +48,7 @@ fn pressable(id: Wid) -> bool {
             | RowCheck(..)
             | Look(0)
             | Note(_, 0)
+            | Shelf(20_001 | 20_002)
     )
 }
 

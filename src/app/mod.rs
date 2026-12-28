@@ -32,6 +32,7 @@ pub mod remote;
 pub mod run;
 pub mod search;
 pub mod settings;
+pub mod shelf;
 pub mod side;
 pub mod source;
 pub mod space;
@@ -138,6 +139,8 @@ pub enum Grab {
     /// Things out of an archive or account, which are in `App::carried`.
     Carry,
     Marquee { side: u8, from: (f32, f32), keep: Vec<usize> },
+    /// A file on the shelf, or all of it.
+    Shelf { n: u16, at: (f32, f32) },
     Bar { bar: crate::ui::wid::Bar, grab: f32 },
     SideEdge,
     PreviewEdge,
@@ -241,6 +244,7 @@ pub struct App {
     pub undo: Vec<Past>,
     pub redo: Vec<Past>,
     pub notes: notes::Notes,
+    pub shelf: shelf::Shelf,
     /// Open connections to accounts, and what their folders looked like.
     clouds: FxMap<String, Arc<dyn Provider>>,
     seen: Vec<(String, Vec<Item>, Caps)>,
@@ -339,6 +343,7 @@ impl App {
             clip_seen: 0,
             undo: Vec::new(),
             notes: Default::default(),
+            shelf: Default::default(),
             redo: Vec::new(),
             clouds: FxMap::default(),
             seen: Vec::new(),
@@ -369,6 +374,7 @@ impl App {
         app.first_pins();
         app.restyle();
         app.look_around();
+        app.look_at_shelf();
         app
     }
 
@@ -569,6 +575,7 @@ impl App {
         self.first_pins();
         self.restyle();
         self.look_around();
+        self.look_at_shelf();
         self.index.next = Some(now + 5.0);
     }
 
@@ -639,6 +646,7 @@ impl App {
         if left < 8.0 {
             all.cut_left(8.0 - left);
         }
+        let shelf = self.shelf_room(&mut all);
         let preview = self.preview_room(&mut all);
         // A page keeps its controls apart from those of a dialog above it, and has no focus then.
         let below = !self.dialogs.is_empty();
@@ -656,6 +664,10 @@ impl App {
         if let Some((seen, card)) = preview {
             self.draw_preview(seen, card);
         }
+        if let Some((seen, card)) = shelf {
+            self.draw_shelf(seen, card);
+        }
+        self.draw_shelf_hint(all);
         self.draw_path_hints();
         self.draw_drop();
         self.draw_quick();
@@ -664,6 +676,7 @@ impl App {
         self.draw_palette();
         self.draw_menu();
         self.draw_letters();
+        self.ui.no_tips = self.over.is_some();
         self.notes.end();
     }
 }
@@ -676,6 +689,7 @@ impl App {
             // Switches may have been thrown in Windows' own settings meanwhile.
             self.desktop.fresh = false;
             self.check_copies();
+            self.look_at_shelf();
         } else {
             self.menu = None;
             self.letters = None;

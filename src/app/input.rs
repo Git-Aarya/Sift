@@ -87,6 +87,16 @@ impl App {
             Grab::Carry => {
                 self.drag_over(&[], x, y, Held::default());
             }
+            Grab::Shelf { n, at } => {
+                if (x - at.0).hypot(y - at.1) > SLOP {
+                    self.grab = Grab::None;
+                    self.ui.down = Wid::None;
+                    let files = self.shelf_drag(n);
+                    if !files.is_empty() {
+                        self.acts.push(Act::Drag(files, false));
+                    }
+                }
+            }
             Grab::Marquee { side, from, keep } => {
                 self.edge_scroll(side, y);
                 let at = self.in_list(side, x, y);
@@ -363,6 +373,7 @@ impl App {
             Wid::SideEdge => self.grab = Grab::SideEdge,
             Wid::PreviewEdge => self.grab = Grab::PreviewEdge,
             Wid::Look(0) => self.look_press(x, y, clicks, m),
+            Wid::Shelf(n) => self.shelf_press(n, x, y),
             Wid::PaneEdge => self.grab = Grab::PaneEdge,
             Wid::StripEdge(side, n) => self.grab = Grab::StripEdge { side, n },
             Wid::HeadEdge(side, c) => {
@@ -536,6 +547,7 @@ impl App {
             Wid::PaletteRow(i) => self.palette_menu(i as usize),
             Wid::Look(0) | Wid::LookRow(_) | Wid::Link(_) => self.look_menu(),
             Wid::Act(_) => self.form_menu(id),
+            Wid::Shelf(n) => self.shelf_menu(n),
             Wid::Do(c) if self.cfg.toolbar.iter().any(|t| t == c.id()) => {
                 let items = self.toolbar_items(Some(c));
                 self.menu_at_mouse(items);
@@ -677,6 +689,7 @@ impl App {
             Wid::Look(n) => self.look_click(n),
             Wid::LookRow(i) => self.look_row(i as usize),
             Wid::Link(i) => self.look_link(i),
+            Wid::Shelf(n) => self.shelf_click(n),
             Wid::Tick(n) => self.note_tick(n),
             Wid::Note(card, part) => self.note_click(card, part),
             Wid::ToastAction(i) => self.toast_action(i),
@@ -697,6 +710,9 @@ impl App {
         if self.dialogs.is_empty() && self.palette.is_none() && !self.look.open {
             if let Some(s) = self.notes.at(x, y) {
                 return s.by(dy * 60.0);
+            }
+            if let Some(s) = self.shelf_at(x, y) {
+                return s.by(dy * 170.0);
             }
         }
         if self.dialogs.is_empty() && self.palette.is_none() && (self.look.open || self.look.pane.contains(x, y)) {

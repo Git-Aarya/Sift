@@ -248,8 +248,11 @@ impl App {
             Cmd::Note => self.note_here(),
             Cmd::QuickShare => self.not_ready(c),
             Cmd::Scripts => self.not_ready(c),
-            Cmd::Shelve => self.not_ready(c),
-            Cmd::ShowShelf => self.not_ready(c),
+            Cmd::Shelve => self.shelve(),
+            Cmd::ShowShelf => self.toggle_shelf(),
+            Cmd::ShelfMove | Cmd::ShelfCopy => self.shelf_here(c == Cmd::ShelfMove),
+            Cmd::ShelfZip => self.zip_shelf(),
+            Cmd::ShelfClear => self.empty_shelf(),
             Cmd::Tidy => self.not_ready(c),
         }
     }

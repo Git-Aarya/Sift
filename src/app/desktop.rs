@@ -221,6 +221,9 @@ impl App {
         let n = &mut self.cfg;
         let same = Config { visits: n.visits.clone(), launches: n.launches.clone(), recent: n.recent.clone(), sent: n.sent.clone(), ..old.clone() } == *n;
         self.side.stale = true;
+        if (&old.shelf, old.show_shelf) != (&self.cfg.shelf, self.cfg.show_shelf) {
+            self.look_at_shelf();
+        }
         if !same {
             self.keys = crate::cmd::Keymap::new(&self.cfg.keys);
             self.restyle();

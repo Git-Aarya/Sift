@@ -291,6 +291,12 @@ impl App {
                 }
             }
         }
+        let new = |p: &Path| {
+            let (from, to) = pairs.iter().find(|(from, _)| within(p, from).is_some())?;
+            let rest = within(p, from)?;
+            Some(if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) })
+        };
+        any |= self.shelf_follows(&new);
         if any {
             self.changed();
         }
