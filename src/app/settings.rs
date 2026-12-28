@@ -386,6 +386,17 @@ impl App {
             self.f_parts(all, |c| &mut c.sections);
         }
 
+        self.f_head("Preview");
+        let at = if !self.cfg.preview { 0 } else { 1 + self.cfg.preview_below as usize };
+        self.f_choice("Preview pane", "Shows what is in the selected file. Space shows it large, with or without the pane.", &["Off", "At the right", "Below"], at, |app, i| {
+            app.set(|c| {
+                c.preview = i > 0;
+                if i > 0 {
+                    c.preview_below = i == 2;
+                }
+            })
+        });
+
         self.f_head("Start page");
         if !self.f_skip(&["home parts order quick access recent files drives accounts"]) {
             let all = super::home::PARTS.iter().map(|p| (p.0.to_string(), p.1, p.2)).collect();
