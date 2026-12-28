@@ -1,0 +1,492 @@
+//! Where a pane can be: a folder on this PC, or one of the other lists and pages the app offers.
+
+use std::path::{Component, Path, PathBuf};
+
+use connect::Service;
+
+use crate::config::Config;
+use crate::sys::drives::{DriveKind, Known};
+use crate::sys::reg;
+use crate::ui::glyph;
+
+use super::world::World;
+
+#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+pub enum Place {
+    Home,
+    Folder(PathBuf),
+    Search { text: String, within: Option<PathBuf> },
+    Tag(u8),
+    Recent,
+    Bin,
+    /// Inside an archive. `inner` uses forward slashes and is empty at the top.
+    Archive { file: PathBuf, inner: String },
+    /// A connected account. The trail leads from its root to the folder being shown.
+    Cloud { account: String, trail: Vec<Step> },
+    /// What takes up space below a folder.
+    Space(PathBuf),
+    /// Files with the same contents below a folder.
+    Twins(PathBuf),
+    Settings(u8),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+pub struct Step {
+    pub id: String,
+    pub name: String,
+}
+
+fn escape(s: &str) -> String {
+    s.replace('%', "%25").replace('|', "%7C")
+}
+fn unescape(s: &str) -> String {
+    s.replace("%7C", "|").replace("%25", "%")
+}
+
+impl Place {
+    /// How a place is written in the settings file. Folders are plain paths.
+    pub fn to_text(&self) -> String {
+        let join = |head: &str, parts: &[&str]| parts.iter().fold(head.to_string(), |s, p| s + "|" + &escape(p));
+        let path = |p: &Path| p.to_string_lossy().into_owned();
+        match self {
+            Place::Home => "app:home".into(),
+            Place::Folder(p) => path(p),
+            Place::Search { text, within } => join("app:search", &[&within.as_deref().map(path).unwrap_or_default(), text]),
+            Place::Tag(n) => format!("app:tag|{n}"),
+            Place::Recent => "app:recent".into(),
+            Place::Bin => "app:bin".into(),
+            Place::Archive { file, inner } => join("app:archive", &[&path(file), inner]),
+            Place::Cloud { account, trail } => {
+                let mut parts = vec![account.as_str()];
+                trail.iter().for_each(|s| parts.extend([s.id.as_str(), s.name.as_str()]));
+                join("app:cloud", &parts)
+            }
+            Place::Space(p) => join("app:space", &[&path(p)]),
+            Place::Twins(p) => join("app:twins", &[&path(p)]),
+            Place::Settings(n) => format!("app:settings|{n}"),
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Place> {
+        let Some(rest) = s.strip_prefix("app:") else { return (!s.is_empty()).then(|| Place::Folder(s.into())) };
+        let mut parts = rest.split('|').map(unescape);
+        let kind = parts.next()?;
+        let mut rest: Vec<String> = parts.collect();
+        let mut take = || if rest.is_empty() { String::new() } else { rest.remove(0) };
+        Some(match kind.as_str() {
+            "home" => Place::Home,
+            "recent" => Place::Recent,
+            "bin" => Place::Bin,
+            "tag" => Place::Tag(take().parse().ok()?),
+            "settings" => Place::Settings(take().parse().unwrap_or(0)),
+            "search" => {
+                let within = take();
+                Place::Search { within: (!within.is_empty()).then(|| within.into()), text: take() }
+            }
+            "archive" => Place::Archive { file: take().into(), inner: take() },
+            "space" => Place::Space(take().into()),
+            "twins" => Place::Twins(take().into()),
+            "cloud" => {
+                let account = take();
+                let trail = rest.chunks_exact(2).map(|c| Step { id: c[0].clone(), name: c[1].clone() }).collect();
+                Place::Cloud { account, trail }
+            }
+            _ => return None,
+        })
+    }
+
+    /// Reads what someone typed in the address bar. Understands `%TEMP%`, `~`, `shell:startup`,
+    /// `file:///` links, forward slashes and paths relative to the current folder.
+    pub fn typed(text: &str, here: Option<&Path>) -> Option<Place> {
+        let t = text.trim().trim_matches('"').trim();
+        if t.is_empty() {
+            return None;
+        }
+        if t.starts_with("app:") {
+            return Place::parse(t);
+        }
+        if let Some(repo) = github_repo(t) {
+            return Some(repo);
+        }
+        let low = t.to_ascii_lowercase();
+        if let Some(name) = low.strip_prefix("shell:") {
+            return shell_folder(name).map(Place::Folder);
+        }
+        let t = match low.strip_prefix("file:///") {
+            Some(_) => percent_decode(&t[8..]),
+            None => t.to_string(),
+        };
+        let mut t = expand(&t).replace('/', "\\");
+        if t == "~" || t.starts_with("~\\") {
+            let home = Known::Home.path()?.to_string_lossy().into_owned();
+            t.replace_range(..1, &home);
+        }
+        let b = t.as_bytes();
+        if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            t.push('\\');
+        }
+        let p = PathBuf::from(&t);
+        let full = if p.is_absolute() || t.starts_with("\\\\") {
+            p
+        } else {
+            // `here.join("\\x")` keeps the drive, which is what "\x" means.
+            here?.join(p)
+        };
+        Some(Place::Folder(tidy(&full)))
+    }
+
+    /// The folder on disk this place stands for, if there is one.
+    pub fn folder(&self) -> Option<&Path> {
+        match self {
+            Place::Folder(p) | Place::Space(p) | Place::Twins(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Drawn by code of its own, not as a list of files.
+    pub fn is_page(&self) -> bool {
+        matches!(self, Place::Home | Place::Settings(_) | Place::Space(_))
+    }
+
+    /// Which saved view settings apply.
+    pub fn key(&self) -> String {
+        match self {
+            Place::Folder(p) => p.to_string_lossy().to_lowercase(),
+            Place::Cloud { account, .. } => format!("app:cloud|{account}"),
+            Place::Archive { .. } => "app:archive".into(),
+            Place::Search { .. } => "app:search".into(),
+            Place::Tag(_) => "app:tag".into(),
+            Place::Twins(_) => "app:twins".into(),
+            p => p.to_text(),
+        }
+    }
+
+    pub fn parent(&self) -> Option<Place> {
+        match self {
+            Place::Home => None,
+            Place::Folder(p) => Some(p.parent().map(|q| Place::Folder(q.into())).unwrap_or(Place::Home)),
+            Place::Archive { file, inner } if inner.is_empty() => file.parent().map(|p| Place::Folder(p.into())),
+            Place::Archive { file, inner } => {
+                let up = inner.rsplit_once('/').map(|(a, _)| a).unwrap_or("");
+                Some(Place::Archive { file: file.clone(), inner: up.into() })
+            }
+            Place::Cloud { account, trail } if !trail.is_empty() => Some(Place::Cloud { account: account.clone(), trail: trail[..trail.len() - 1].to_vec() }),
+            Place::Space(p) => Some(p.parent().map(|q| Place::Space(q.into())).unwrap_or(Place::Home)),
+            Place::Twins(p) => Some(Place::Folder(p.clone())),
+            Place::Search { within: Some(p), .. } => Some(Place::Folder(p.clone())),
+            _ => Some(Place::Home),
+        }
+    }
+
+    /// Each step from the outermost place to this one.
+    pub fn trail(&self) -> Vec<Place> {
+        match self {
+            Place::Folder(p) => p.ancestors().filter(|a| !a.as_os_str().is_empty()).map(|a| Place::Folder(a.into())).collect::<Vec<_>>().into_iter().rev().collect(),
+            Place::Archive { file, inner } => {
+                let mut v = Place::Folder(file.parent().map(Into::into).unwrap_or_default()).trail();
+                v.push(Place::Archive { file: file.clone(), inner: String::new() });
+                let ends = inner.match_indices('/').map(|(i, _)| i).chain((!inner.is_empty()).then_some(inner.len()));
+                v.extend(ends.map(|i| Place::Archive { file: file.clone(), inner: inner[..i].into() }));
+                v
+            }
+            Place::Cloud { account, trail } => (0..=trail.len()).map(|n| Place::Cloud { account: account.clone(), trail: trail[..n].to_vec() }).collect(),
+            p => vec![p.clone()],
+        }
+    }
+}
+
+/// Removes `.` and `..` without asking the disk.
+fn tidy(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if out.parent().is_some() {
+                    out.pop();
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Fills in `%NAME%` from the environment. Unknown names stay as they are.
+fn expand(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(a) = rest.find('%') {
+        out.push_str(&rest[..a]);
+        let after = &rest[a + 1..];
+        match after.find('%').and_then(|b| std::env::var(&after[..b]).ok().filter(|_| b > 0).map(|v| (b, v))) {
+            Some((b, v)) => {
+                out.push_str(&v);
+                rest = &after[b + 1..];
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out + rest
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%').then(|| s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        match hex {
+            Some(v) => {
+                out.push(v);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The special folders Explorer accepts after `shell:`.
+fn shell_folder(name: &str) -> Option<PathBuf> {
+    let known = match name {
+        "desktop" => Some(Known::Desktop),
+        "downloads" => Some(Known::Downloads),
+        "personal" | "documents" | "my documents" => Some(Known::Documents),
+        "my pictures" | "pictures" => Some(Known::Pictures),
+        "my music" | "music" => Some(Known::Music),
+        "my video" | "videos" => Some(Known::Videos),
+        "profile" => Some(Known::Home),
+        _ => None,
+    };
+    if let Some(k) = known {
+        return k.path();
+    }
+    let user = |n| reg::text(reg::HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", n);
+    let shared = |n| reg::text(reg::HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", n);
+    match name {
+        "startup" => user("Startup"),
+        "sendto" => user("SendTo"),
+        "recent" => user("Recent"),
+        "templates" => user("Templates"),
+        "programs" => user("Programs"),
+        "start menu" => user("Start Menu"),
+        "appdata" => user("AppData"),
+        "local appdata" => user("Local AppData"),
+        "common startup" => shared("Common Startup"),
+        "common start menu" => shared("Common Start Menu"),
+        "common programs" => shared("Common Programs"),
+        "common desktop" => shared("Common Desktop"),
+        "common appdata" => std::env::var("ProgramData").ok(),
+        "fonts" => std::env::var("SystemRoot").ok().map(|w| w + "\\Fonts"),
+        "windows" => std::env::var("SystemRoot").ok(),
+        "system" => std::env::var("SystemRoot").ok().map(|w| w + "\\System32"),
+        _ => None,
+    }
+    .map(PathBuf::from)
+}
+
+/// The account name that stands for public GitHub projects, which need no sign-in.
+pub const PUBLIC_GITHUB: &str = "github:";
+
+/// `github.com/owner/repo` as a place, so any public project can be browsed by pasting its link.
+fn github_repo(t: &str) -> Option<Place> {
+    let rest = t.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").strip_prefix("github.com/")?;
+    let mut parts = rest.split(['/', '?', '#']).filter(|p| !p.is_empty());
+    let ok = |s: &str| s.len() <= 100 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
+    let owner = parts.next().filter(|s| ok(s))?;
+    let repo = parts.next().map(|r| r.trim_end_matches(".git")).filter(|s| ok(s));
+    let trail = repo.map(|r| Step { id: format!("repo:{owner}/{r}"), name: r.into() }).into_iter().collect();
+    Some(Place::Cloud { account: format!("{PUBLIC_GITHUB}{owner}"), trail })
+}
+
+/// Names and symbols for places, which depend on settings and on this PC's drives.
+#[derive(Clone, Copy)]
+pub struct Names<'a> {
+    pub cfg: &'a Config,
+    pub world: &'a World,
+}
+
+impl Names<'_> {
+    pub fn title(&self, p: &Place) -> String {
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+        match p {
+            Place::Home => "Home".into(),
+            Place::Folder(p) => match name(p) {
+                Some(n) => n,
+                None => self.root(p),
+            },
+            Place::Search { text, within } => {
+                if let Some(s) = super::side::SMART.iter().find(|s| within.is_none() && s.1 == text) {
+                    return s.0.into();
+                }
+                match self.cfg.searches.iter().find(|s| within.is_none() && s.text == *text) {
+                    Some(s) => s.name.clone(),
+                    None if text.is_empty() => "Search".into(),
+                    None => format!("\u{201c}{text}\u{201d}"),
+                }
+            }
+            Place::Tag(n) => self.tag(*n),
+            Place::Recent => "Recent".into(),
+            Place::Bin => "Recycle Bin".into(),
+            Place::Archive { file, inner } => match inner.rsplit('/').next() {
+                Some(n) if !n.is_empty() => n.into(),
+                _ => name(file).unwrap_or_default(),
+            },
+            Place::Cloud { account, trail } => match trail.last() {
+                Some(s) => s.name.clone(),
+                None => self.account(account),
+            },
+            Place::Space(p) => format!("Space in {}", name(p).unwrap_or_else(|| self.root(p))),
+            Place::Twins(p) => format!("Duplicates in {}", name(p).unwrap_or_else(|| self.root(p))),
+            Place::Settings(_) => "Settings".into(),
+        }
+    }
+
+    fn root(&self, p: &Path) -> String {
+        if let Some(d) = self.world.drives.iter().find(|d| d.root == *p) {
+            return d.title();
+        }
+        // A share is its own root: "\\server\share\".
+        let s = p.to_string_lossy();
+        match s.trim_matches('\\').rsplit('\\').next() {
+            Some(n) if s.starts_with("\\\\") && !n.is_empty() => n.into(),
+            _ => s.trim_end_matches('\\').into(),
+        }
+    }
+
+    pub fn tag(&self, n: u8) -> String {
+        self.cfg.tag_names.get(n as usize).filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| crate::ui::theme::TAGS[n as usize % 8].0.into())
+    }
+
+    pub fn account(&self, id: &str) -> String {
+        if let Some(owner) = id.strip_prefix(PUBLIC_GITHUB) {
+            return owner.into();
+        }
+        self.cfg.accounts.iter().find(|a| a.id == id).map(|a| a.label.clone()).unwrap_or_else(|| "Account".into())
+    }
+
+    pub fn glyph(&self, p: &Place) -> char {
+        match p {
+            Place::Home => glyph::HOME,
+            Place::Folder(p) => {
+                if let Some((k, _)) = self.world.known.iter().find(|(_, q)| q == p) {
+                    return known_glyph(*k);
+                }
+                if let Some(d) = self.world.drives.iter().find(|d| d.root == *p) {
+                    return drive_glyph(d.kind);
+                }
+                if self.world.synced.iter().any(|s| s.path == *p) {
+                    return glyph::CLOUD;
+                }
+                if self.world.linux.iter().any(|s| s.1 == *p) {
+                    return glyph::LINUX;
+                }
+                glyph::FOLDER
+            }
+            Place::Search { .. } => glyph::SEARCH,
+            Place::Tag(_) => glyph::TAG,
+            Place::Recent => glyph::RECENT,
+            Place::Bin => glyph::DELETE,
+            Place::Archive { .. } => glyph::ZIP,
+            Place::Cloud { account, .. } if account.starts_with(PUBLIC_GITHUB) => glyph::CODE,
+            Place::Cloud { account, .. } => self.cfg.accounts.iter().find(|a| a.id == *account).map(|a| service_glyph(a.service)).unwrap_or(glyph::CLOUD),
+            Place::Space(_) => glyph::CHART,
+            Place::Twins(_) => glyph::STACK,
+            Place::Settings(_) => glyph::SETTINGS,
+        }
+    }
+}
+
+pub fn known_glyph(k: Known) -> char {
+    match k {
+        Known::Home => glyph::PERSON,
+        Known::Desktop => glyph::DESKTOP,
+        Known::Documents => glyph::DOCUMENT,
+        Known::Downloads => glyph::DOWNLOAD,
+        Known::Pictures => glyph::PICTURE,
+        Known::Music => glyph::MUSIC,
+        Known::Videos => glyph::VIDEO,
+    }
+}
+pub fn drive_glyph(k: DriveKind) -> char {
+    match k {
+        DriveKind::Fixed => glyph::DRIVE,
+        DriveKind::Removable => glyph::USB,
+        DriveKind::Network => glyph::NETWORK,
+        DriveKind::Optical => glyph::DISC,
+    }
+}
+pub fn service_glyph(s: Service) -> char {
+    match s {
+        Service::GitHub => glyph::CODE,
+        Service::GoogleDrive | Service::OneDrive | Service::Rclone => glyph::CLOUD,
+        Service::Gmail | Service::Outlook | Service::Imap => glyph::MAIL,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_survive_being_saved() {
+        let step = |a: &str, b: &str| Step { id: a.into(), name: b.into() };
+        for p in [
+            Place::Home,
+            Place::Folder("C:\\Some Folder\\50% off".into()),
+            Place::Search { text: "a|b %7C".into(), within: Some("D:\\x".into()) },
+            Place::Search { text: "ext:pdf".into(), within: None },
+            Place::Tag(3),
+            Place::Archive { file: "C:\\a.zip".into(), inner: "x/y".into() },
+            Place::Cloud { account: "q1".into(), trail: vec![step("id|1", "Na%me"), step("", "b")] },
+            Place::Space("C:\\".into()),
+            Place::Settings(4),
+        ] {
+            assert_eq!(Place::parse(&p.to_text()), Some(p));
+        }
+        assert_eq!(Place::parse(""), None);
+        assert_eq!(Place::parse("app:nonsense"), None);
+    }
+
+    #[test]
+    fn typed_addresses() {
+        let here = Path::new("C:\\Users\\me");
+        let go = |t: &str| match Place::typed(t, Some(here)) {
+            Some(Place::Folder(p)) => p.to_string_lossy().into_owned(),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(go("d:"), "d:\\");
+        assert_eq!(go(" \"C:/Program Files/x\" "), "C:\\Program Files\\x");
+        assert_eq!(go("..\\other"), "C:\\Users\\other");
+        assert_eq!(go("a\\.\\b"), "C:\\Users\\me\\a\\b");
+        assert_eq!(go("\\Windows"), "C:\\Windows");
+        assert_eq!(go("..\\..\\..\\.."), "C:\\");
+        assert_eq!(go("file:///C:/My%20Docs"), "C:\\My Docs");
+        assert_eq!(go("%SystemRoot%\\Fonts").to_lowercase(), "c:\\windows\\fonts");
+        assert_eq!(go("100%\\x"), "C:\\Users\\me\\100%\\x");
+        assert!(go("\\\\server\\share\\a").starts_with("\\\\server\\share\\a"));
+        match Place::typed("https://github.com/rust-lang/rust/tree/master", None) {
+            Some(Place::Cloud { account, trail }) => assert_eq!((account.as_str(), trail[0].name.as_str()), ("github:rust-lang", "rust")),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(Place::typed("relative", None), None);
+    }
+
+    #[test]
+    fn trails_and_parents() {
+        let p = Place::Folder("C:\\a\\b".into());
+        assert_eq!(p.trail(), vec![Place::Folder("C:\\".into()), Place::Folder("C:\\a".into()), p.clone()]);
+        assert_eq!(p.parent(), Some(Place::Folder("C:\\a".into())));
+        assert_eq!(Place::Folder("C:\\".into()).parent(), Some(Place::Home));
+        let z = Place::Archive { file: "C:\\a\\x.zip".into(), inner: "d/e".into() };
+        assert_eq!(z.trail().len(), 5);
+        assert_eq!(z.parent(), Some(Place::Archive { file: "C:\\a\\x.zip".into(), inner: "d".into() }));
+    }
+}

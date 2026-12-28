@@ -1,0 +1,387 @@
+//! One list of files: where it is, what is in it, what is selected, and how it got there.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use connect::{Cancel, Caps};
+use gfx::{FxMap, FxSet, Rect};
+
+use super::arrange::{arrange, mostly_pictures, Extra, Rules, Section};
+use super::flow::Flow;
+use super::place::Place;
+use crate::config::{Config, Mode, View};
+use crate::sys::fmt;
+use crate::sys::list::{Entry, Listing};
+use crate::sys::watch::Watch;
+use crate::sys::wide::os;
+use crate::ui::{Field, Scroll};
+
+/// A set of row numbers.
+#[derive(Default, Clone)]
+pub struct Bits {
+    words: Vec<u64>,
+    pub count: usize,
+}
+
+impl Bits {
+    pub fn get(&self, i: usize) -> bool {
+        self.words.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1)
+    }
+    pub fn set(&mut self, i: usize, on: bool) {
+        if self.get(i) == on {
+            return;
+        }
+        if i / 64 >= self.words.len() {
+            self.words.resize(i / 64 + 1, 0);
+        }
+        self.words[i / 64] ^= 1 << (i % 64);
+        if on {
+            self.count += 1;
+        } else {
+            self.count -= 1;
+        }
+    }
+    pub fn clear(&mut self) {
+        self.words.clear();
+        self.count = 0;
+    }
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(w, &bits)| (0..64).filter(move |b| bits >> b & 1 == 1).map(move |b| w * 64 + b))
+    }
+}
+
+pub enum State {
+    Loading,
+    Ready,
+    Failed { title: String, text: String, fix: Fix },
+}
+
+/// What might help after a place couldn't be opened.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fix {
+    Nothing,
+    Retry,
+    /// Sign in to the account again.
+    Reconnect,
+    /// The archive needs a password.
+    Password,
+}
+
+/// A place in the history, and how it looked when it was left.
+#[derive(Clone)]
+pub struct Spot {
+    pub place: Place,
+    pub scroll: f32,
+    pub name: Option<OsString>,
+}
+
+/// What a loader brings back.
+#[derive(Default)]
+pub struct Loaded {
+    pub list: Listing,
+    /// Groups the loader made itself, as (first row, title). Keeps the rows in the given order.
+    pub sets: Vec<Section>,
+    pub caps: Caps,
+    /// Something worth saying about the list, such as that it was cut short.
+    pub note: String,
+    /// More rows are on their way.
+    pub partial: bool,
+}
+
+pub struct Pane {
+    /// Never reused, so late results can tell whether their pane still exists.
+    pub id: u32,
+    pub place: Place,
+    pub list: Listing,
+    pub sets: Vec<Section>,
+    pub extra: Extra,
+    pub caps: Caps,
+    pub note: String,
+    pub view: View,
+    /// This folder has view settings of its own.
+    pub own_view: bool,
+    /// Row numbers in the order they are shown.
+    pub order: Vec<u32>,
+    pub groups: Vec<Section>,
+    pub folded: FxSet<String>,
+    pub flow: Flow,
+    /// The list on screen, and the part of it that scrolls.
+    pub area: Rect,
+    pub scroll: Scroll,
+    pub picked: Bits,
+    /// Positions in `order`.
+    pub cursor: Option<usize>,
+    pub anchor: usize,
+    pub filter: Field,
+    pub query: index::Query,
+    pub back: Vec<Spot>,
+    pub next: Vec<Spot>,
+    pub state: State,
+    /// Counts loads, so results of an older one are dropped.
+    pub run: u32,
+    pub since: f64,
+    pub cancel: Cancel,
+    pub watch: Option<Watch>,
+    /// When to read the folder again after something in it changed.
+    pub stale: Option<f64>,
+    /// Names to select once they show up, and whether to start renaming the first.
+    pub want: Vec<OsString>,
+    pub want_rename: bool,
+    pub restore: Option<f32>,
+}
+
+impl Pane {
+    pub fn new(id: u32, place: Place, cfg: &Config) -> Self {
+        let mut p = Self {
+            id,
+            place,
+            list: Listing::default(),
+            sets: Vec::new(),
+            extra: Extra::default(),
+            caps: Caps::default(),
+            note: String::new(),
+            view: View::default(),
+            own_view: false,
+            order: Vec::new(),
+            groups: Vec::new(),
+            folded: FxSet::default(),
+            flow: Flow::default(),
+            area: Rect::default(),
+            scroll: Scroll::default(),
+            picked: Bits::default(),
+            cursor: None,
+            anchor: 0,
+            filter: Field::default(),
+            query: index::Query::default(),
+            back: Vec::new(),
+            next: Vec::new(),
+            state: State::Ready,
+            run: 0,
+            since: 0.0,
+            cancel: Cancel::new(),
+            watch: None,
+            stale: None,
+            want: Vec::new(),
+            want_rename: false,
+            restore: None,
+        };
+        p.use_view(cfg);
+        p
+    }
+
+    pub fn use_view(&mut self, cfg: &Config) {
+        let key = self.place.key();
+        self.own_view = cfg.views.contains_key(&key);
+        self.view = cfg.view_for(&key);
+    }
+
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+    /// The row number at a position.
+    pub fn row(&self, pos: usize) -> usize {
+        self.order[pos] as usize
+    }
+    pub fn entry(&self, pos: usize) -> &Entry {
+        &self.list.entries[self.row(pos)]
+    }
+    pub fn path(&self, pos: usize) -> PathBuf {
+        self.list.path(self.row(pos))
+    }
+    pub fn name_at(&self, pos: usize) -> OsString {
+        os(self.list.name_bytes(self.row(pos))).to_os_string()
+    }
+    pub fn is_picked(&self, pos: usize) -> bool {
+        self.picked.get(self.row(pos))
+    }
+    /// Rows are real files on this PC, which can be copied, renamed and so on.
+    pub fn on_disk(&self) -> bool {
+        matches!(self.place, Place::Folder(_) | Place::Search { .. } | Place::Tag(_) | Place::Recent | Place::Twins(_))
+    }
+
+    /// Puts a new listing in place. When it is the same folder read again, the selection, cursor
+    /// and scroll position stay on the same names.
+    pub fn show(&mut self, got: Loaded, cfg: &Config, same: bool) {
+        let keep: FxSet<Vec<u8>> = if same { self.picked.iter().map(|i| self.key_of(i)).collect() } else { FxSet::default() };
+        let cursor = self.cursor.filter(|_| same).map(|c| (c, self.key_of(self.row(c.min(self.len().max(1) - 1)))));
+        let measured: FxMap<Vec<u8>, u64> = if same { self.list.entries.iter().enumerate().filter(|(_, e)| e.is_dir() && e.known_size().is_some()).map(|(i, e)| (self.key_of(i), e.size)).collect() } else { FxMap::default() };
+        self.list = got.list;
+        self.sets = got.sets;
+        self.caps = got.caps;
+        self.note = got.note;
+        self.extra = Extra::default();
+        self.state = if got.partial { State::Loading } else { State::Ready };
+        self.picked.clear();
+        if !measured.is_empty() {
+            for i in 0..self.list.len() {
+                if self.list.entries[i].is_dir() {
+                    if let Some(&s) = measured.get(&self.key_of(i)) {
+                        self.list.entries[i].size = s;
+                    }
+                }
+            }
+        }
+        if !same && !self.own_view && cfg.auto_view && matches!(self.place, Place::Folder(_)) && mostly_pictures(&self.list) {
+            self.view.mode = Mode::Grid;
+        }
+        self.mark(cfg);
+        self.arrange(cfg);
+        if !keep.is_empty() {
+            for i in 0..self.list.len() {
+                if keep.contains(&self.key_of(i)) {
+                    self.picked.set(i, true);
+                }
+            }
+        }
+        self.cursor = cursor.and_then(|(old, k)| {
+            let same = self.order.iter().position(|&i| self.key_of(i as usize) == k);
+            // The file is gone: stay about where it was.
+            same.or_else(|| (!self.order.is_empty()).then(|| old.min(self.len() - 1)))
+        });
+        self.find_wanted();
+    }
+
+    /// Identifies a row across two readings of the same place.
+    fn key_of(&self, i: usize) -> Vec<u8> {
+        let mut k = self.list.name_bytes(i).to_vec();
+        if self.list.dirs.len() > 1 {
+            k.push(0);
+            k.extend_from_slice(self.list.dirs[self.list.entries[i].dir as usize].as_os_str().as_encoded_bytes());
+        }
+        if let Some(r) = self.list.remote.get(i) {
+            k.push(0);
+            k.extend_from_slice(r.id.as_bytes());
+        }
+        k
+    }
+
+    /// Selects names that were asked for before they existed, such as a file just pasted.
+    pub fn find_wanted(&mut self) -> bool {
+        if self.want.is_empty() {
+            return false;
+        }
+        let want = std::mem::take(&mut self.want);
+        let found: Vec<usize> = want.iter().filter_map(|n| self.list.find(n)).collect();
+        if found.is_empty() {
+            self.want = want;
+            return false;
+        }
+        self.picked.clear();
+        found.iter().for_each(|&i| self.picked.set(i, true));
+        self.cursor = self.order.iter().position(|&i| i as usize == found[0]);
+        if let Some(c) = self.cursor {
+            self.anchor = c;
+        }
+        true
+    }
+
+    /// Looks up tags and folder colours for the rows.
+    pub fn mark(&mut self, cfg: &Config) {
+        self.extra.tags.clear();
+        self.extra.colors.clear();
+        if !self.on_disk() {
+            return;
+        }
+        let dirs: FxMap<String, u32> = self.list.dirs.iter().enumerate().map(|(i, d)| (d.to_string_lossy().trim_end_matches('\\').to_lowercase(), i as u32)).collect();
+        let find = |key: &str| {
+            let (dir, name) = key.rsplit_once('\\')?;
+            let d = *dirs.get(dir)?;
+            (0..self.list.len()).find(|&i| self.list.entries[i].dir == d && self.list.name(i).to_lowercase() == name).map(|i| i as u32)
+        };
+        let tags: Vec<_> = cfg.tags.iter().filter_map(|(k, t)| find(k).map(|i| (i, t.clone()))).collect();
+        let colors: Vec<_> = cfg.folder_colors.iter().filter_map(|(k, c)| find(k).map(|i| (i, *c))).collect();
+        self.extra.tags.extend(tags);
+        self.extra.colors.extend(colors);
+    }
+
+    pub fn arrange(&mut self, cfg: &Config) {
+        let cursor = self.cursor.filter(|&c| c < self.len()).map(|c| self.order[c]);
+        if self.sets.is_empty() {
+            let rules = Rules { view: &self.view, show_hidden: cfg.show_hidden, show_system: cfg.show_system, folders_first: cfg.folders_first, filter: &self.query, today: fmt::today() };
+            (self.order, self.groups) = arrange(&self.list, &self.extra, &rules);
+        } else {
+            self.order = (0..self.list.len() as u32).collect();
+            self.groups = self.sets.clone();
+        }
+        if let Some(c) = cursor {
+            self.cursor = self.order.iter().position(|&i| i == c);
+        }
+        // Nothing may stay selected that can't be seen: it would be deleted along with the rest.
+        if self.picked.count > 0 && self.order.len() < self.list.len() {
+            let mut seen = Bits::default();
+            self.order.iter().filter(|&&i| self.picked.get(i as usize)).for_each(|&i| seen.set(i as usize, true));
+            self.picked = seen;
+        }
+    }
+
+    pub fn pick_none(&mut self) {
+        self.picked.clear();
+    }
+    pub fn pick_only(&mut self, pos: usize) {
+        self.picked.clear();
+        self.picked.set(self.row(pos), true);
+        self.cursor = Some(pos);
+        self.anchor = pos;
+    }
+    pub fn pick_toggle(&mut self, pos: usize) {
+        let i = self.row(pos);
+        self.picked.set(i, !self.picked.get(i));
+        self.cursor = Some(pos);
+        self.anchor = pos;
+    }
+    /// Selects from the anchor to `pos`, on top of what was selected when `add` is set.
+    pub fn pick_to(&mut self, pos: usize, add: bool) {
+        if !add {
+            self.picked.clear();
+        }
+        let a = self.anchor.min(self.len().saturating_sub(1));
+        for p in a.min(pos)..=a.max(pos) {
+            self.picked.set(self.row(p), true);
+        }
+        self.cursor = Some(pos);
+    }
+    pub fn pick_all(&mut self) {
+        for p in 0..self.len() {
+            self.picked.set(self.row(p), true);
+        }
+    }
+    pub fn pick_invert(&mut self) {
+        for p in 0..self.len() {
+            let i = self.row(p);
+            self.picked.set(i, !self.picked.get(i));
+        }
+    }
+
+    /// Selected positions, from top to bottom.
+    pub fn chosen(&self) -> Vec<usize> {
+        if self.picked.count == 0 {
+            return Vec::new();
+        }
+        (0..self.len()).filter(|&p| self.is_picked(p)).collect()
+    }
+    pub fn chosen_paths(&self) -> Vec<PathBuf> {
+        self.chosen().into_iter().map(|p| self.path(p)).collect()
+    }
+
+    pub fn set_filter(&mut self, cfg: &Config) {
+        self.query = crate::app::parse_query(&self.filter.text);
+        self.arrange(cfg);
+        self.scroll.jump(0.0);
+        if self.cursor.is_none() && !self.order.is_empty() {
+            self.cursor = Some(0);
+        }
+    }
+
+    pub fn spot(&self) -> Spot {
+        Spot { place: self.place.clone(), scroll: self.scroll.to, name: self.cursor.filter(|&c| c < self.len()).map(|c| self.name_at(c)) }
+    }
+
+    /// Scrolls so that the cursor can be seen.
+    pub fn reveal(&mut self) {
+        if let Some(c) = self.cursor.filter(|&c| c < self.flow.n) {
+            let r = self.flow.rect(c);
+            let head = self.flow.head;
+            self.scroll.reveal(r.y - head, r.h + head, 4.0);
+        }
+    }
+}

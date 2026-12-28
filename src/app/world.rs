@@ -1,0 +1,37 @@
+//! What this PC has: drives, user folders, synced cloud folders. Gathered on a worker thread,
+//! because a sleeping disk or a missing network drive can take seconds to answer.
+
+use std::path::{Path, PathBuf};
+
+use crate::sys::drives::{self, Drive, DriveKind, Known, Synced};
+
+#[derive(Default, Clone, PartialEq)]
+pub struct World {
+    pub drives: Vec<Drive>,
+    pub known: Vec<(Known, PathBuf)>,
+    pub synced: Vec<Synced>,
+    pub linux: Vec<(String, PathBuf)>,
+}
+
+impl World {
+    /// The part that is always quick, for the very first frame.
+    pub fn quick() -> Self {
+        Self { known: Known::ALL.iter().filter_map(|&k| k.path().map(|p| (k, p))).collect(), linux: drives::linux(), ..Default::default() }
+    }
+    pub fn look() -> Self {
+        let mut w = Self::quick();
+        w.drives = drives::drives();
+        w.synced = drives::synced(&w.drives);
+        w
+    }
+    pub fn known(&self, k: Known) -> Option<&Path> {
+        self.known.iter().find(|(a, _)| *a == k).map(|(_, p)| p.as_path())
+    }
+    pub fn drive_of(&self, p: &Path) -> Option<&Drive> {
+        self.drives.iter().find(|d| p.starts_with(&d.root))
+    }
+    /// Somewhere that can disappear or be slow, so nothing should wait for it.
+    pub fn is_slow(&self, p: &Path) -> bool {
+        p.as_os_str().as_encoded_bytes().starts_with(b"\\\\") || self.drive_of(p).is_some_and(|d| matches!(d.kind, DriveKind::Network | DriveKind::Optical))
+    }
+}

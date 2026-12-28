@@ -1,0 +1,841 @@
+//! What the mouse and keyboard do.
+
+use gfx::Rect;
+
+use super::chrome::slider_at;
+use super::files::marquee;
+use super::place::Place;
+use super::side::{pin_gap, What};
+use super::{Act, App, Focus, Grab};
+use crate::cmd::{Cmd, Key};
+use crate::config::{Mode, Typing};
+use crate::ui::field::Move;
+use crate::ui::wid::Bar;
+use crate::ui::{Field, Scroll, Wid};
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mouse {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+/// How far the mouse moves before a press becomes a drag.
+const SLOP: f32 = 5.0;
+
+impl App {
+    /// A point in the window as a point in a list's content.
+    fn in_list(&self, side: u8, x: f32, y: f32) -> (f32, f32) {
+        match self.tabs[self.tab].panes.get(side as usize) {
+            Some(p) => (x, y - p.area.y + p.scroll.at),
+            None => (x, y),
+        }
+    }
+
+    pub fn activate(&mut self, side: u8) {
+        let t = &mut self.tabs[self.tab];
+        if t.active != side as usize && (side as usize) < t.panes.len() {
+            t.active = side as usize;
+            self.focus = Focus::Files;
+        }
+    }
+
+    /// Finishes whatever was being typed when attention moves elsewhere.
+    fn leave_fields(&mut self) {
+        match self.focus {
+            Focus::Rename => self.finish_rename(true),
+            Focus::Path | Focus::Filter => self.focus = Focus::Files,
+            Focus::Files => {}
+        }
+    }
+
+    pub fn mouse_move(&mut self, x: f32, y: f32) {
+        self.ui.mouse = Some((x, y));
+        match self.grab.clone() {
+            Grab::None => {}
+            Grab::Rows { at, side, .. } => {
+                if (x - at.0).hypot(y - at.1) > SLOP {
+                    self.grab = Grab::None;
+                    self.ui.down = Wid::None;
+                    let p = &self.tabs[self.tab].panes[side as usize];
+                    let files = if p.on_disk() { p.chosen_paths() } else { Vec::new() };
+                    if !files.is_empty() {
+                        self.acts.push(Act::Drag(files));
+                    }
+                }
+            }
+            Grab::Marquee { side, from, keep } => {
+                self.edge_scroll(side, y);
+                let at = self.in_list(side, x, y);
+                let Some(p) = self.side_pane(side) else { return };
+                let mut r = marquee(from, at);
+                r.x -= p.area.x;
+                p.picked.clear();
+                keep.iter().for_each(|&i| p.picked.set(i, true));
+                for pos in p.flow.touched(r) {
+                    let i = p.row(pos);
+                    p.picked.set(i, true);
+                }
+                self.picked_at = self.ui.now;
+            }
+            Grab::Bar { bar, grab } => {
+                if let Some((s, r)) = self.scroll_of(bar) {
+                    s.drag(r, y, grab);
+                }
+            }
+            Grab::SideEdge => {
+                self.cfg.sidebar_width = x.clamp(170.0, 420.0);
+                self.save_at = Some(self.ui.now + 0.8);
+            }
+            Grab::PreviewEdge => {
+                let w = self.ui.c.size().0;
+                self.cfg.preview_width = (w - x - 8.0).clamp(220.0, (w * 0.6).max(220.0));
+                self.save_at = Some(self.ui.now + 0.8);
+            }
+            Grab::PaneEdge => {
+                let t = &mut self.tabs[self.tab];
+                let (a, b) = (t.panes[0].area, t.panes[t.panes.len() - 1].area);
+                t.share = ((x - a.x) / (b.right() - a.x).max(1.0)).clamp(0.2, 0.8);
+            }
+            Grab::Column { side, col, from, width } => {
+                let p = &self.tabs[self.tab].panes[side as usize];
+                let cols = super::files::columns(p, &self.cfg, p.area.w - 12.0);
+                if let Some(c) = cols.get(col as usize - 1) {
+                    self.cfg.widths.insert(c.id.title().into(), (width + from - x).clamp(48.0, 900.0));
+                    self.save_at = Some(self.ui.now + 0.8);
+                }
+            }
+            Grab::Tab { from, at, moved } => {
+                let Some(r) = self.ui.rect_of(Wid::Tab(from as u16)) else { return };
+                if !moved && (x - r.x - at).abs() < SLOP {
+                    return;
+                }
+                // Swap with a neighbour once the middle of the dragged tab passes it.
+                let step = r.w + 4.0;
+                let n = self.tabs.len();
+                let first = self.ui.rect_of(Wid::Do(Cmd::NewTab)).map_or(0.0, |b| b.x - 2.0 - n as f32 * step);
+                let to = ((x - at - first) / step).round().clamp(0.0, (n - 1) as f32) as usize;
+                if to != from {
+                    let t = self.tabs.remove(from);
+                    self.tabs.insert(to, t);
+                    self.tab = to;
+                    self.ui.down = Wid::Tab(to as u16);
+                }
+                self.grab = Grab::Tab { from: to, at, moved: true };
+            }
+            Grab::Pin { from, at, moved } => {
+                if moved || (y - at).abs() > SLOP {
+                    self.grab = Grab::Pin { from, at, moved: true };
+                }
+            }
+            Grab::Text(id) => {
+                let App { ui, .. } = self;
+                let now = ui.now;
+                let _ = now;
+                if let Some((f, c)) = self.field_of(id) {
+                    f.caret = f.index_at(c, x);
+                }
+            }
+            Grab::Zoom => self.zoom_to(x),
+        }
+    }
+
+    pub fn mouse_leave(&mut self) {
+        if self.grab == Grab::None {
+            self.ui.mouse = None;
+        }
+    }
+
+    fn zoom_to(&mut self, x: f32) {
+        if let Some(r) = self.ui.rect_of(Wid::Zoom) {
+            let v = slider_at(r, x);
+            self.set_view(|w| w.icon = (48.0 + v * (256.0 - 48.0)).round());
+        }
+    }
+
+    /// Scrolls when a drag reaches the top or bottom of a list.
+    pub fn edge_scroll(&mut self, side: u8, y: f32) {
+        let dt = self.ui.dt;
+        if let Some(p) = self.side_pane(side) {
+            let d = if y < p.area.y + 24.0 { y - p.area.y - 24.0 } else { (y - p.area.bottom() + 24.0).max(0.0) };
+            if d != 0.0 {
+                let to = p.scroll.to + d.clamp(-80.0, 80.0) * 12.0 * dt;
+                p.scroll.jump(to);
+                self.ui.moving = true;
+            }
+        }
+    }
+
+    /// A scrolling area and where its bar is.
+    fn scroll_of(&mut self, bar: Bar) -> Option<(&mut Scroll, Rect)> {
+        match bar {
+            Bar::Side => Some((&mut self.side.scroll, self.side.area)),
+            Bar::Pane(s) => self.side_pane(s).map(|p| (&mut p.scroll, p.area)),
+            Bar::Menu(l) => self.menu_scroll(l),
+            _ => None,
+        }
+    }
+
+    fn field_of(&mut self, id: Wid) -> Option<(&mut Field, &mut gfx::Canvas)> {
+        let f = match id {
+            Wid::SearchBox => &mut self.tabs[self.tab].pane_mut().filter,
+            Wid::PathField => &mut self.path.field,
+            Wid::RenameField => &mut self.rename.as_mut()?.field,
+            _ => return None,
+        };
+        Some((f, &mut self.ui.c))
+    }
+
+    /// The field that is being typed in.
+    fn typing_in(&self) -> Option<Wid> {
+        match self.focus {
+            Focus::Files => None,
+            Focus::Filter => Some(Wid::SearchBox),
+            Focus::Path => Some(Wid::PathField),
+            Focus::Rename => Some(Wid::RenameField),
+        }
+    }
+
+    pub fn mouse_down(&mut self, b: Mouse, x: f32, y: f32, clicks: u8, m: Mods) {
+        self.ui.mouse = Some((x, y));
+        self.ui.show_focus = false;
+        let mut id = self.ui.at(x, y);
+        if self.menu.is_some() && !matches!(id, Wid::Menu(..) | Wid::Swatch(..) | Wid::Solid | Wid::Bar(Bar::Menu(_))) {
+            // Clicking outside closes the menu, and then acts on whatever is there. Clicking the
+            // button that opened it only closes it.
+            let owner = self.menu.as_ref().map(|m| m.owner).unwrap_or_default();
+            self.menu = None;
+            let cut = self.ui.hits.iter().position(|h| h.id == Wid::Scrim).unwrap_or(self.ui.hits.len());
+            self.ui.hits.truncate(cut);
+            id = self.ui.at(x, y);
+            if owner != Wid::None && id == owner {
+                return;
+            }
+        }
+        self.ui.hot = id;
+        match b {
+            Mouse::Back => return self.go_back(false),
+            Mouse::Forward => return self.go_back(true),
+            _ => self.ui.down = id,
+        }
+        if b == Mouse::Middle {
+            return;
+        }
+        if !matches!(id, Wid::SearchBox | Wid::PathField | Wid::RenameField | Wid::PathHint(_) | Wid::Menu(..) | Wid::Solid | Wid::FilterClear(_)) {
+            let filter = self.focus == Focus::Filter && matches!(id, Wid::Row(..));
+            if !filter {
+                self.leave_fields();
+            }
+        }
+        if b == Mouse::Right {
+            match id {
+                Wid::Row(side, pos) => {
+                    self.activate(side);
+                    let p = self.here_mut();
+                    if (pos as usize) < p.len() && !p.is_picked(pos as usize) {
+                        p.pick_only(pos as usize);
+                    }
+                }
+                Wid::Blank(side) => {
+                    self.activate(side);
+                    self.here_mut().pick_none();
+                }
+                _ => {}
+            }
+            return;
+        }
+        match id {
+            Wid::Tab(i) => {
+                self.show_tab(i as usize);
+                let at = self.ui.rect_of(id).map_or(0.0, |r| x - r.x);
+                self.grab = Grab::Tab { from: i as usize, at, moved: false };
+            }
+            Wid::Side(i) => {
+                if let Some(r) = self.side.rows.get(i as usize).filter(|r| r.section == "pinned") {
+                    self.grab = Grab::Pin { from: r.index, at: y, moved: false };
+                }
+            }
+            Wid::Row(side, pos) => self.press_row(side, pos as usize, x, y, clicks, m),
+            Wid::Blank(side) => {
+                self.activate(side);
+                let from = self.in_list(side, x, y);
+                let p = self.here_mut();
+                let list = p.area.contains(x, y);
+                let keep: Vec<usize> = if m.ctrl || m.shift { p.picked.iter().collect() } else { Vec::new() };
+                if keep.is_empty() {
+                    p.pick_none();
+                }
+                if clicks == 2 && list && !m.ctrl {
+                    self.ui.down = Wid::None;
+                    self.go_up();
+                } else if list && !p.order.is_empty() {
+                    self.grab = Grab::Marquee { side, from, keep };
+                }
+            }
+            Wid::Bar(bar) => {
+                if let Some((s, r)) = self.scroll_of(bar) {
+                    let grab = s.grab(r, y);
+                    self.grab = Grab::Bar { bar, grab };
+                }
+            }
+            Wid::SideEdge => self.grab = Grab::SideEdge,
+            Wid::PreviewEdge => self.grab = Grab::PreviewEdge,
+            Wid::PaneEdge => self.grab = Grab::PaneEdge,
+            Wid::HeadEdge(side, c) => {
+                let p = &self.tabs[self.tab].panes[side as usize];
+                if let Some(col) = super::files::columns(p, &self.cfg, p.area.w - 12.0).get(c as usize - 1) {
+                    if clicks == 2 {
+                        self.cfg.widths.remove(col.id.title());
+                        self.changed();
+                    } else {
+                        self.grab = Grab::Column { side, col: c, from: x, width: col.w };
+                    }
+                }
+            }
+            Wid::SearchBox | Wid::PathField | Wid::RenameField => {
+                if id == Wid::SearchBox {
+                    self.focus = Focus::Filter;
+                }
+                let now = self.ui.now;
+                if let Some((f, c)) = self.field_of(id) {
+                    let i = f.index_at(c, x);
+                    f.touched = now;
+                    match clicks {
+                        2 => {
+                            let (a, b) = f.word_at(i);
+                            f.select(a, b);
+                        }
+                        3 => f.select_all(),
+                        _ => {
+                            f.caret = i;
+                            if !m.shift {
+                                f.anchor = i;
+                            }
+                        }
+                    }
+                }
+                self.grab = Grab::Text(id);
+            }
+            Wid::Zoom => {
+                self.grab = Grab::Zoom;
+                self.zoom_to(x);
+            }
+            _ => {}
+        }
+    }
+
+    fn press_row(&mut self, side: u8, pos: usize, x: f32, y: f32, clicks: u8, m: Mods) {
+        self.activate(side);
+        self.picked_at = self.ui.now;
+        let boxes = self.cfg.checkboxes;
+        let p = self.here_mut();
+        if pos >= p.len() {
+            return;
+        }
+        let was_picked = p.is_picked(pos);
+        if m.shift {
+            p.pick_to(pos, m.ctrl);
+        } else if m.ctrl {
+            p.pick_toggle(pos);
+        } else {
+            // Keep a larger selection for now: this may be the start of dragging all of it.
+            if !was_picked {
+                p.pick_only(pos);
+            }
+            p.cursor = Some(pos);
+            p.anchor = pos;
+            if clicks == 2 && !self.cfg.single_click {
+                self.ui.down = Wid::None;
+                self.here_mut().pick_only(pos);
+                self.run(Cmd::Open);
+                return;
+            }
+        }
+        let _ = boxes;
+        self.grab = Grab::Rows { side, pos, at: (x, y), was_picked: was_picked && !m.ctrl && !m.shift };
+    }
+
+    pub fn mouse_up(&mut self, b: Mouse, x: f32, y: f32, m: Mods) {
+        self.ui.mouse = Some((x, y));
+        let id = self.ui.at(x, y);
+        let down = std::mem::take(&mut self.ui.down);
+        let grab = std::mem::take(&mut self.grab);
+        self.ui.hot = id;
+        if b == Mouse::Left {
+            match grab {
+                Grab::Rows { side, pos, was_picked, .. } => {
+                    let p = self.here_mut();
+                    // The press was a click after all, so it selects just this one.
+                    if was_picked && p.picked.count > 1 && pos < p.len() {
+                        p.pick_only(pos);
+                    }
+                    if self.cfg.single_click && !m.ctrl && !m.shift && id == Wid::Row(side, pos as u32) {
+                        self.run(Cmd::Open);
+                    }
+                    return;
+                }
+                Grab::Pin { from, moved: true, .. } => {
+                    if let Some((to, _)) = pin_gap(&self.side, y) {
+                        let pin = self.cfg.pins.remove(from);
+                        self.cfg.pins.insert(if to > from { to - 1 } else { to }.min(self.cfg.pins.len()), pin);
+                        self.changed();
+                    }
+                    return;
+                }
+                Grab::Tab { moved: true, .. } | Grab::Marquee { .. } | Grab::Bar { .. } | Grab::SideEdge | Grab::PreviewEdge | Grab::PaneEdge | Grab::Column { .. } | Grab::Text(_) | Grab::Zoom => return,
+                _ => {}
+            }
+        }
+        if down != id || id == Wid::None {
+            return;
+        }
+        match b {
+            Mouse::Left => self.click(id, m),
+            Mouse::Middle => match id {
+                Wid::Tab(i) => self.close_tab(i as usize),
+                Wid::Side(i) => {
+                    if let Some(p) = self.side.rows.get(i as usize).and_then(|r| r.place()).cloned() {
+                        self.add_tab(vec![p], false);
+                    }
+                }
+                Wid::Crumb(side, i) => {
+                    if let Some(p) = self.tabs[self.tab].panes[side as usize].place.trail().get(i as usize).cloned() {
+                        self.add_tab(vec![p], false);
+                    }
+                }
+                Wid::Row(side, pos) => {
+                    self.activate(side);
+                    if let Some(p) = self.enter(pos as usize) {
+                        self.add_tab(vec![p], false);
+                    }
+                }
+                Wid::Do(Cmd::Back) | Wid::Do(Cmd::Up) => {}
+                _ => {}
+            },
+            Mouse::Right => self.right_click(id),
+            _ => {}
+        }
+    }
+
+    fn right_click(&mut self, id: Wid) {
+        match id {
+            Wid::Row(..) => {
+                let items = self.file_items();
+                self.menu_at_mouse(items);
+            }
+            Wid::Blank(_) if !self.here().place.is_page() => {
+                let items = self.blank_items();
+                self.menu_at_mouse(items);
+            }
+            Wid::Head(..) => {
+                let items = self.column_items();
+                self.menu_at_mouse(items);
+            }
+            Wid::Tab(i) => {
+                let items = self.tab_items(i as usize);
+                self.menu_at_mouse(items);
+            }
+            Wid::Side(i) => {
+                let items = self.side_items(i as usize);
+                self.menu_at_mouse(items);
+            }
+            Wid::SideFold(_) | Wid::SideBlank => {
+                let items = self.section_items();
+                self.menu_at_mouse(items);
+            }
+            _ => {}
+        }
+    }
+
+    fn click(&mut self, id: Wid, m: Mods) {
+        match id {
+            Wid::Do(c) => self.run_from(c, id),
+            Wid::Minimize => self.acts.push(Act::Minimize),
+            Wid::Maximize => self.acts.push(Act::Maximize),
+            Wid::CloseWindow => self.acts.push(Act::Close),
+            Wid::TabClose(i) => self.close_tab(i as usize),
+            Wid::Side(i) => {
+                let Some(r) = self.side.rows.get(i as usize) else { return };
+                match &r.what {
+                    What::Go(p) => {
+                        let p = p.clone();
+                        if m.ctrl {
+                            self.add_tab(vec![p], true);
+                        } else {
+                            self.go(p);
+                        }
+                    }
+                    What::Do(c) => self.run_from(*c, id),
+                    What::Workspace(i) => self.open_workspace(*i),
+                    What::Head { .. } => {}
+                }
+            }
+            Wid::SideFold(i) => {
+                let Some(r) = self.side.rows.get(i as usize) else { return };
+                let id = r.section;
+                if self.cfg.folded.iter().any(|f| f == id) {
+                    self.cfg.folded.retain(|f| f != id);
+                } else {
+                    self.cfg.folded.push(id.into());
+                }
+                self.changed();
+            }
+            Wid::Crumb(side, super::chrome::MORE_CRUMBS) => self.open_crumbs(side, super::chrome::MORE_CRUMBS, id),
+            Wid::Crumb(side, i) => {
+                self.activate(side);
+                if let Some(p) = self.here().place.trail().get(i as usize).cloned() {
+                    self.go(p);
+                }
+            }
+            Wid::CrumbNext(side, i) => self.open_crumbs(side, i, id),
+            Wid::PathBlank(_) => self.run(Cmd::EditPath),
+            Wid::PathHint(i) => {
+                if let Some(p) = self.path.hints.get(i as usize).cloned() {
+                    self.focus = Focus::Files;
+                    self.go(Place::Folder(p));
+                }
+            }
+            Wid::FilterClear(_) => {
+                let App { tabs, tab, cfg, .. } = self;
+                let p = tabs[*tab].pane_mut();
+                p.filter.set("");
+                p.set_filter(cfg);
+                self.focus = Focus::Files;
+            }
+            Wid::RowCheck(side, pos) => {
+                self.activate(side);
+                self.picked_at = self.ui.now;
+                self.here_mut().pick_toggle(pos as usize);
+            }
+            Wid::Group(side, g) => {
+                self.activate(side);
+                let p = self.here_mut();
+                let Some(start) = p.groups.get(g as usize).map(|s| s.start) else { return };
+                let end = p.groups.get(g as usize + 1).map(|s| s.start).unwrap_or(p.len());
+                if !m.ctrl {
+                    p.pick_none();
+                }
+                for pos in start..end {
+                    let i = p.row(pos);
+                    p.picked.set(i, true);
+                }
+                p.cursor = Some(start);
+                p.anchor = start;
+            }
+            Wid::Head(side, c) => {
+                self.activate(side);
+                let p = self.here();
+                let cols = super::files::columns(p, &self.cfg, p.area.w - 12.0);
+                let id = if c == 0 { crate::config::Column::Name } else { cols.get(c as usize - 1).map(|c| c.id).unwrap_or_default() };
+                self.sort_by(id, None);
+            }
+            Wid::PageButton(side, n) => self.page_button(side, n),
+            Wid::Menu(..) | Wid::Swatch(..) => self.menu_click(id),
+            _ => {}
+        }
+    }
+
+    /// `dy` is in wheel notches, positive for down. Touchpads send small fractions of one.
+    pub fn wheel(&mut self, x: f32, y: f32, dy: f32, m: Mods) {
+        self.ui.mouse = Some((x, y));
+        if self.menu.is_some() {
+            return self.menu_wheel(dy * 60.0);
+        }
+        if m.ctrl {
+            return self.run(if dy < 0.0 { Cmd::Bigger } else { Cmd::Smaller });
+        }
+        let smooth = dy.fract() == 0.0;
+        let push = |s: &mut Scroll, step: f32| {
+            if smooth {
+                s.by(dy * step);
+            } else {
+                let to = s.to + dy * step;
+                s.jump(to);
+            }
+        };
+        if self.side.area.contains(x, y) && self.cfg.sidebar {
+            return push(&mut self.side.scroll, 90.0);
+        }
+        for p in &mut self.tabs[self.tab].panes {
+            if p.area.contains(x, y) {
+                let step = if p.view.mode == Mode::Grid { p.flow.step.1.min(170.0) } else { 105.0 };
+                push(&mut p.scroll, step);
+                return;
+            }
+        }
+    }
+
+    /// Returns whether the key was used.
+    pub fn key(&mut self, k: Key) -> bool {
+        if self.menu.is_some() {
+            self.menu_key(k);
+            return true;
+        }
+        if let Some(id) = self.typing_in() {
+            if self.field_key(id, k) {
+                return true;
+            }
+        }
+        if k.code == 0x1b {
+            return self.escape();
+        }
+        if let Some(c) = self.keys.find(k) {
+            // Plain keys belong to the text while something is being typed.
+            if self.typing_in().is_none() || k.ctrl || k.alt || (0x70..=0x87).contains(&k.code) {
+                self.run(c);
+                return true;
+            }
+        }
+        if self.focus == Focus::Files || self.focus == Focus::Filter {
+            return self.list_key(k);
+        }
+        false
+    }
+
+    fn escape(&mut self) -> bool {
+        match self.focus {
+            Focus::Rename => self.finish_rename(false),
+            Focus::Path => self.focus = Focus::Files,
+            _ if !self.here().filter.text.is_empty() => {
+                let App { tabs, tab, cfg, .. } = self;
+                let p = tabs[*tab].pane_mut();
+                p.filter.set("");
+                p.set_filter(cfg);
+                self.focus = Focus::Files;
+            }
+            Focus::Filter => self.focus = Focus::Files,
+            Focus::Files => {
+                if !self.cut.is_empty() {
+                    self.cut.clear();
+                } else {
+                    self.here_mut().pick_none();
+                }
+            }
+        }
+        true
+    }
+
+    fn list_key(&mut self, k: Key) -> bool {
+        let p = self.here_mut();
+        if p.len() == 0 || p.place.is_page() {
+            return false;
+        }
+        let page = (p.area.h / p.flow.step.1.max(1.0)).floor().max(1.0) as i32 - 1;
+        let at = p.cursor.unwrap_or(0).min(p.len() - 1);
+        let fresh = p.cursor.is_none();
+        let to = match k.code {
+            0x25 if p.flow.cols > 1 => p.flow.step(at, -1, 0),
+            0x27 if p.flow.cols > 1 => p.flow.step(at, 1, 0),
+            0x26 if !k.alt => p.flow.step(at, 0, -1),
+            0x28 if !k.alt => p.flow.step(at, 0, 1),
+            0x21 => p.flow.step(at, 0, -page.max(1)),
+            0x22 => p.flow.step(at, 0, page.max(1)),
+            0x24 => 0,
+            0x23 => p.len() - 1,
+            // In a plain list, left and right go out of and into folders.
+            0x25 if !k.ctrl && !k.alt => {
+                self.go_up();
+                return true;
+            }
+            0x27 if !k.ctrl && !k.alt => {
+                if p.picked.count == 1 && p.cursor.is_some_and(|c| p.entry(c).is_dir()) {
+                    self.run(Cmd::Open);
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        let to = if fresh && matches!(k.code, 0x25..=0x28) { 0 } else { to };
+        if k.shift {
+            p.pick_to(to, k.ctrl);
+        } else if k.ctrl {
+            p.cursor = Some(to);
+        } else {
+            p.pick_only(to);
+        }
+        p.reveal();
+        self.ui.show_focus = k.ctrl;
+        self.picked_at = self.ui.now;
+        true
+    }
+
+    /// Editing keys for the field with the keyboard.
+    fn field_key(&mut self, id: Wid, k: Key) -> bool {
+        let now = self.ui.now;
+        match (id, k.code) {
+            (Wid::PathField, 0x0d) => {
+                self.path_enter(k);
+                return true;
+            }
+            (Wid::PathField, 0x26 | 0x28) if !self.path.hints.is_empty() => {
+                let n = self.path.hints.len();
+                self.path.at = match (self.path.at, k.code) {
+                    (None, 0x28) => Some(0),
+                    (None, _) => Some(n - 1),
+                    (Some(i), 0x28) => (i + 1 < n).then_some(i + 1),
+                    (Some(i), _) => i.checked_sub(1),
+                };
+                if let Some(h) = self.path.at.and_then(|i| self.path.hints.get(i)) {
+                    let s = h.to_string_lossy().into_owned();
+                    self.path.field.set(&s);
+                }
+                return true;
+            }
+            (Wid::PathField, 0x09) => {
+                if let Some(h) = self.path.hints.get(self.path.at.unwrap_or(0)) {
+                    let s = format!("{}\\", h.to_string_lossy().trim_end_matches('\\'));
+                    self.path.field.set(&s);
+                    self.path_changed();
+                }
+                return true;
+            }
+            (Wid::RenameField, 0x0d) => {
+                self.finish_rename(true);
+                return true;
+            }
+            (Wid::RenameField, 0x09) => {
+                self.rename_next(k.shift);
+                return true;
+            }
+            (Wid::SearchBox, 0x0d) => {
+                self.filter_enter(k);
+                return true;
+            }
+            // The list stays under control of the arrow keys while filtering it.
+            (Wid::SearchBox, 0x26 | 0x28 | 0x21 | 0x22) => return self.list_key(k),
+            _ => {}
+        }
+        let clip = match (k.ctrl && !k.alt, k.code) {
+            (true, 0x43) | (true, 0x58) => {
+                let Some((f, _)) = self.field_of(id) else { return true };
+                let s = f.selected().to_string();
+                if !s.is_empty() {
+                    if k.code == 0x58 {
+                        f.insert("");
+                    }
+                    self.copy_text(&s);
+                    self.field_changed(id);
+                }
+                return true;
+            }
+            (true, 0x56) => Some(self.clip_text().unwrap_or_default()),
+            _ => None,
+        };
+        let Some((f, _)) = self.field_of(id) else { return false };
+        f.touched = now;
+        let old = f.text.len();
+        let before = f.text.clone();
+        match (k.code, k.ctrl) {
+            (0x25, w) => f.go(if w { Move::WordLeft } else { Move::Left }, k.shift),
+            (0x27, w) => f.go(if w { Move::WordRight } else { Move::Right }, k.shift),
+            (0x24, _) => f.go(Move::Start, k.shift),
+            (0x23, _) => f.go(Move::End, k.shift),
+            (0x08, w) if !k.alt => {
+                f.erase(false, w);
+            }
+            (0x2e, w) if !k.shift => {
+                f.erase(true, w);
+            }
+            (0x41, true) if !k.shift => f.select_all(),
+            (0x5a, true) if !k.shift => {
+                f.undo();
+            }
+            _ => match clip {
+                Some(s) => f.insert(&s),
+                None => return false,
+            },
+        }
+        let _ = old;
+        if self.field_of(id).is_some_and(|(f, _)| f.text != before) {
+            self.field_changed(id);
+        }
+        true
+    }
+
+    fn field_changed(&mut self, id: Wid) {
+        match id {
+            Wid::SearchBox => {
+                let App { tabs, tab, cfg, .. } = self;
+                tabs[*tab].pane_mut().set_filter(cfg);
+                if self.here().filter.text.is_empty() {
+                    self.focus = Focus::Files;
+                }
+            }
+            Wid::PathField => self.path_changed(),
+            Wid::RenameField => {
+                if let Some(r) = &mut self.rename {
+                    r.problem = fileops::name_problem(&r.field.text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A character from the keyboard, after layouts and dead keys.
+    pub fn typed(&mut self, ch: char) {
+        if ch.is_control() || self.menu.is_some() {
+            return;
+        }
+        let now = self.ui.now;
+        if let Some(id) = self.typing_in() {
+            if let Some((f, _)) = self.field_of(id) {
+                f.insert(ch.encode_utf8(&mut [0; 4]));
+                f.touched = now;
+                self.field_changed(id);
+            }
+            return;
+        }
+        if ch == ' ' || self.here().place.is_page() {
+            return;
+        }
+        match self.cfg.typing {
+            Typing::Filter => {
+                self.focus = Focus::Filter;
+                let App { tabs, tab, cfg, .. } = self;
+                let p = tabs[*tab].pane_mut();
+                p.filter.set("");
+                p.filter.insert(ch.encode_utf8(&mut [0; 4]));
+                p.filter.touched = now;
+                p.set_filter(cfg);
+                if !p.order.is_empty() {
+                    p.pick_only(0);
+                }
+            }
+            Typing::Jump => self.jump_to(ch),
+        }
+    }
+
+    /// Moves to the next name that starts with what was typed in quick succession.
+    fn jump_to(&mut self, ch: char) {
+        let now = self.ui.now;
+        if now - self.jump.1 > 0.9 {
+            self.jump.0.clear();
+        }
+        self.jump.0.extend(ch.to_lowercase());
+        self.jump.1 = now;
+        let want = self.jump.0.clone();
+        let p = self.here_mut();
+        let n = p.len();
+        if n == 0 {
+            return;
+        }
+        // The same letter again moves on to the next match.
+        let same = want.chars().all(|c| Some(c) == want.chars().next());
+        let want = if same { want[..want.chars().next().map_or(0, char::len_utf8)].to_string() } else { want };
+        let from = p.cursor.map_or(0, |c| c + (same || want.chars().count() == 1) as usize);
+        let hit = (0..n).map(|k| (from + k) % n).find(|&pos| p.list.name(p.row(pos)).to_lowercase().starts_with(&want));
+        if let Some(pos) = hit {
+            p.pick_only(pos);
+            p.reveal();
+        }
+    }
+}

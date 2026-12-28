@@ -1,0 +1,621 @@
+//! The file list, drawn as details, tiles or a grid.
+
+use std::borrow::Cow;
+use std::path::PathBuf;
+
+use connect::Service;
+use gfx::{hash_of, Align, Color, Corners, FxSet, Rect};
+
+use super::flow::{Flow, Make};
+use super::pane::{Fix, Pane, State};
+use super::place::{known_glyph, Place, PUBLIC_GITHUB};
+use super::world::World;
+use super::{App, Focus, Grab, Rename};
+use crate::cmd::Cmd;
+use crate::config::{Column, Config, Mode};
+use crate::sys::fmt::{self, Ticks};
+use crate::sys::kind::{self, Kind};
+use crate::sys::list::{CLOUD_ONLY, PINNED};
+use crate::ui::icons::Icons;
+use crate::ui::theme::TAGS;
+use crate::ui::wid::Bar;
+use crate::ui::{glyph, Button, Cursor, Ui, Wid};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Col {
+    pub id: Column,
+    pub x: f32,
+    pub w: f32,
+}
+
+/// Which columns a place shows, before checking what fits.
+fn wanted(p: &Pane, cfg: &Config) -> Vec<Column> {
+    match &p.place {
+        Place::Folder(_) => cfg.columns.clone(),
+        Place::Bin => vec![Column::Folder, Column::Modified, Column::Size],
+        Place::Archive { .. } => vec![Column::Modified, Column::Type, Column::Size],
+        Place::Cloud { account, trail } => {
+            let service = cfg.accounts.iter().find(|a| a.id == *account).map(|a| a.service);
+            match service {
+                Some(Service::Gmail | Service::Outlook | Service::Imap) => vec![Column::From, Column::Note, Column::Modified, Column::Size],
+                Some(Service::GitHub) if trail.is_empty() => vec![Column::Note, Column::Modified],
+                None if account.starts_with(PUBLIC_GITHUB) && trail.is_empty() => vec![Column::Note, Column::Modified],
+                Some(Service::GitHub) | None => vec![Column::Type, Column::Size],
+                _ => vec![Column::Modified, Column::Type, Column::Size],
+            }
+        }
+        _ => vec![Column::Folder, Column::Modified, Column::Size],
+    }
+}
+
+/// Lays columns out from the right edge, leaving out the least useful ones when space is tight.
+pub fn columns(p: &Pane, cfg: &Config, width: f32) -> Vec<Col> {
+    let width_of = |c: Column| cfg.widths.get(c.title()).copied().unwrap_or(c.width());
+    let mut cols = wanted(p, cfg);
+    let room = width - 12.0;
+    let least = (width * 0.38).clamp(120.0, 260.0);
+    const DROP: [Column; 10] = [Column::Git, Column::Ext, Column::Created, Column::Type, Column::Tags, Column::Note, Column::From, Column::Folder, Column::Modified, Column::Size];
+    for d in DROP {
+        if room - cols.iter().map(|&c| width_of(c)).sum::<f32>() >= least {
+            break;
+        }
+        cols.retain(|c| *c != d);
+    }
+    let mut x = room - cols.iter().map(|&c| width_of(c)).sum::<f32>();
+    cols.into_iter()
+        .map(|id| {
+            let w = width_of(id);
+            x += w;
+            Col { id, x: x - w, w }
+        })
+        .collect()
+}
+
+/// What a cell says.
+fn cell(c: Column, p: &Pane, i: usize, cfg: &Config, today: Ticks) -> Cow<'static, str> {
+    let e = &p.list.entries[i];
+    let date = |t: Ticks| if cfg.friendly_dates { fmt::friendly_date(t, today) } else { fmt::date(t) };
+    match c {
+        Column::Modified => date(e.modified).into(),
+        Column::Created => date(e.created).into(),
+        Column::Size => e.known_size().map(fmt::size).unwrap_or_default().into(),
+        Column::Type => kind::type_name(e.kind, p.list.ext(i)).to_string().into(),
+        Column::Ext => String::from_utf8_lossy(p.list.ext(i)).to_lowercase().into(),
+        Column::Folder => p.list.dirs.get(e.dir as usize).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default().into(),
+        Column::From => p.list.remote.get(i).map(|r| r.who.clone()).unwrap_or_default().into(),
+        Column::Note => p.list.remote.get(i).map(|r| r.note.clone()).unwrap_or_default().into(),
+        Column::Name | Column::Tags | Column::Git => "".into(),
+    }
+}
+
+/// Everything needed to draw rows, apart from the pane.
+struct Pen<'a> {
+    ui: &'a mut Ui,
+    icons: &'a mut Icons,
+    cfg: &'a Config,
+    world: &'a World,
+    cut: &'a FxSet<PathBuf>,
+    rename: Option<&'a mut Rename>,
+    today: Ticks,
+    /// The pane has the keyboard.
+    active: bool,
+    side: u8,
+}
+
+impl Pen<'_> {
+    fn icon(&mut self, p: &Pane, i: usize, r: Rect, s: f32) {
+        let e = &p.list.entries[i];
+        let mut alpha = if e.is_hidden() { 0.55 } else { 1.0 };
+        if !self.cut.is_empty() && self.cut.contains(&p.list.path(i)) {
+            alpha *= 0.45;
+        }
+        let b = r.center(s, s);
+        if e.is_dir() {
+            let color = p.extra.colors.get(&(i as u32)).map(|&c| TAGS[c as usize % 8].1).unwrap_or(self.ui.t.folder);
+            let known = p.list.dirs.get(e.dir as usize).and_then(|d| {
+                let name = p.list.name_bytes(i);
+                self.world.known.iter().find(|(_, k)| k.file_name().is_some_and(|n| n.as_encoded_bytes() == name) && k.parent() == Some(d)).map(|(k, _)| known_glyph(*k))
+            });
+            self.icons.folder(self.ui, b, s, color, known.filter(|_| s >= 20.0), alpha);
+        } else {
+            self.icons.file(self.ui, b, s, e.kind, p.list.ext(i), alpha);
+        }
+        // Links get the small arrow everyone knows.
+        if e.link || e.kind == Kind::Shortcut {
+            let d = (s * 0.42).clamp(9.0, 22.0);
+            let a = Rect::new(b.x, b.bottom() - d, d, d);
+            let (fill, ink) = (self.ui.t.surface, self.ui.t.link);
+            self.ui.c.round(a, d * 0.25, fill);
+            self.ui.c.icon(glyph::SHARE, a, d * 0.72, ink);
+        }
+    }
+
+    /// The name with matches lit up, keeping its extension in view when it is cut short.
+    fn name(&mut self, p: &Pane, i: usize, r: Rect, style: gfx::Style, c: Color) -> f32 {
+        let name = p.list.name(i);
+        let ext = p.list.ext(i).len();
+        let shown = if !self.cfg.show_ext && ext > 0 { &name[..name.len().saturating_sub(ext + 1)] } else { &name[..] };
+        let tail = if self.cfg.show_ext && ext > 0 { ext + 1 } else { 0 };
+        if !p.query.is_empty() {
+            let fill = self.ui.t.accent.a(0.38);
+            for (a, b) in p.query.marks(shown) {
+                let (xa, xb) = (self.ui.c.measure(&shown[..a], style), self.ui.c.measure(&shown[..b], style));
+                if xa < r.w {
+                    let h = style.size * 1.4;
+                    self.ui.c.round(Rect::new(r.x + xa - 1.0, r.cy() - h * 0.5, (xb - xa + 2.0).min(r.w - xa), h), 3.0, fill);
+                }
+            }
+        }
+        self.ui.c.text_keep_end(shown, tail, r, style, c)
+    }
+
+    fn tags(&mut self, p: &Pane, i: usize, x: f32, cy: f32) -> f32 {
+        let Some(tags) = p.extra.tags.get(&(i as u32)) else { return 0.0 };
+        for (n, &t) in tags.iter().take(4).enumerate() {
+            let c = TAGS[t as usize % 8].1;
+            self.ui.c.round(Rect::new(x + n as f32 * 11.0, cy - 4.0, 8.0, 8.0), 4.0, c);
+        }
+        tags.len().min(4) as f32 * 11.0
+    }
+
+    /// Selection, hover and keyboard highlight behind an item.
+    fn back(&mut self, p: &Pane, pos: usize, r: Rect, radius: f32) {
+        let id = Wid::Row(self.side, pos as u32);
+        self.ui.hit(id, r);
+        let g = self.ui.glow(id);
+        let t = &self.ui.t;
+        if p.is_picked(pos) {
+            let c = if self.active { t.select.mix(t.select_hover, g) } else { t.select_dim };
+            // Rows selected next to each other read as one block.
+            let joined = |q: usize| p.flow.cols == 1 && p.flow.mode == Mode::Details && q < p.len() && p.is_picked(q) && (p.flow.rect(q).y - p.flow.rect(pos).y).abs() < p.flow.step.1 * 1.5;
+            let (up, down) = (pos > 0 && joined(pos - 1), joined(pos + 1));
+            let corners = match (up, down) {
+                (false, false) => Corners::ALL,
+                (true, false) => Corners::BOTTOM,
+                (false, true) => Corners::TOP,
+                (true, true) => Corners(0),
+            };
+            self.ui.c.round_some(r, radius, corners, c);
+        } else {
+            self.ui.wash(id, r, radius);
+        }
+        if self.active && p.cursor == Some(pos) && self.ui.show_focus {
+            let c = self.ui.t.link.a(0.8);
+            self.ui.c.stroke(r.inset(0.5, 0.5), radius, c);
+        }
+    }
+
+    fn rename_box(&mut self, r: Rect, style: gfx::Style) {
+        let Some(re) = self.rename.as_deref_mut() else { return };
+        let (fill, edge) = (self.ui.t.surface, if re.problem.is_some() { self.ui.t.bad } else { self.ui.t.link });
+        self.ui.c.round(r, 5.0, fill);
+        self.ui.c.stroke(r, 5.0, edge);
+        self.ui.field(Wid::RenameField, &mut re.field, r.inset(6.0, 1.0), "", true, style);
+    }
+
+    fn details(&mut self, p: &Pane, pos: usize, r: Rect, cols: &[Col]) {
+        let i = p.row(pos);
+        self.back(p, pos, r, 6.0);
+        let mut b = r.inset(10.0, 0.0);
+        if self.cfg.checkboxes {
+            self.checkbox(p, pos, b.cut_left(24.0));
+        }
+        let s = self.cfg.density.icon();
+        let icon = b.cut_left(s);
+        self.icon(p, i, icon, s);
+        b.cut_left(10.0);
+        let right = cols.first().map(|c| r.x + c.x - 8.0).unwrap_or(b.right());
+        b.w = (right - b.x).max(20.0);
+        let (body, small) = (self.ui.f.body, self.ui.f.small);
+        let (text, text2) = (self.ui.t.text, self.ui.t.text2);
+        if self.rename.as_ref().is_some_and(|re| re.pane == p.id && re.row == i) {
+            let h = 24.0f32.min(r.h);
+            self.rename_box(Rect::new(b.x - 7.0, b.cy() - h * 0.5, b.w + 7.0, h), body);
+        } else {
+            let badges = p.extra.tags.get(&(i as u32)).map_or(0.0, |t| t.len().min(4) as f32 * 11.0 + 6.0);
+            let git = p.extra.git.get(&(i as u32)).copied();
+            let extra = badges + if git.is_some() { 18.0 } else { 0.0 };
+            let name = Rect::new(b.x, b.y, (b.w - extra).max(20.0), b.h);
+            let alpha = if p.list.entries[i].is_hidden() { 0.6 } else { 1.0 };
+            let mut x = name.x + self.name(p, i, name, body, text.a(alpha)) + 8.0;
+            x += self.tags(p, i, x, b.cy());
+            if let Some(g) = git {
+                let (c, _) = git_mark(self.ui, g);
+                let f = self.ui.f.tiny;
+                let s = (g as char).to_string();
+                self.ui.c.text(&s, Rect::new(x + 2.0, b.y, 14.0, b.h), f, Align::Left, c);
+            }
+        }
+        for c in cols {
+            let mut q = Rect::new(r.x + c.x, r.y, c.w - 12.0, r.h);
+            if c.id == Column::Tags {
+                self.tags(p, i, q.x, q.cy());
+                continue;
+            }
+            if c.id == Column::Git {
+                if let Some(&g) = p.extra.git.get(&(i as u32)) {
+                    let (ink, word) = git_mark(self.ui, g);
+                    self.ui.c.text(word, q, small, Align::Left, ink);
+                }
+                continue;
+            }
+            let s = cell(c.id, p, i, self.cfg, self.today);
+            // Where the contents are kept, for files synced with a cloud drive.
+            let attrs = p.list.entries[i].attrs;
+            if c.id == Column::Size && attrs & (CLOUD_ONLY | PINNED) != 0 && p.on_disk() {
+                let mark = q.cut_right(14.0);
+                let ink = self.ui.t.text3;
+                self.ui.c.icon(if attrs & CLOUD_ONLY != 0 { glyph::CLOUD } else { glyph::PIN }, mark, 11.0, ink);
+                q.cut_right(6.0);
+            }
+            let align = if c.id == Column::Size { Align::Right } else { Align::Left };
+            self.ui.c.text(&s, q, small, align, text2);
+        }
+    }
+
+    fn checkbox(&mut self, p: &Pane, pos: usize, r: Rect) {
+        let id = Wid::RowCheck(self.side, pos as u32);
+        self.ui.hit(id, r);
+        let on = p.is_picked(pos);
+        if on || p.picked.count > 0 || self.ui.hot == id || self.ui.hot == Wid::Row(self.side, pos as u32) {
+            let c = self.ui.t.accent;
+            self.ui.check(Rect::new(r.x - 2.0, r.y, 18.0, r.h), on, c);
+        }
+    }
+
+    fn tile(&mut self, p: &Pane, pos: usize, r: Rect) {
+        let i = p.row(pos);
+        self.back(p, pos, r, 8.0);
+        let mut b = r.inset(8.0, 0.0);
+        let icon = b.cut_left(42.0);
+        self.icon(p, i, icon, 38.0);
+        b.cut_left(8.0);
+        let (body, small) = (self.ui.f.body, self.ui.f.small);
+        let (text, text3) = (self.ui.t.text, self.ui.t.text3);
+        let e = p.list.entries[i];
+        let line = Rect::new(b.x, r.cy() - 18.0, b.w, 18.0);
+        if self.rename.as_ref().is_some_and(|re| re.pane == p.id && re.row == i) {
+            self.rename_box(Rect::new(b.x - 6.0, line.y - 2.0, b.w + 6.0, 22.0), body);
+        } else {
+            let badges = p.extra.tags.get(&(i as u32)).map_or(0.0, |t| t.len().min(4) as f32 * 11.0 + 4.0);
+            let w = self.name(p, i, Rect::new(line.x, line.y, line.w - badges, line.h), body, text.a(if e.is_hidden() { 0.6 } else { 1.0 }));
+            self.tags(p, i, line.x + w + 6.0, line.cy());
+        }
+        let about = match (e.is_dir(), e.known_size()) {
+            (_, Some(s)) => format!("{}  \u{b7}  {}", kind::type_name(e.kind, p.list.ext(i)), fmt::size(s)),
+            (true, None) => cell(Column::Modified, p, i, self.cfg, self.today).into_owned(),
+            (false, None) => kind::type_name(e.kind, p.list.ext(i)).to_string(),
+        };
+        self.ui.c.text(&about, Rect::new(b.x, r.cy() + 1.0, b.w, 17.0), small, Align::Left, text3);
+    }
+
+    fn grid(&mut self, p: &Pane, pos: usize, r: Rect) {
+        let i = p.row(pos);
+        self.back(p, pos, r, 9.0);
+        let s = p.view.icon;
+        let art = Rect::new(r.x, r.y + 9.0, r.w, s);
+        let e = p.list.entries[i];
+        self.icon(p, i, art, (s * 0.82).min(140.0));
+        let (body, text) = (self.ui.f.body, self.ui.t.text);
+        let label = Rect::new(r.x + 7.0, art.bottom() + 7.0, r.w - 14.0, 34.0);
+        if self.rename.as_ref().is_some_and(|re| re.pane == p.id && re.row == i) {
+            self.rename_box(Rect::new(label.x - 3.0, label.y - 3.0, label.w + 6.0, 24.0), body);
+            return;
+        }
+        let name = p.list.name(i);
+        let ext = p.list.ext(i).len();
+        let shown = if !self.cfg.show_ext && ext > 0 { &name[..name.len().saturating_sub(ext + 1)] } else { &name[..] };
+        let c = text.a(if e.is_hidden() { 0.6 } else { 1.0 });
+        let lines = self.ui.c.wrap(shown, body, label.w, 2);
+        let n = lines.len();
+        for (k, (a, b)) in lines.into_iter().enumerate() {
+            let line = Rect::new(label.x, label.y + k as f32 * 17.0, label.w, 17.0);
+            if k + 1 == n && b < shown.len() {
+                // Too long even for two lines: keep the end, which often tells files apart.
+                let rest = &shown[a..];
+                let tail = rest.char_indices().rev().nth(7).map_or(0, |(j, _)| rest.len() - j);
+                self.ui.c.text_keep_end(rest, tail, line, body, c);
+            } else {
+                self.ui.c.text(shown[a..b].trim(), line, body, Align::Center, c);
+            }
+        }
+        let tags = p.extra.tags.get(&(i as u32)).map_or(0, |t| t.len().min(4)) as f32;
+        self.tags(p, i, r.right() - 8.0 - tags * 11.0, r.y + 12.0);
+        if self.cfg.checkboxes {
+            self.checkbox(p, pos, Rect::new(r.x + 8.0, r.y + 6.0, 20.0, 20.0));
+        }
+    }
+}
+
+/// The colour and word for a git status letter.
+fn git_mark(ui: &Ui, g: u8) -> (Color, &'static str) {
+    match g {
+        b'M' => (ui.t.warn, "Modified"),
+        b'A' => (ui.t.good, "Added"),
+        b'?' => (ui.t.good, "New"),
+        b'D' => (ui.t.bad, "Deleted"),
+        b'R' => (ui.t.link, "Renamed"),
+        b'U' => (ui.t.bad, "Conflict"),
+        b'!' => (ui.t.text3, "Ignored"),
+        _ => (ui.t.text3, ""),
+    }
+}
+
+/// A message in the middle of an area, with up to two buttons under it.
+pub fn notice(ui: &mut Ui, r: Rect, ch: char, title: &str, text: &str, buttons: &[(Wid, &str, Button)]) {
+    let w = (r.w - 40.0).clamp(80.0, 380.0);
+    let h = 116.0 + if buttons.is_empty() { 0.0 } else { 46.0 };
+    let b = r.center(w, h);
+    let disc = Rect::new(b.cx() - 26.0, b.y, 52.0, 52.0);
+    let (wash, c1, c2, c3) = (ui.t.hover, ui.t.text, ui.t.text2, ui.t.text3);
+    ui.c.round(disc, 26.0, wash);
+    ui.c.icon(ch, disc, 22.0, c3);
+    let (strong, body) = (ui.f.strong, ui.f.body);
+    ui.c.text(title, Rect::new(b.x, disc.bottom() + 12.0, b.w, 20.0), strong, Align::Center, c1);
+    let used = ui.para(text, Rect::new(b.x, disc.bottom() + 35.0, b.w, 60.0), body, 18.0, 3, Align::Center, c2);
+    let widths: Vec<f32> = buttons.iter().map(|x| ui.button_width(x.1, false)).collect();
+    let mut x = b.cx() - (widths.iter().sum::<f32>() + 8.0 * widths.len().saturating_sub(1) as f32) * 0.5;
+    for ((id, label, kind), w) in buttons.iter().zip(widths) {
+        ui.button(*id, Rect::new(x, disc.bottom() + 47.0 + used, w, 32.0), label, None, *kind, true);
+        x += w + 8.0;
+    }
+}
+
+impl App {
+    pub fn draw_panes(&mut self, r: Rect) {
+        let t = &self.tabs[self.tab];
+        if t.panes.len() == 1 {
+            self.draw_sheet(0, r, false);
+            return;
+        }
+        let gap = 8.0;
+        let w = ((r.w - gap) * t.share).round();
+        let (a, b) = (Rect::new(r.x, r.y, w, r.h), Rect::new(r.x + w + gap, r.y, r.w - w - gap, r.h));
+        self.draw_sheet(0, a, true);
+        self.draw_sheet(1, b, true);
+        self.ui.hit_with(Wid::PaneEdge, Rect::new(a.right() - 1.0, r.y, gap + 2.0, r.h), Cursor::SizeH, None);
+    }
+
+    fn draw_sheet(&mut self, side: u8, r: Rect, split: bool) {
+        let active = self.tabs[self.tab].active == side as usize;
+        let ui = &mut self.ui;
+        let (fill, edge, radius) = (ui.t.surface, if split && active { ui.t.link.a(0.7) } else { ui.t.border }, ui.corner);
+        ui.c.round(r, radius, fill);
+        ui.c.stroke(r, radius, edge);
+        ui.hit(Wid::Blank(side), r);
+        let mut r = r.inset(1.0, 1.0);
+        if split {
+            let mut top = r.cut_top(36.0);
+            let c = ui.t.border;
+            ui.c.line_h(top.x, top.bottom() - 1.0, top.w, c);
+            let x = top.cut_right(36.0).center(26.0, 26.0);
+            ui.icon_button(Wid::PageButton(side, 200), x, glyph::CLOSE, 9.0, "Close this side", true, false);
+            self.draw_crumbs(side, top);
+        }
+        if self.tabs[self.tab].panes[side as usize].place.is_page() {
+            let title = self.names().title(&self.tabs[self.tab].panes[side as usize].place);
+            notice(&mut self.ui, r, glyph::HOME, &title, "This page is on its way.", &[]);
+            return;
+        }
+        self.draw_list(side, r);
+    }
+
+    fn draw_list(&mut self, side: u8, mut r: Rect) {
+        let App { ui, icons, tabs, tab, cfg, world, cut, rename, focus, grab, .. } = self;
+        let t = &mut tabs[*tab];
+        let active = t.active == side as usize;
+        let p = &mut t.panes[side as usize];
+        let today = fmt::today();
+        let details = p.view.mode == Mode::Details;
+        let cols = if details { columns(p, cfg, r.w - 12.0) } else { Vec::new() };
+        if details {
+            let head = r.cut_top(33.0);
+            draw_head(ui, side, p, cfg, head, &cols);
+        }
+        p.area = r;
+        if let State::Failed { title, text, fix } = &p.state {
+            let retry = [(Wid::PageButton(side, 0), "Try again", Button::Plain)];
+            let sign_in = [(Wid::PageButton(side, 1), "Reconnect", Button::Main)];
+            let password = [(Wid::PageButton(side, 2), "Enter password", Button::Main)];
+            let buttons = match fix {
+                Fix::Nothing => &[][..],
+                Fix::Retry => &retry,
+                Fix::Reconnect => &sign_in,
+                Fix::Password => &password,
+            };
+            notice(ui, r, glyph::WARNING, title, text, buttons);
+            return;
+        }
+        let loading = matches!(p.state, State::Loading) && ui.now - p.since > 0.12;
+        if loading {
+            let c = ui.t.link;
+            ui.bar(Rect::new(r.x + 8.0, r.y + 1.0, r.w - 16.0, 2.0), -1.0, c);
+        }
+        if p.order.is_empty() {
+            p.flow = Flow::default();
+            if matches!(p.state, State::Loading) {
+                if ui.now - p.since > 0.6 {
+                    let c = ui.t.text3;
+                    let f = ui.f.body;
+                    ui.c.text("Loading\u{2026}", r, f, Align::Center, c);
+                }
+                return;
+            }
+            draw_empty(ui, side, p, r);
+            return;
+        }
+
+        let starts: Vec<usize> = p.groups.iter().map(|g| g.start).collect();
+        p.flow = Flow::new(Make { mode: p.view.mode, width: r.w - 8.0, row: cfg.density.row(), icon: p.view.icon, n: p.order.len(), groups: &starts });
+        // Room at the end for the bar that floats over the list.
+        let bar = if cfg.action_bar && p.picked.count > 0 { 58.0 } else { 0.0 };
+        let content = p.flow.height + bar;
+        p.scroll.step(ui, content, r.h);
+        let top = p.scroll.at;
+        ui.c.push_clip(r);
+        let rename = rename.as_mut().filter(|re| re.pane == p.id && *focus == Focus::Rename);
+        let mut pen = Pen { ui, icons, cfg, world, cut, rename, today, active: active && ui_has_files(*focus), side };
+        for pos in p.flow.range(top, top + r.h) {
+            let q = p.flow.rect(pos).offset(r.x, r.y - top);
+            match p.flow.mode {
+                Mode::Details => pen.details(p, pos, q, &cols),
+                Mode::Tiles => pen.tile(p, pos, q),
+                Mode::Grid => pen.grid(p, pos, q),
+            }
+        }
+        let ui = pen.ui;
+        // Headings stay at the top until the next one pushes them away.
+        if p.flow.head > 0.0 {
+            let (now, end) = p.flow.part_at(top.max(0.0));
+            let heads: Vec<(usize, f32)> = p.flow.heads(top, top + r.h).filter(|h| h.0 != now).chain([(now, top.min(end - p.flow.head).max(0.0))]).collect();
+            for (g, y) in heads {
+                let b = Rect::new(r.x, r.y + y - top, r.w - 12.0, p.flow.head);
+                let stuck = g == now && top > 0.5;
+                if stuck {
+                    let c = ui.t.surface;
+                    ui.c.fill(Rect::new(b.x, b.y, r.w, b.h - 3.0), c);
+                }
+                let id = Wid::Group(side, g as u16);
+                ui.hit(id, b);
+                let end = p.groups.get(g + 1).map(|n| n.start).unwrap_or(p.order.len());
+                let (c1, c2) = (ui.t.text2, ui.t.text3);
+                let glow = ui.glow(id);
+                let strong = ui.f.strong;
+                let w = ui.c.text(&p.groups[g].title, Rect::new(b.x + 16.0, b.y + 2.0, b.w - 80.0, b.h - 6.0), strong, Align::Left, c1.mix(ui.t.text, glow));
+                ui.small(&fmt::count((end - p.groups[g].start) as u64), Rect::new(b.x + 26.0 + w, b.y + 2.0, 60.0, b.h - 6.0), c2);
+                if stuck {
+                    let c = ui.t.border;
+                    ui.c.line_h(b.x, b.bottom() - 4.0, r.w, c);
+                }
+            }
+        }
+        if let Grab::Marquee { side: s, from, .. } = grab {
+            if let (true, Some(m)) = (*s == side, ui.mouse) {
+                let q = marquee(*from, (m.0, m.1 + top - r.y)).offset(0.0, r.y - top);
+                let (fill, edge) = (ui.t.accent.a(0.16), ui.t.link.a(0.8));
+                ui.c.round(q, 3.0, fill);
+                ui.c.stroke(q, 3.0, edge);
+            }
+        }
+        ui.c.pop_clip();
+        p.scroll.bar(ui, Wid::Bar(Bar::Pane(side)), r);
+        if active {
+            self.draw_actions(r);
+        }
+    }
+
+    /// Common actions for what is selected, floating over the bottom of the list.
+    fn draw_actions(&mut self, r: Rect) {
+        let p = self.here();
+        let n = p.picked.count;
+        let show = self.cfg.action_bar && n > 0 && r.w > 380.0 && self.rename.is_none() && self.grab == Grab::None;
+        let key = hash_of(&("actions", p.id));
+        // A double click selects too, so wait a little before showing up.
+        let waited = self.ui.now - self.picked_at > 0.28;
+        if show && !waited {
+            self.ui.wake_in(0.3 - (self.ui.now - self.picked_at));
+        }
+        let v = self.ui.ease(key, 0.0, (show && waited) as u8 as f32, 0.05);
+        if v < 0.02 || n == 0 {
+            return;
+        }
+        let cmds = self.actions();
+        let label = if n == 1 { "1 selected".to_string() } else { format!("{} selected", fmt::count(n as u64)) };
+        let f = self.ui.f.strong;
+        let lw = self.ui.c.measure(&label, f);
+        let w = lw + 44.0 + cmds.len() as f32 * 36.0 + 10.0;
+        let b = Rect::new(r.cx() - w * 0.5, r.bottom() - 56.0 + (1.0 - v) * 10.0, w, 44.0);
+        let old = self.ui.c.set_fade(v);
+        self.ui.panel(b, 13.0);
+        self.ui.hit(Wid::Solid, b);
+        let c = self.ui.t.text;
+        self.ui.c.text(&label, Rect::new(b.x + 16.0, b.y, lw + 2.0, b.h), f, Align::Left, c);
+        let mut x = b.x + 16.0 + lw + 12.0;
+        let line = self.ui.t.border;
+        self.ui.c.line_v(x, b.y + 11.0, b.h - 22.0, line);
+        x += 10.0;
+        for c in cmds {
+            self.cmd_button(c, Rect::new(x, b.cy() - 17.0, 34.0, 34.0), 15.0, true, false);
+            x += 36.0;
+        }
+        self.ui.c.set_fade(old);
+    }
+}
+
+fn ui_has_files(f: Focus) -> bool {
+    matches!(f, Focus::Files | Focus::Rename | Focus::Filter)
+}
+
+/// The rectangle between two corners.
+pub fn marquee(a: (f32, f32), b: (f32, f32)) -> Rect {
+    Rect::new(a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs())
+}
+
+fn draw_head(ui: &mut Ui, side: u8, p: &Pane, cfg: &Config, r: Rect, cols: &[Col]) {
+    let c = ui.t.border;
+    ui.c.line_h(r.x, r.bottom() - 1.0, r.w, c);
+    let x0 = r.x + 6.0;
+    let name = Col { id: Column::Name, x: 10.0, w: cols.first().map(|c| c.x).unwrap_or(r.w - 12.0) - 10.0 };
+    for (i, c) in std::iter::once(&name).chain(cols).enumerate() {
+        let b = Rect::new(x0 + c.x - 8.0, r.y + 3.0, c.w - 2.0, r.h - 7.0);
+        let id = Wid::Head(side, i as u8);
+        ui.hit(id, b);
+        ui.wash(id, b, 6.0);
+        let on = p.view.sort == c.id && p.sets.is_empty();
+        let g = ui.glow(id);
+        let ink = if on { ui.t.text2 } else { ui.t.text3.mix(ui.t.text2, g) };
+        let title = match (c.id, &p.place) {
+            (Column::Folder, Place::Bin) => "Original location",
+            (Column::Modified, Place::Bin) => "Deleted",
+            (Column::Note, Place::Cloud { .. }) if cols.iter().any(|c| c.id == Column::From) => "Subject",
+            (Column::Modified, Place::Cloud { .. }) if cols.iter().any(|c| c.id == Column::From) => "Received",
+            (id, _) => id.title(),
+        };
+        let mut t = b.inset(8.0, 0.0);
+        let small = ui.f.small;
+        let right = c.id == Column::Size;
+        if right {
+            t.w -= 2.0;
+        }
+        let w = ui.c.measure(title, small);
+        ui.c.text(title, t, small, if right { Align::Right } else { Align::Left }, ink);
+        if on {
+            let ch = if p.view.down { glyph::DOWN } else { glyph::CHEVRON_UP };
+            let ax = if right { t.right() - w - 16.0 } else { t.x + w + 5.0 };
+            let c = ui.t.link;
+            if ax + 10.0 < b.right() {
+                ui.c.icon(ch, Rect::new(ax, b.y, 10.0, b.h), 7.5, c);
+            }
+        }
+        if i > 0 {
+            let id = Wid::HeadEdge(side, i as u8);
+            let e = Rect::new(b.x - 4.0, r.y, 7.0, r.h - 1.0);
+            ui.hit_with(id, e, Cursor::SizeH, None);
+            let g = if ui.down == id { 1.0 } else { ui.glow(id) };
+            let c = ui.t.border.mix(ui.t.link, g);
+            ui.c.line_v(b.x - 1.0, r.y + 9.0, r.h - 18.0, c);
+        }
+    }
+    let _ = cfg;
+}
+
+fn draw_empty(ui: &mut Ui, side: u8, p: &Pane, r: Rect) {
+    if !p.query.is_empty() {
+        let deeper = matches!(p.place, Place::Folder(_)) || p.caps.search;
+        let buttons = [(Wid::PageButton(side, 3), "Search subfolders", Button::Main), (Wid::FilterClear(side), "Clear", Button::Plain)];
+        let text = if deeper { "Nothing here has that in its name. It might be further down." } else { "Nothing here has that in its name." };
+        notice(ui, r, glyph::SEARCH, "No matches", text, if deeper { &buttons } else { &buttons[1..] });
+        return;
+    }
+    let (ch, title, text) = match &p.place {
+        Place::Bin => (glyph::DELETE, "The Recycle Bin is empty", "Deleted files wait here until you empty it."),
+        Place::Recent => (glyph::RECENT, "Nothing recent yet", "Files you open will show up here."),
+        Place::Tag(_) => (glyph::TAG, "Nothing has this tag", "Select files and press Ctrl+J to tag them."),
+        Place::Search { .. } => (glyph::SEARCH, "Nothing found", "Try fewer or different words."),
+        Place::Twins(_) => (glyph::STACK, "No duplicates", "Every file here is different."),
+        Place::Archive { .. } => (glyph::ZIP, "Nothing in here", ""),
+        _ => (glyph::FOLDER, "This folder is empty", "Drop files here, or start with something new."),
+    };
+    let new = [(Wid::Do(Cmd::NewFolder), "New folder", Button::Plain), (Wid::Do(Cmd::Paste), "Paste", Button::Plain)];
+    notice(ui, r, ch, title, text, if matches!(p.place, Place::Folder(_)) { &new } else { &[] });
+}

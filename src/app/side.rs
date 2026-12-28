@@ -1,0 +1,334 @@
+//! The sidebar: pinned folders, drives, cloud accounts, tags and saved searches.
+
+use connect::Service;
+use gfx::{Color, Rect};
+
+use super::place::{drive_glyph, service_glyph, Names, Place};
+use super::{App, Grab};
+use crate::cmd::Cmd;
+use crate::config::Config;
+use crate::sys::fmt;
+use crate::ui::theme::TAGS;
+use crate::ui::wid::Bar;
+use crate::ui::{glyph, Cursor, Scroll, Ui, Wid};
+
+/// Searches everyone gets: name, what it looks for, symbol.
+pub const SMART: [(&str, &str, char); 4] = [
+    ("New this week", "is:file date:week", glyph::CALENDAR),
+    ("Large files", "is:file size:>500mb", glyph::CHART),
+    ("Documents", "kind:documents", glyph::DOCUMENT),
+    ("Screenshots", "kind:image screenshot", glyph::PICTURE),
+];
+
+/// Every section, with the name it has in the settings file.
+pub const SECTIONS: [(&str, &str); 8] = [
+    ("pinned", "Pinned"),
+    ("drives", "This PC"),
+    ("cloud", "Cloud"),
+    ("mail", "Mail attachments"),
+    ("code", "Code"),
+    ("tags", "Tags"),
+    ("smart", "Smart folders"),
+    ("workspaces", "Workspaces"),
+];
+
+pub struct Row {
+    pub what: What,
+    pub title: String,
+    pub glyph: char,
+    pub tint: Option<Color>,
+    /// How full a drive is.
+    pub used: Option<f32>,
+    pub note: String,
+    pub section: &'static str,
+    /// Position within its section, for reordering.
+    pub index: usize,
+}
+
+pub enum What {
+    Head { folded: bool },
+    Go(Place),
+    Do(Cmd),
+    Workspace(usize),
+}
+
+impl Row {
+    fn new(what: What, title: impl Into<String>, glyph: char, section: &'static str, index: usize) -> Self {
+        Self { what, title: title.into(), glyph, tint: None, used: None, note: String::new(), section, index }
+    }
+    fn height(&self) -> f32 {
+        match self.what {
+            What::Head { .. } => 34.0,
+            _ if self.used.is_some() => 42.0,
+            _ => 31.0,
+        }
+    }
+    pub fn place(&self) -> Option<&Place> {
+        match &self.what {
+            What::Go(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+pub struct Side {
+    pub rows: Vec<Row>,
+    /// Settings or drives changed, so the rows have to be made again.
+    pub stale: bool,
+    pub scroll: Scroll,
+    pub area: Rect,
+}
+
+impl Default for Side {
+    fn default() -> Self {
+        Self { rows: Vec::new(), stale: true, scroll: Scroll::default(), area: Rect::default() }
+    }
+}
+
+fn is_mail(s: Service) -> bool {
+    matches!(s, Service::Gmail | Service::Outlook | Service::Imap)
+}
+
+pub fn make(cfg: &Config, names: Names) -> Vec<Row> {
+    let world = names.world;
+    let go = |p: Place, section, index| {
+        let (title, glyph) = (names.title(&p), names.glyph(&p));
+        Row::new(What::Go(p), title, glyph, section, index)
+    };
+    let mut out = vec![go(Place::Home, "", 0), go(Place::Recent, "", 1)];
+    for id in &cfg.sections {
+        let Some(&(id, title)) = SECTIONS.iter().find(|s| s.0 == id) else { continue };
+        let mut rows: Vec<Row> = Vec::new();
+        match id {
+            "pinned" => {
+                for (i, pin) in cfg.pins.iter().enumerate() {
+                    let mut r = go(Place::Folder(pin.path.clone()), id, i);
+                    if !pin.name.is_empty() {
+                        r.title = pin.name.clone();
+                    }
+                    r.tint = cfg.folder_colors.get(&pin.path.to_string_lossy().to_lowercase()).map(|&c| TAGS[c as usize % 8].1);
+                    rows.push(r);
+                }
+            }
+            "drives" => {
+                for (i, d) in world.drives.iter().enumerate() {
+                    let mut r = Row::new(What::Go(Place::Folder(d.root.clone())), d.title(), drive_glyph(d.kind), id, i);
+                    if d.total > 0 {
+                        r.used = Some(d.used_part());
+                        r.note = format!("{} free", fmt::size(d.free));
+                    }
+                    rows.push(r);
+                }
+                for (i, (name, path)) in world.linux.iter().enumerate() {
+                    rows.push(Row::new(What::Go(Place::Folder(path.clone())), name.clone(), glyph::LINUX, id, 100 + i));
+                }
+            }
+            "cloud" => {
+                for (i, s) in world.synced.iter().enumerate() {
+                    rows.push(Row::new(What::Go(Place::Folder(s.path.clone())), s.name.clone(), glyph::CLOUD, id, i));
+                }
+                for (i, a) in cfg.accounts.iter().enumerate().filter(|(_, a)| matches!(a.service, Service::GoogleDrive | Service::OneDrive | Service::Rclone)) {
+                    rows.push(Row::new(What::Go(Place::Cloud { account: a.id.clone(), trail: Vec::new() }), a.label.clone(), service_glyph(a.service), id, 100 + i));
+                }
+                rows.push(Row::new(What::Do(Cmd::Accounts), "Connect an account\u{2026}", glyph::ADD, id, 999));
+            }
+            "mail" | "code" => {
+                for (i, a) in cfg.accounts.iter().enumerate().filter(|(_, a)| if id == "mail" { is_mail(a.service) } else { a.service == Service::GitHub }) {
+                    rows.push(Row::new(What::Go(Place::Cloud { account: a.id.clone(), trail: Vec::new() }), a.label.clone(), service_glyph(a.service), id, i));
+                }
+            }
+            "tags" => {
+                let used = |t: u8| cfg.tags.values().any(|v| v.contains(&t)) || cfg.tag_names.get(t as usize).is_some_and(|n| !n.is_empty());
+                for t in (0..TAGS.len() as u8).filter(|&t| used(t)) {
+                    let mut r = go(Place::Tag(t), id, t as usize);
+                    r.glyph = glyph::DOT;
+                    r.tint = Some(TAGS[t as usize].1);
+                    rows.push(r);
+                }
+            }
+            "smart" => {
+                for (i, (name, text, glyph)) in SMART.iter().enumerate() {
+                    rows.push(Row::new(What::Go(Place::Search { text: (*text).into(), within: None }), *name, *glyph, id, i));
+                }
+                for (i, s) in cfg.searches.iter().enumerate() {
+                    rows.push(Row::new(What::Go(Place::Search { text: s.text.clone(), within: None }), s.name.clone(), glyph::SEARCH, id, 100 + i));
+                }
+            }
+            _ => rows.extend(cfg.workspaces.iter().enumerate().map(|(i, w)| Row::new(What::Workspace(i), w.name.clone(), glyph::TILES, id, i))),
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        let folded = cfg.folded.iter().any(|f| f == id);
+        out.push(Row::new(What::Head { folded }, title, ' ', id, 0));
+        if !folded {
+            out.append(&mut rows);
+        }
+    }
+    out.push(Row::new(What::Head { folded: false }, "", ' ', "end", 0));
+    out.push(go(Place::Bin, "end", 0));
+    out
+}
+
+/// Three lines growing shorter: what falls through a sieve.
+pub fn draw_mark(ui: &mut Ui, r: Rect) {
+    let k = r.w / 20.0;
+    let (a, b) = (ui.t.accent.mix(Color::WHITE, 0.16), ui.t.accent.mix(Color::BLACK, 0.08));
+    ui.c.shaded(r, 5.5 * k, gfx::Corners::ALL, a, b);
+    let ink = ui.t.on_accent;
+    for (i, w) in [10.5, 7.0, 3.5].into_iter().enumerate() {
+        ui.c.round(Rect::new(r.cx() - w * 0.5 * k, r.y + (5.6 + i as f32 * 3.7) * k, w * k, 1.7 * k), 0.85 * k, ink);
+    }
+}
+
+impl App {
+    pub fn draw_side(&mut self, mut r: Rect) {
+        if std::mem::take(&mut self.side.stale) {
+            self.side.rows = make(&self.cfg, Names { cfg: &self.cfg, world: &self.world });
+        }
+        let mut top = r.cut_top(44.0);
+        self.ui.hit(Wid::Drag, top);
+        top.cut_left(16.0);
+        let mark = top.cut_left(20.0).center(20.0, 20.0);
+        draw_mark(&mut self.ui, mark);
+        top.cut_left(9.0);
+        let (c, style) = (self.ui.t.text, gfx::Style::new(gfx::Family::Display, 14.5, 600));
+        let toggle = top.cut_right(38.0).center(28.0, 28.0);
+        self.ui.c.text("Sift", top, style, gfx::Align::Left, c);
+        self.cmd_button(Cmd::ToggleSidebar, toggle, 14.0, true, false);
+
+        // The way in to everything: files, folders, accounts and commands.
+        let find = r.cut_top(44.0).inset(10.0, 4.0);
+        let find = Rect::new(find.x, find.y, find.w - 4.0, 34.0);
+        let id = Wid::Do(Cmd::Search);
+        self.ui.hit(id, find);
+        self.ui.field_box(find, false);
+        self.ui.wash(id, find, 8.0);
+        let mut b = find.inset(11.0, 0.0);
+        let icon = b.cut_left(14.0);
+        let (c2, c3) = (self.ui.t.text2, self.ui.t.text3);
+        self.ui.c.icon(glyph::SEARCH, icon, 13.0, c2);
+        b.cut_left(9.0);
+        let keys = self.keys.label(Cmd::Search).replace('+', " ");
+        let f = self.ui.f.tiny;
+        let kw = self.ui.c.measure(&keys, f);
+        let key = b.cut_right(kw);
+        self.ui.c.text(&keys, key, f, gfx::Align::Left, c3);
+        self.ui.text("Search everything", b, c3);
+
+        let mut foot = r.cut_bottom(44.0).inset(12.0, 6.0);
+        foot.w -= 4.0;
+        for c in [Cmd::Settings, Cmd::NextTheme, Cmd::Keyboard] {
+            let b = foot.cut_left(34.0).center(32.0, 32.0);
+            self.cmd_button(c, b, 15.0, true, false);
+        }
+
+        r.cut_top(4.0);
+        self.side.area = r;
+        let App { ui, side, tabs, tab, grab, .. } = self;
+        let here = &tabs[*tab].pane().place;
+        let total: f32 = side.rows.iter().map(Row::height).sum::<f32>() + 8.0;
+        side.scroll.step(ui, total, r.h);
+        ui.c.push_clip(r);
+        ui.hit(Wid::SideBlank, r);
+        let mut y = r.y - side.scroll.at;
+        for (i, row) in side.rows.iter().enumerate() {
+            let h = row.height();
+            let b = Rect::new(r.x + 10.0, y, r.w - 14.0, h);
+            y += h;
+            if b.bottom() < r.y || b.y > r.bottom() {
+                continue;
+            }
+            if let What::Head { folded } = row.what {
+                if row.title.is_empty() {
+                    let c = ui.t.border;
+                    ui.c.line_h(b.x + 8.0, b.cy() + 2.0, b.w - 16.0, c);
+                    continue;
+                }
+                let id = Wid::SideFold(i as u16);
+                let hit = Rect::new(b.x, b.y + 8.0, b.w, 24.0);
+                ui.hit(id, hit);
+                let g = ui.glow(id);
+                let f = ui.f.tiny;
+                let c = c3.mix(c2, g);
+                let w = ui.c.text(&row.title, Rect::new(b.x + 10.0, hit.y, b.w - 30.0, hit.h), f, gfx::Align::Left, c);
+                if g > 0.02 || folded {
+                    ui.c.icon(if folded { glyph::RIGHT } else { glyph::DOWN }, Rect::new(b.x + 14.0 + w, hit.y, 14.0, hit.h), 7.5, c.a(if folded { 1.0 } else { g }));
+                }
+                continue;
+            }
+            let id = Wid::Side(i as u16);
+            let r = Rect::new(b.x, b.y + 0.5, b.w, h - 1.0);
+            ui.hit_with(id, r, Cursor::Arrow, row.place().and_then(|p| p.folder()).map(|p| p.to_string_lossy()).as_deref());
+            let on = row.place() == Some(here);
+            let lifted = matches!(grab, Grab::Pin { from, moved: true, .. } if row.section == "pinned" && *from == row.index);
+            if on {
+                let c = ui.t.select;
+                ui.c.round(r, 7.0, c);
+            } else {
+                ui.wash(id, r, 7.0);
+            }
+            let alpha = if lifted { 0.35 } else { 1.0 };
+            let quiet = matches!(row.what, What::Do(_));
+            let g = ui.glow(id);
+            let ink = if on { ui.t.text } else if quiet { c3.mix(c2, g) } else { ui.t.text.mix(ui.t.text2, 0.25 - 0.25 * g) };
+            let mark = row.tint.unwrap_or(if on { ui.t.link } else if quiet { c3 } else { c2 });
+            let line = Rect::new(r.x + 11.0, r.y, r.w - 20.0, 30.0);
+            let mut line = line;
+            let icon = line.cut_left(16.0);
+            if row.glyph == glyph::DOT {
+                ui.c.round(icon.center(10.0, 10.0), 5.0, mark.a(alpha));
+            } else {
+                ui.c.icon(row.glyph, icon, 14.5, mark.a(alpha));
+            }
+            line.cut_left(10.0);
+            if !row.note.is_empty() {
+                let f = ui.f.small;
+                let w = ui.c.measure(&row.note, f);
+                if line.w - w > 70.0 {
+                    let n = line.cut_right(w + 1.0);
+                    ui.small(&row.note, n, c3.a(alpha));
+                    line.cut_right(8.0);
+                }
+            }
+            ui.text(&row.title, line, ink.a(alpha));
+            if let Some(used) = row.used {
+                let track = Rect::new(r.x + 37.0, r.y + 30.0, r.w - 46.0, 3.0);
+                let (back, fill) = (ui.t.text3.a(0.28), if used > 0.92 { ui.t.bad } else { ui.t.link });
+                ui.c.round(track, 1.5, back);
+                ui.c.round(Rect::new(track.x, track.y, (track.w * used).max(3.0), 3.0), 1.5, fill);
+            }
+        }
+        // Where a dragged pin would go.
+        if let Grab::Pin { moved: true, .. } = grab {
+            if let Some(y) = ui.mouse.and_then(|m| pin_gap(side, m.1)).map(|g| g.1) {
+                let c = ui.t.link;
+                ui.c.round(Rect::new(r.x + 16.0, y - 1.0, r.w - 26.0, 2.0), 1.0, c);
+            }
+        }
+        ui.c.pop_clip();
+        let area = side.area;
+        side.scroll.bar(ui, Wid::Bar(Bar::Side), Rect::new(area.x, area.y, area.w + 2.0, area.h));
+        ui.hit_with(Wid::SideEdge, Rect::new(area.right() - 3.0, 44.0, 6.0, area.bottom()), Cursor::SizeH, None);
+    }
+}
+
+/// The gap between pins closest to a height: the position in the list, and where to draw a line.
+pub fn pin_gap(side: &Side, y: f32) -> Option<(usize, f32)> {
+    let mut top = side.area.y - side.scroll.at;
+    let mut best: Option<(usize, f32)> = None;
+    let mut consider = |i: usize, at: f32| {
+        if best.is_none_or(|b| (b.1 - y).abs() > (at - y).abs()) {
+            best = Some((i, at));
+        }
+    };
+    for r in &side.rows {
+        let h = r.height();
+        if r.section == "pinned" && !matches!(r.what, What::Head { .. }) {
+            consider(r.index, top);
+            consider(r.index + 1, top + h);
+        }
+        top += h;
+    }
+    best.filter(|b| (b.1 - y).abs() < 60.0)
+}
