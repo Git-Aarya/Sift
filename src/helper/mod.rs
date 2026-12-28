@@ -242,6 +242,10 @@ impl App {
         let now = self.ui.now;
         let h = &mut self.helpers.all[role as usize];
         h.since = now;
+        let about = matches!(ask, Ask::Stop | Ask::Pause(_) | Ask::Answer { .. } | Ask::Retry { .. });
+        if h.live.is_none() && about {
+            return false;
+        }
         if h.live.is_none() {
             h.run += 1;
             h.live = start(role, h.run, &self.work.tx);
@@ -252,7 +256,7 @@ impl App {
         }
         // It died since the last time. Try once more with a new one, unless the request had
         // already started there.
-        if matches!(ask, Ask::Stop | Ask::Pause(_) | Ask::Answer { .. } | Ask::Retry { .. }) {
+        if about {
             return false;
         }
         h.run += 1;
