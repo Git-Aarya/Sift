@@ -41,6 +41,7 @@ Everything will work without a mouse. These are the defaults, and every one can 
 | Keys | What they do |
 |---|---|
 | Tap Alt | Shows a letter on everything you can click; type it to "click" |
+| Tab, Ctrl+0 | Move between the files and the sidebar |
 | Ctrl+K | Search files, folders, settings and commands |
 | Ctrl+L | Type an address |
 | Ctrl+F | Search in this folder |
@@ -65,7 +66,7 @@ Everything will work without a mouse. These are the defaults, and every one can 
 
 - [x] Shortcuts for moving around, tabs, views and selecting
 - [ ] Shortcuts for everything else
-- [ ] Letters on everything when you tap Alt
+- [x] Letters on everything when you tap Alt
 - [ ] A page for changing shortcuts
 
 ## Viewing files
