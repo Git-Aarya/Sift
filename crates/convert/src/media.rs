@@ -1,0 +1,145 @@
+//! Sound and video, with the encoders Windows has. They use the graphics chip where they can.
+
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use windows::core::{Interface, HSTRING};
+use windows::Foundation::TimeSpan;
+use windows::Graphics::Imaging::BitmapDecoder;
+use windows::Media::Editing::*;
+use windows::Media::MediaProperties::*;
+use windows::Media::Transcoding::{MediaTranscoder, TranscodeFailureReason};
+use windows::Storage::StorageFile;
+use windows_future::{AsyncActionProgressHandler, AsyncStatus, IAsyncInfo};
+
+use super::{bad, images, Control, Error, Options, Quality, Result};
+
+/// One second in the units Windows counts in.
+const SECOND: i64 = 10_000_000;
+
+fn open(p: &Path) -> Result<StorageFile> {
+    Ok(StorageFile::GetFileFromPathAsync(&HSTRING::from(p.as_os_str()))?.join()?)
+}
+
+/// Seconds of a sound or video.
+pub fn length(p: &Path) -> Option<f64> {
+    let f = open(p).ok()?;
+    let props = f.Properties().ok()?;
+    let video = props.GetVideoPropertiesAsync().and_then(|v| v.join()).and_then(|v| v.Duration()).map(|d| d.Duration).unwrap_or(0);
+    let d = if video > 0 { video } else { props.GetMusicPropertiesAsync().and_then(|v| v.join()).and_then(|v| v.Duration()).map(|d| d.Duration).unwrap_or(0) };
+    (d > 0).then(|| d as f64 / SECOND as f64)
+}
+
+fn unreadable() -> Error {
+    Error::Unreadable("Windows can't read this file. Installing FFmpeg adds support for many more kinds.".into())
+}
+
+pub fn convert(src: &Path, out: &Path, to: &str, o: &Options, c: &Control) -> Result<()> {
+    let file = open(src)?;
+    if to == "gif" {
+        return animate(&file, out, o, c);
+    }
+    let q = match o.quality {
+        Quality::Small => AudioEncodingQuality::Low,
+        Quality::Good => AudioEncodingQuality::Medium,
+        Quality::Best => AudioEncodingQuality::High,
+    };
+    let v = VideoEncodingQuality::HD1080p;
+    let profile = match to {
+        "mp3" => MediaEncodingProfile::CreateMp3(q)?,
+        "m4a" => MediaEncodingProfile::CreateM4a(q)?,
+        // These two lose nothing, so there is no reason to go below what CDs have.
+        "wav" => MediaEncodingProfile::CreateWav(AudioEncodingQuality::High)?,
+        "flac" => MediaEncodingProfile::CreateFlac(AudioEncodingQuality::High)?,
+        "wma" => MediaEncodingProfile::CreateWma(q)?,
+        "mp4" => MediaEncodingProfile::CreateMp4(v)?,
+        "wmv" => MediaEncodingProfile::CreateWmv(v)?,
+        _ => return Err(Error::Unsupported),
+    };
+    if matches!(to, "mp4" | "wmv") {
+        // The same size and speed as the original, with as many bits as that needs.
+        let from = MediaEncodingProfile::CreateFromFileAsync(&file)?.join().map_err(|_| unreadable())?.Video().map_err(|_| unreadable())?;
+        let video = profile.Video()?;
+        let (w, h) = (from.Width()?, from.Height()?);
+        if w == 0 || h == 0 {
+            return Err(Error::Unreadable("There's no picture in this file, only sound.".into()));
+        }
+        let scale = o.max_side.map_or(1.0, |m| (m as f64 / w.max(h) as f64).min(1.0));
+        let even = |v: u32| (((v as f64 * scale).round() as u32) & !1).max(2);
+        let (w, h) = (even(w), even(h));
+        let rate = from.FrameRate()?;
+        let (num, den) = (rate.Numerator()?, rate.Denominator()?.max(1));
+        let fps = num as f64 / den as f64;
+        if (1.0..=240.0).contains(&fps) {
+            video.FrameRate()?.SetNumerator(num)?;
+            video.FrameRate()?.SetDenominator(den)?;
+        }
+        video.SetWidth(w)?;
+        video.SetHeight(h)?;
+        let bits = match o.quality {
+            Quality::Small => 0.05,
+            Quality::Good => 0.1,
+            Quality::Best => 0.18,
+        };
+        video.SetBitrate((w as f64 * h as f64 * fps.clamp(10.0, 60.0) * bits).clamp(300_000.0, 100_000_000.0) as u32)?;
+    }
+    fs::File::create_new(out)?;
+    let target = open(out)?;
+    let engine = MediaTranscoder::new()?;
+    engine.SetHardwareAccelerationEnabled(true)?;
+    engine.SetAlwaysReencode(true)?;
+    let ready = engine.PrepareFileTranscodeAsync(&file, &target, &profile)?.join().map_err(|_| unreadable())?;
+    if !ready.CanTranscode()? {
+        return Err(match ready.FailureReason()? {
+            TranscodeFailureReason::CodecNotFound => unreadable(),
+            _ => bad(),
+        });
+    }
+    let run = ready.TranscodeAsync()?;
+    let length = length(src);
+    let info = run.cast::<IAsyncInfo>()?;
+    (c.progress)(-1.0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = run.SetProgress(&AsyncActionProgressHandler::new(move |_, p| {
+        let _ = tx.send(*p);
+        Ok(())
+    }));
+    while info.Status()? == AsyncStatus::Started {
+        if c.check().is_err() {
+            info.Cancel()?;
+            // The file stays in use until it has really stopped.
+            for _ in 0..40 {
+                if info.Status()? != AsyncStatus::Started {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            return Err(Error::Cancelled);
+        }
+        if let Some(p) = rx.try_iter().last().filter(|_| length.is_some()) {
+            (c.progress)((p / 100.0) as f32);
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    run.GetResults()?;
+    Ok(())
+}
+
+/// The first half minute as an animation.
+fn animate(file: &StorageFile, out: &Path, o: &Options, c: &Control) -> Result<()> {
+    const STEP: i64 = SECOND / 12;
+    let clip = MediaClip::CreateFromFileAsync(file)?.join().map_err(|_| unreadable())?;
+    let length = clip.OriginalDuration()?.Duration.clamp(0, 30 * SECOND);
+    let video = clip.GetVideoEncodingProperties()?;
+    let (w, h) = (video.Width()?.max(1), video.Height()?.max(1));
+    let side = o.max_side.unwrap_or(480).min(960);
+    let scale = (side as f64 / w.max(h) as f64).min(1.0);
+    let (w, h) = (((w as f64 * scale) as i32).max(1), ((h as f64 * scale) as i32).max(1));
+    let all = MediaComposition::new()?;
+    all.Clips()?.Append(&clip)?;
+    images::gif(out, ((length + STEP - 1) / STEP).max(1) as usize, 80, c, |i| {
+        let s = all.GetThumbnailAsync(TimeSpan { Duration: i as i64 * STEP }, w, h, VideoFramePrecision::NearestFrame)?.join()?;
+        images::whole(&BitmapDecoder::CreateAsync(&s)?.join()?)
+    })
+}

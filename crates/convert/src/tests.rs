@@ -1,0 +1,350 @@
+//! Converts real files. What needs a program that isn't installed is skipped and says so.
+
+use super::*;
+use std::sync::OnceLock;
+
+struct Dir(PathBuf);
+impl Dir {
+    fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("sift-convert-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Dir(p)
+    }
+    fn file(&self, name: &str, b: impl AsRef<[u8]>) -> PathBuf {
+        let p = self.0.join(name);
+        fs::write(&p, b).unwrap();
+        p
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tools() -> &'static Tools {
+    static T: OnceLock<Tools> = OnceLock::new();
+    T.get_or_init(Tools::find)
+}
+fn quiet<R>(f: impl FnOnce(&Control) -> R) -> R {
+    f(&Control { cancel: &AtomicBool::new(false), progress: &|_| {} })
+}
+fn to(src: &Path, ext: &str) -> Vec<PathBuf> {
+    let before = fs::read(src).unwrap();
+    let made = quiet(|c| convert(src, ext, src.parent().unwrap(), &Options::default(), tools(), c)).unwrap_or_else(|e| panic!("{} to {ext}: {e:?}", src.display()));
+    assert_eq!(fs::read(src).unwrap(), before, "the source is never touched");
+    assert!(!made.is_empty() && made.iter().all(|p| p.extension().unwrap_or_default() == ext.rsplit('.').next().unwrap()), "{made:?}");
+    made
+}
+fn one(src: &Path, ext: &str) -> PathBuf {
+    let m = to(src, ext);
+    assert_eq!(m.len(), 1, "{m:?}");
+    m.into_iter().next().unwrap()
+}
+fn read(p: &Path) -> String {
+    decode_text(&fs::read(p).unwrap()).replace("\r\n", "\n")
+}
+
+/// Red on the left, half transparent blue on the right.
+fn picture(d: &Dir, name: &str, w: u32, h: u32) -> PathBuf {
+    runtime();
+    let mut data = Vec::new();
+    for _ in 0..h {
+        for x in 0..w {
+            data.extend(if x < w / 2 { [0, 0, 255, 255] } else { [255, 0, 0, 128] });
+        }
+    }
+    let p = d.0.join(name);
+    images::write(&p, &ext_of(&p).unwrap(), images::Pixels { w, h, data }, Quality::Best).unwrap();
+    p
+}
+/// The colour in the middle of the left and of the right half.
+fn halves(l: &Look) -> ([u8; 4], [u8; 4]) {
+    let at = |x: u32| {
+        let i = ((l.h / 2 * l.w + x) * 4) as usize;
+        [l.px[i], l.px[i + 1], l.px[i + 2], l.px[i + 3]]
+    };
+    (at(l.w / 4), at(l.w * 3 / 4))
+}
+fn near(a: [u8; 4], b: [u8; 4]) -> bool {
+    a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 14)
+}
+
+#[test]
+fn pictures() {
+    let d = Dir::new("pictures");
+    let png = picture(&d, "a.png", 300, 200);
+    for ext in ["jpg", "bmp", "gif", "tiff", "pdf"] {
+        let l = look(&one(&png, ext), 2000, 2000, 0).unwrap();
+        let (left, right) = halves(&l);
+        if ext == "pdf" {
+            assert!(l.w > 1000 && (l.w as f32 / l.h as f32 - 1.5).abs() < 0.02, "pages fill the box");
+        } else {
+            assert_eq!((l.w, l.h, l.pages), (300, 200, 1), "{ext}");
+        }
+        assert!(near(left, [0, 0, 255, 255]), "{ext}: {left:?}");
+        if ext != "gif" && ext != "tiff" {
+            assert!(near(right, [255, 127, 127, 255]), "{ext} puts transparent pictures on white: {right:?}");
+        }
+    }
+    let ico = one(&png, "ico");
+    let l = look(&ico, 999, 999, 0).unwrap();
+    assert_eq!((l.w, l.h), (256, 256), "shows the largest");
+    assert_eq!(l.px[3], 0, "transparent above a wide picture");
+    assert_eq!(one(&png, "jpg").file_name().unwrap(), "a (2).jpg", "never replaces anything");
+    let small = quiet(|c| convert(&png, "jpg", &d.0, &Options { max_side: Some(60), ..Default::default() }, tools(), c)).unwrap();
+    let l = look(&small[0], 999, 999, 0).unwrap();
+    assert_eq!((l.w, l.h), (60, 40));
+    assert!(matches!(quiet(|c| convert(&d.file("b.png", b"not a picture"), "jpg", &d.0, &Options::default(), tools(), c)), Err(Error::Unreadable(_) | Error::Missing(_))));
+    assert!(!fs::read_dir(&d.0).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".converting")), "cleans up");
+}
+
+#[test]
+fn turning() {
+    for name in ["a.jpg", "a.png"] {
+        let d = Dir::new(&format!("turning-{name}"));
+        let p = picture(&d, name, 120, 80);
+        quiet(|c| rotate(&p, 1, c)).unwrap();
+        let l = look(&p, 999, 999, 0).unwrap();
+        assert_eq!((l.w, l.h), (80, 120), "{name}");
+        assert!(near([l.px[0], l.px[1], l.px[2], l.px[3]], [0, 0, 255, 255]), "what was left is on top now");
+        quiet(|c| rotate(&p, 3, c)).unwrap();
+        let l = look(&p, 999, 999, 0).unwrap();
+        assert_eq!((l.w, l.h), (120, 80));
+        assert!(near(halves(&l).0, [0, 0, 255, 255]));
+        // Converting a turned picture gives an upright one.
+        quiet(|c| rotate(&p, 1, c)).unwrap();
+        let l = look(&one(&p, if name == "a.jpg" { "png" } else { "jpg" }), 999, 999, 0).unwrap();
+        assert_eq!((l.w, l.h), (80, 120));
+    }
+}
+
+#[test]
+fn drawings() {
+    let d = Dir::new("drawings");
+    let svg = d.file("a.svg", r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="12"><style>.a{fill:#ff0000}</style><rect class="a" width="12" height="12"/><rect x="12" width="12" height="12" style="fill:#0000ff;opacity:.5"/></svg>"##);
+    let l = look(&svg, 100, 100, 0).unwrap();
+    assert_eq!((l.w, l.h), (100, 50));
+    let (left, right) = halves(&l);
+    assert!(near(left, [0, 0, 255, 255]) && near(right, [128, 0, 0, 128]), "{left:?} {right:?}");
+    let l = look(&one(&svg, "png"), 9999, 9999, 0).unwrap();
+    assert_eq!((l.w, l.h), (1024, 512), "an icon becomes a picture of useful size");
+    assert!(fs::read(one(&svg, "ico")).unwrap().len() > 500);
+}
+
+#[test]
+fn pdfs() {
+    let d = Dir::new("pdfs");
+    let (a, b) = (picture(&d, "a.png", 300, 200), picture(&d, "b.jpg", 200, 300));
+    let first = one(&a, "pdf");
+    let all = d.0.join("all.pdf");
+    quiet(|c| combine(&[a.clone(), first, b], Combine::Pdf, &all, &Options::default(), c)).unwrap();
+    let l = look(&all, 500, 500, 2).unwrap();
+    assert_eq!(l.pages, 3);
+    assert!(l.h == 500 && l.w < 350, "the third page is upright");
+    let pages = to(&all, "png");
+    assert_eq!(pages.len(), 3);
+    assert_eq!(pages[1].file_name().unwrap(), "all - page 02.png");
+    let parts = quiet(|c| split(&all, &d.0, c)).unwrap();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(look(&parts[2], 500, 500, 0).unwrap().w, l.w);
+    let gif = d.0.join("all.gif");
+    quiet(|c| combine(&[a, pages[2].clone()], Combine::Gif { frame_ms: 100 }, &gif, &Options::default(), c)).unwrap();
+    let bytes = fs::read(&gif).unwrap();
+    assert!(bytes.windows(11).any(|w| w == b"NETSCAPE2.0"), "repeats");
+}
+
+/// A Word document made by hand.
+fn document(d: &Dir) -> PathBuf {
+    let body = r#"<w:p><w:pPr><w:pStyle w:val="berschrift1"/></w:pPr><w:r><w:t>Title &amp; more</w:t></w:r></w:p>
+<w:p><w:r><w:t xml:space="preserve">Some </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r><w:r><w:t xml:space="preserve"> and a </w:t></w:r><w:hyperlink r:id="rId5"><w:r><w:t>link</w:t></w:r></w:hyperlink><w:del w:id="9" w:author="x"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>one</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>inner</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>two</w:t></w:r></w:p>
+<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>2</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#;
+    let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
+    let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let z = tags::zip(&[
+        ("[Content_Types].xml", br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>"#),
+        ("_rels/.rels", format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/officeDocument" Target="word/document.xml"/></Relationships>"#).as_bytes()),
+        ("word/_rels/document.xml.rels", format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId5" Type="{rel}/hyperlink" Target="https://example.com/a" TargetMode="External"/><Relationship Id="rId1" Type="{rel}/styles" Target="styles.xml"/><Relationship Id="rId2" Type="{rel}/numbering" Target="numbering.xml"/></Relationships>"#).as_bytes()),
+        ("word/document.xml", format!("<w:document {w}><w:body>{body}</w:body></w:document>").as_bytes()),
+        ("word/styles.xml", format!(r#"<w:styles {w}><w:style w:type="paragraph" w:styleId="berschrift1"><w:name w:val="heading 1"/></w:style></w:styles>"#).as_bytes()),
+        ("word/numbering.xml", format!(r#"<w:numbering {w}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="-"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#).as_bytes()),
+    ])
+    .unwrap();
+    d.file("letter.docx", z)
+}
+
+#[test]
+fn documents() {
+    let d = Dir::new("documents");
+    let md = "# Title & more\n\nSome **bold** and a [link](https://example.com/a)\n\n1. one\n   - inner\n2. two\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n";
+    let doc = document(&d);
+    let back = one(&doc, "md");
+    assert_eq!(read(&back), md, "Word to Markdown");
+    let page = one(&back, "html");
+    assert!(read(&page).contains("<li>one\n<ul>\n<li>inner</li>"), "{}", read(&page));
+    assert_eq!(read(&one(&page, "md")), md, "and through a web page");
+    assert_eq!(read(&one(&doc, "txt")), "Title & more\n\nSome bold and a link\n\n1. one\n  • inner\n2. two\n\nA\tB\n1\t2\n");
+    let nasty = d.file("n.md", "<script>alert(1)</script>\n\n<p onclick=\"x()\">hi <a href=\"javascript:x\">a</a></p>\n\n[b](javascript:y) ![c](https://x/y.png)");
+    let html = read(&one(&nasty, "html"));
+    let body = html.split_once("<body>").unwrap().1;
+    assert!(!body.contains("<script") && !body.contains("onclick") && !body.contains("javascript"), "{body}");
+    let code = read(&one(&d.file("x.rs", "fn main() { let s = \"<b>\"; }"), "html"));
+    assert!(code.contains("<span class=\"k\">fn</span>") && code.contains("&lt;b&gt;"), "{code}");
+}
+
+#[test]
+fn sheets() {
+    let d = Dir::new("sheets");
+    let csv = d.file("t.csv", "Name;Amount;When;Code\nÄnne;1,5;2026-12-27;007\n\"a;b\";-2;;x\n");
+    let x = one(&csv, "xlsx");
+    let again = one(&x, "csv");
+    assert_eq!(read(&again), "Name,Amount,When,Code\nÄnne,\"1,5\",2026-12-27,007\na;b,-2,,x\n");
+    let j = one(&again, "json");
+    assert!(read(&j).contains("\"Amount\": -2") && read(&j).contains("\"Code\": \"007\"") && read(&j).contains("\"When\": null"), "{}", read(&j));
+    assert_eq!(read(&one(&j, "md")).lines().next(), Some("| Name | Amount | When | Code |"));
+    assert!(read(&one(&j, "yaml")).contains("Code: \"007\""));
+    assert!(!blank_workbook().is_empty());
+    if !tools().excel {
+        return println!("skipped: Excel isn't installed");
+    }
+    // Excel reads what was written here and the other way around.
+    let ods = one(&x, "ods");
+    let round = to(&ods, "csv");
+    assert!(read(&round[0]).contains("2026-12-27,007"), "{}", read(&round[0]));
+    assert_eq!(look(&one(&x, "pdf"), 500, 500, 0).unwrap().pages, 1);
+}
+
+#[test]
+fn word() {
+    if !tools().word {
+        return println!("skipped: Word isn't installed");
+    }
+    let d = Dir::new("word");
+    let doc = document(&d);
+    let pdf = one(&doc, "pdf");
+    assert_eq!(look(&pdf, 300, 300, 0).unwrap().pages, 1);
+    assert!(read(&one(&pdf, "txt")).contains("Title & more"));
+    let rtf = one(&doc, "rtf");
+    assert!(fs::read(&rtf).unwrap().starts_with(b"{\\rtf"));
+    assert!(read(&one(&rtf, "md")).contains("| A | B |"));
+}
+
+#[test]
+fn web_pages() {
+    if tools().edge.is_none() {
+        return println!("skipped: Edge isn't installed");
+    }
+    let d = Dir::new("web");
+    let md = d.file("notes ä.md", "# Hello PDF\n\nText with *marks*.\n\n```rs\nfn main() {}\n```\n");
+    let pdf = one(&md, "pdf");
+    assert_eq!(pdf.file_name().unwrap(), "notes ä.pdf");
+    let l = look(&pdf, 800, 800, 0).unwrap();
+    assert_eq!(l.pages, 1);
+    let dark = l.px.chunks(4).filter(|p| p[0] < 100).count();
+    assert!(dark > 200, "there's something on the page: {dark}");
+    assert!(read(&one(&pdf, "txt")).contains("Hello PDF"));
+}
+
+#[test]
+fn sound_and_video() {
+    let d = Dir::new("media");
+    // One second and a half of a tone.
+    let (rate, n) = (44100u32, 66150u32);
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + n * 2).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(rate.to_le_bytes());
+    wav.extend((rate * 2).to_le_bytes());
+    wav.extend(b"\x02\0\x10\0data");
+    wav.extend((n * 2).to_le_bytes());
+    wav.extend((0..n).flat_map(|i| (((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 12000.0) as i16).to_le_bytes()));
+    let wav = d.file("tone.wav", wav);
+    runtime();
+    for ext in ["mp3", "m4a", "flac"] {
+        let l = media::length(&one(&wav, ext)).unwrap();
+        // Windows only knows whole seconds for some types.
+        assert!((1.0..1.8).contains(&l), "{ext}: {l}");
+    }
+    // A short film from a picture.
+    use windows::Media::Editing::*;
+    let png = picture(&d, "p.png", 320, 180);
+    let mp4 = d.file("film.mp4", b"");
+    let made = (|| -> windows::core::Result<()> {
+        let file = |p: &Path| windows::Storage::StorageFile::GetFileFromPathAsync(&HSTRING::from(p.as_os_str()))?.join();
+        let clip = MediaClip::CreateFromImageFileAsync(&file(&png)?, windows::Foundation::TimeSpan { Duration: 10_000_000 })?.join()?;
+        let all = MediaComposition::new()?;
+        all.Clips()?.Append(&clip)?;
+        all.RenderToFileAsync(&file(&mp4)?)?.join()?;
+        Ok(())
+    })();
+    if let Err(e) = made {
+        return println!("skipped: this PC can't encode video ({e})");
+    }
+    let wmv = one(&mp4, "wmv");
+    assert!((0.7..1.4).contains(&media::length(&wmv).unwrap()));
+    let gif = one(&mp4, "gif");
+    let l = look(&gif, 999, 999, 0).unwrap();
+    assert!(l.w > 200 && near(halves(&l).0, [0, 0, 255, 255]), "{} {:?}", l.w, halves(&l));
+}
+
+#[test]
+fn archives_and_fonts() {
+    let d = Dir::new("other");
+    fs::create_dir(d.0.join("in")).unwrap();
+    let f = d.file("in/ü.txt", "text");
+    let zip = d.0.join("a.zip");
+    let c = archive::Control { cancel: &AtomicBool::new(false), progress: &|_, _, _| {} };
+    archive::create(&zip, &[f.parent().unwrap().to_path_buf()], archive::Format::Zip, archive::Level::Normal, None, &c).unwrap();
+    let seven = one(&zip, "7z");
+    let tgz = to(&seven, "tar.gz");
+    assert_eq!(tgz[0].file_name().unwrap(), "a.tar.gz");
+    let list = archive::list(&one(&tgz[0], "zip"), None, &c).unwrap();
+    assert!(list.iter().any(|e| e.path.ends_with("in/ü.txt")), "{:?}", list.iter().map(|e| &e.path).collect::<Vec<_>>());
+    let font = Path::new("C:\\Windows\\Fonts\\arial.ttf");
+    if font.exists() {
+        let ttf = d.file("arial.ttf", fs::read(font).unwrap());
+        let woff = one(&ttf, "woff");
+        assert!(fs::metadata(&woff).unwrap().len() < fs::metadata(&ttf).unwrap().len());
+        let back = fs::read(one(&woff, "ttf")).unwrap();
+        assert_eq!(back[..12], fs::read(&ttf).unwrap()[..12]);
+    }
+}
+
+#[test]
+fn stopping() {
+    let d = Dir::new("stopping");
+    let p = picture(&d, "a.png", 50, 50);
+    let c = Control { cancel: &AtomicBool::new(true), progress: &|_| {} };
+    assert_eq!(convert(&p, "jpg", &d.0, &Options::default(), tools(), &c), Err(Error::Cancelled));
+    assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+}
+
+#[test]
+fn offers() {
+    let all = Tools { word: true, excel: true, powerpoint: true, edge: Some("e".into()), webp: true, heic: true, ..Default::default() };
+    let names = |exts: &[&str], t: &Tools| targets(exts, t).iter().map(|t| t.ext).collect::<Vec<_>>();
+    assert_eq!(names(&["JPEG"], &all), ["png", "pdf", "ico", "gif", "bmp", "tiff"]);
+    assert_eq!(names(&["docx"], &all)[..2], ["pdf", "txt"]);
+    assert_eq!(names(&["docx"], &Tools::default()), ["txt", "html", "md"], "even without Word");
+    assert_eq!(names(&["png", "heic"], &all)[..2], ["jpg", "png"], "a type that's already right doesn't stop the others");
+    assert_eq!(names(&["png", "mp3"], &all), [""; 0]);
+    assert!(names(&["exe"], &all).is_empty() && names(&[], &all).is_empty() && names(&[""], &all).is_empty());
+    assert!(names(&["heic"], &Tools::default()).is_empty(), "nothing is offered that wouldn't work");
+    let t = targets(&["pptx"], &all);
+    assert_eq!((t[0].ext, t[0].with), ("pdf", Some("PowerPoint")));
+    // Every way that is offered can be found again by the conversion itself.
+    for a in ["jpg", "svg", "pdf", "docx", "odt", "md", "html", "txt", "rs", "ts", "xlsx", "xls", "csv", "json", "ipynb", "srt", "vcf", "mp4", "mov", "m2ts", "mp3", "zip", "rar", "ttf", "pptx"] {
+        for t in targets(&[a], &all) {
+            assert!(routes::route(&routes::normal(a), t.ext, &all).is_some(), "{a} to {}", t.ext);
+            assert_ne!(t.label, t.ext, "{} has a name", t.ext);
+        }
+    }
+    let start = std::time::Instant::now();
+    targets(&["png", "jpg", "docx"], &all);
+    assert!(start.elapsed().as_millis() < 20);
+    println!("on this PC: {:?}", Tools::find());
+}
