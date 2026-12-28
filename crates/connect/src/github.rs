@@ -17,6 +17,8 @@ use std::{
 };
 
 const API: &str = "https://api.github.com";
+/// How long the list of repositories is good enough for finding one in it.
+const FRESH: Duration = Duration::from_secs(300);
 fn invalid() -> Error {
     Error::Other("Invalid GitHub item.".into())
 }
@@ -112,11 +114,13 @@ pub fn public(owner: &str) -> Arc<dyn Provider> {
 pub fn open(account: &Account, store: &SecretStore) -> Result<Arc<dyn Provider>> {
     if account.host == "git" {
         let mut g = Github::new("", String::new());
+        g.login = account.label.clone();
         g.git = true;
         return Ok(Arc::new(g));
     }
     if !account.client_id.is_empty() {
         let mut g = Github::new("", String::new());
+        g.login = account.label.clone();
         g.source = Some(oauth::TokenSource::new(account, store)?);
         return Ok(Arc::new(g));
     }
@@ -124,7 +128,9 @@ pub fn open(account: &Account, store: &SecretStore) -> Result<Arc<dyn Provider>>
     if token.is_empty() {
         return Err(git_error());
     }
-    Ok(Arc::new(Github::new("", token)))
+    let mut g = Github::new("", token);
+    g.login = account.label.clone();
+    Ok(Arc::new(g))
 }
 fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().ok_or_else(invalid)
@@ -378,7 +384,12 @@ struct Cached {
 }
 struct Github {
     base: String,
+    /// Somebody whose public repositories are shown. Empty for the account that is signed in.
     owner: String,
+    /// The one whose repositories don't need the name of their owner in front.
+    login: String,
+    /// All repositories of the account, and when they were listed.
+    repos: Mutex<Option<(Instant, Arc<Vec<Item>>)>>,
     token: Mutex<String>,
     source: Option<oauth::TokenSource>,
     git: bool,
@@ -395,6 +406,8 @@ impl Github {
         Self {
             base: API.into(),
             owner: owner.into(),
+            login: owner.into(),
+            repos: Mutex::default(),
             token: Mutex::new(token),
             source: None,
             git: false,
@@ -487,6 +500,34 @@ impl Github {
         }
         Ok(())
     }
+    fn repository(&self, v: &Value) -> Result<Item> {
+        let mut item = repository(v)?;
+        let own = item
+            .name
+            .split_once('/')
+            .filter(|n| n.0.eq_ignore_ascii_case(&self.login));
+        if let Some(name) = own.map(|n| n.1.to_owned()) {
+            item.name = name;
+        }
+        Ok(item)
+    }
+    /// Everything the account has a part in, the latest first.
+    fn all(&self, c: &Cancel, sink: Sink) -> Result<()> {
+        let mut all = Vec::new();
+        self.pages(
+            "/user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member"
+                .into(),
+            c,
+            |page| {
+                let items: Vec<Item> = page.iter().map(|v| self.repository(v)).collect::<Result<_>>()?;
+                all.extend_from_slice(&items);
+                sink(items);
+                Ok(true)
+            },
+        )?;
+        *self.repos.lock().map_err(|_| invalid())? = Some((Instant::now(), Arc::new(all)));
+        Ok(())
+    }
     fn location(&self, id: &str, c: &Cancel) -> Result<Location> {
         let mut loc = Location::parse(id)?;
         if loc.branch.is_empty() {
@@ -563,17 +604,20 @@ impl Provider for Github {
         }
     }
     fn list(&self, id: &str, c: &Cancel, sink: Sink) -> Result<()> {
+        if id.is_empty() && self.owner.is_empty() {
+            return self.all(c, sink);
+        }
         if id.is_empty() {
-            let path = if self.owner.is_empty() {
-                "/user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member".into()
-            } else {
-                format!(
-                    "/users/{}/repos?per_page=100&sort=pushed",
-                    encode(segment(&self.owner)?)
-                )
-            };
+            let path = format!(
+                "/users/{}/repos?per_page=100&sort=pushed",
+                encode(segment(&self.owner)?)
+            );
             return self.pages(path, c, |page| {
-                sink(page.iter().map(repository).collect::<Result<_>>()?);
+                sink(
+                    page.iter()
+                        .map(|v| self.repository(v))
+                        .collect::<Result<_>>()?,
+                );
                 Ok(true)
             });
         }
@@ -597,19 +641,44 @@ impl Provider for Github {
                 sink(items)
             }
         }
-        let owner = if self.owner.is_empty() {
-            String::new()
-        } else {
-            format!(" user:{}", self.owner)
-        };
+        // GitHub would look through what everybody has. This is about the account.
+        if self.owner.is_empty() {
+            let known = |s: &Self| -> Result<_> {
+                let repos = s.repos.lock().map_err(|_| invalid())?;
+                Ok(repos
+                    .as_ref()
+                    .filter(|r| r.0.elapsed() < FRESH)
+                    .map(|r| r.1.clone()))
+            };
+            let all = match known(self)? {
+                Some(all) => all,
+                None => {
+                    self.all(c, &mut |_| {})?;
+                    known(self)?.unwrap_or_default()
+                }
+            };
+            let fits = |i: &&Item| {
+                let text = format!("{} {}", i.name, i.note).to_lowercase();
+                lower.split_whitespace().all(|w| text.contains(w))
+            };
+            let items: Vec<Item> = all.iter().filter(fits).cloned().collect();
+            if !items.is_empty() {
+                sink(items);
+            }
+            return Ok(());
+        }
         self.pages(
             format!(
                 "/search/repositories?q={}&per_page=100",
-                encode(&format!("{q} in:name,description{owner}"))
+                encode(&format!("{q} in:name,description user:{}", self.owner))
             ),
             c,
             |page| {
-                sink(page.iter().map(repository).collect::<Result<_>>()?);
+                sink(
+                    page.iter()
+                        .map(|v| self.repository(v))
+                        .collect::<Result<_>>()?,
+                );
                 Ok(true)
             },
         )
@@ -842,8 +911,34 @@ mod tests {
         ]);
         let mut g = Github::new("org", "".into());
         g.base = base;
-        assert!(matches!(g.pages("/a".into(), &Cancel::new(), |_| Ok(true)), Err(Error::Other(_))));
+        assert!(matches!(
+            g.pages("/a".into(), &Cancel::new(), |_| Ok(true)),
+            Err(Error::Other(_))
+        ));
         assert_eq!(log.join().unwrap().len(), 2);
+    }
+    #[test]
+    fn an_account_finds_its_own_repositories() {
+        let (base, log) = server(vec![ok(
+            r#"[{"full_name":"Me/Garden","description":"Plans for the house","default_branch":"main"},{"full_name":"club/garden-fence","default_branch":"main"},{"full_name":"me/Other","default_branch":"main"}]"#,
+        )]);
+        let mut g = Github::new("", "token".into());
+        g.base = base;
+        g.login = "me".into();
+        let c = Cancel::new();
+        let find = |q: &str| {
+            let mut names = vec![];
+            g.search(q, &c, &mut |v| names.extend(v.into_iter().map(|i| i.name)))
+                .unwrap();
+            names
+        };
+        // Its own ones go by their short name, and one listing is enough for all of it.
+        assert_eq!(find("garden"), ["Garden", "club/garden-fence"]);
+        assert_eq!(find("house GARDEN"), ["Garden"]);
+        assert!(find("nothing").is_empty());
+        let requests = log.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("/user/repos?"));
     }
     #[test]
     fn paging_tree_and_refresh() {
