@@ -290,6 +290,41 @@ fn alternates_and_staging() {
 }
 
 #[test]
+fn folders_with_only_ignored_files() {
+    let Some(f) = Fixture::new() else { return };
+    f.write("base", "original");
+    f.write(".gitignore", "*.lock\nbuild/\n");
+    f.save();
+    f.write("state/run.lock", "x");
+    f.write("state/deeper/other.lock", "x");
+    f.write("made/build/out", "x");
+    f.write("own/.gitignore", "*\n");
+    f.write("own/file", "x");
+    f.write("mixed/deep/run.lock", "x");
+    f.write("mixed/deep/zz/file", "x");
+    fs::create_dir_all(f.path("empty/build")).unwrap();
+    let s = f.result();
+    for dir in ["state", "made", "own"] {
+        assert_eq!(s.of(&f.path(dir)), Some(State::Ignored), "{dir}");
+    }
+    assert_eq!(s.of(&f.path("mixed")), Some(State::Untracked));
+    assert_eq!(s.of(&f.path("empty")), None);
+    let git = f.run(&["status", "--porcelain", "--ignored=traditional"]);
+    let mut rows: Vec<_> = git.lines().collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            "!! made/",
+            "!! mixed/deep/run.lock",
+            "!! own/",
+            "!! state/",
+            "?? mixed/"
+        ]
+    );
+}
+
+#[test]
 fn nested_and_empty() {
     let Some(f) = Fixture::new() else { return };
     f.write("base", "original");

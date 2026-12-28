@@ -108,6 +108,44 @@ fn nonempty(path: &Path, stop: &AtomicBool) -> bool {
     }
     false
 }
+/// What an untracked folder counts as, the way Git sees it: as nothing without files in it, and
+/// as ignored when all of them are.
+fn folder_state(
+    dir: &Path,
+    relative: &Path,
+    rules: &mut ignore::Rules,
+    depth: usize,
+    stop: &AtomicBool,
+) -> Result<Option<State>> {
+    if depth == 256 {
+        return Ok(Some(State::Untracked));
+    }
+    let Ok(children) = fs::read_dir(dir) else {
+        return Ok(None);
+    };
+    let len = rules.len();
+    rules.add(&dir.join(".gitignore"), &key(relative), stop);
+    let mut found = None;
+    for child in children.flatten() {
+        check(stop)?;
+        let Ok(meta) = child.metadata() else { continue };
+        let path = relative.join(child.file_name());
+        let folder = meta.is_dir() && !link(&meta);
+        let state = if rules.ignored(&key(&path), folder, stop) {
+            (!folder || nonempty(&child.path(), stop)).then_some(State::Ignored)
+        } else if folder {
+            folder_state(&child.path(), &path, rules, depth + 1, stop)?
+        } else {
+            Some(State::Untracked)
+        };
+        found = state.or(found);
+        if state == Some(State::Untracked) {
+            break;
+        }
+    }
+    rules.truncate(len);
+    Ok(found)
+}
 enum Task {
     Visit(PathBuf, bool),
     Leave(usize),
@@ -187,16 +225,16 @@ pub fn walk(
                 } else {
                     todo.push(Task::Visit(path, ignored))
                 }
-            } else if !folder || nonempty(&child.path(), stop) {
-                result.record(
-                    path,
-                    if ignored {
-                        State::Ignored
-                    } else {
-                        State::Untracked
-                    },
-                    folder,
-                )
+            } else {
+                let state = match (folder, ignored) {
+                    (false, false) => Some(State::Untracked),
+                    (false, true) => Some(State::Ignored),
+                    (true, true) => nonempty(&child.path(), stop).then_some(State::Ignored),
+                    (true, false) => folder_state(&child.path(), &path, &mut rules, 0, stop)?,
+                };
+                if let Some(state) = state {
+                    result.record(path, state, folder)
+                }
             }
         }
     }
