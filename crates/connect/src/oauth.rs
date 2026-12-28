@@ -183,6 +183,10 @@ fn listen(listener: TcpListener, state: &str, c: &Cancel) -> Result<String> {
                 break;
             }
         }
+        if !buf[..used].windows(4).any(|s| s == b"\r\n\r\n") {
+            wipe(&mut buf[..used]);
+            continue;
+        }
         let result = std::str::from_utf8(&buf[..used])
             .ok()
             .and_then(|s| s.lines().next())
@@ -463,6 +467,20 @@ mod tests {
             "User.Read Files.Read"
         )
         .is_ok());
+    }
+    #[test]
+    fn unfinished_callback() {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        write!(s, "GET /?code=a&state=right HTTP/1.1\r\nHost: localhost\r\n").unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let c = Cancel::new();
+        let flag = c.clone();
+        let task = std::thread::spawn(move || listen(l, "right", &flag));
+        let mut page = String::new();
+        s.read_to_string(&mut page).unwrap();
+        c.cancel();
+        assert!(matches!(task.join().unwrap(), Err(Error::Cancelled)));
     }
     #[test]
     fn single_callback() {

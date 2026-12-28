@@ -7,6 +7,7 @@ pub fn safe_file_name(input: &str) -> String {
     let mut s: String = input
         .chars()
         .filter(|ch| !ch.is_control() && !"<>:\"/\\|?*".contains(*ch))
+        .filter(|ch| !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         .collect();
     s.truncate(s.trim_end_matches([' ', '.']).len());
     if s.is_empty() {
@@ -42,7 +43,8 @@ pub fn safe_file_name(input: &str) -> String {
             left -= ch.len_utf16();
             short.push(ch)
         }
-        s = short.trim_end_matches([' ', '.']).to_string() + &ext;
+        // Shortening can expose a reserved stem.
+        return safe_file_name(&(short.trim_end_matches([' ', '.']).to_string() + &ext));
     }
     if s.is_empty() {
         "_".into()
@@ -182,8 +184,10 @@ pub(crate) mod common {
             mut batch: impl FnMut(&Value) -> Result<()>,
         ) -> Result<()> {
             let first = path.clone();
+            let mut pages = http::Pages::default();
             loop {
                 c.check()?;
+                pages.visit(&path)?;
                 let v = self.get(&path, c)?;
                 batch(&v)?;
                 c.check()?;
@@ -202,9 +206,6 @@ pub(crate) mod common {
                         .ok_or_else(unexpected)?
                         .to_owned()
                 };
-                if path == next {
-                    return Err(unexpected());
-                }
                 path = next;
             }
             Ok(())
@@ -312,7 +313,8 @@ fn item(v: &Value) -> Result<Item> {
         },
     })
 }
-fn target(id: &str) -> &str {
+/// The id of a folder, whether it was listed itself or a shortcut to it.
+pub fn folder_of(id: &str) -> &str {
     id.strip_prefix("shortcut:")
         .and_then(|s| s.split_once(':'))
         .map_or(id, |v| v.1)
@@ -329,7 +331,7 @@ fn parent(id: &str) -> Result<&str> {
     match id {
         "" => Ok("root"),
         ":shared" | ":starred" => Err(Error::Unsupported),
-        _ => Ok(target(id)),
+        _ => Ok(folder_of(id)),
     }
 }
 impl Drive {
@@ -410,7 +412,7 @@ impl Provider for Drive {
         Ok(choices)
     }
     fn download(&self, i: &Item, dest: &Path, c: &Cancel, p: Progress) -> Result<()> {
-        let path = if let Some((id, mime)) = target(&i.id)
+        let path = if let Some((id, mime)) = folder_of(&i.id)
             .strip_prefix("native:")
             .and_then(|v| v.split_once(':'))
         {
@@ -423,7 +425,7 @@ impl Provider for Drive {
         } else {
             format!(
                 "/drive/v3/files/{}?alt=media&supportsAllDrives=true",
-                key(target(&i.id))?
+                key(folder_of(&i.id))?
             )
         };
         self.0.download(&path, dest, c, p)
@@ -500,6 +502,25 @@ mod tests {
     use super::*;
     use crate::http::tests::{ok, server};
     #[test]
+    fn shortened_device_name() {
+        let name = format!("CON{}x.txt", " ".repeat(240));
+        assert_eq!(safe_file_name(&name), "_CON.txt");
+    }
+    #[test]
+    fn directional_controls() {
+        assert_eq!(safe_file_name("a\u{202e}txt.exe"), "atxt.exe");
+    }
+    #[test]
+    fn graph_page_cycle() {
+        let (base, log) = server(vec![
+            ok(r#"{"@odata.nextLink":"$base/b"}"#),
+            ok(r#"{"@odata.nextLink":"$base/a"}"#),
+        ]);
+        let cloud = fixture(Service::OneDrive, base, false).0;
+        assert!(matches!(cloud.pages("/a".into(), false, &Cancel::new(), |_| Ok(())), Err(Error::Other(_))));
+        assert_eq!(log.join().unwrap().len(), 2);
+    }
+    #[test]
     fn names() {
         assert_eq!(safe_file_name("CON.txt. "), "_CON.txt");
         assert_eq!(safe_file_name("a:/\\b?*.jpg"), "ab.jpg");
@@ -529,7 +550,7 @@ mod tests {
         let i = &batches[0][0];
         assert_eq!(i.name, "Résumé.docx");
         assert_eq!(real(&i.id), "one");
-        assert_eq!(real(target(&i.id)), "two");
+        assert_eq!(real(folder_of(&i.id)), "two");
         assert_eq!(i.size, None);
         assert!(!drive.caps().delete);
         assert!(drive.delete(i, &c).is_err());

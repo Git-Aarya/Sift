@@ -236,6 +236,21 @@ impl Url {
         Ok(url)
     }
 }
+#[derive(Default)]
+pub(crate) struct Pages {
+    seen: std::collections::HashSet<String>,
+    bytes: usize,
+}
+impl Pages {
+    pub fn visit(&mut self, path: &str) -> Result<()> {
+        // Bound the history even when every page has a new link.
+        self.bytes += path.len() + 64;
+        if self.bytes > 16 << 20 || !self.seen.insert(path.to_owned()) {
+            return Err(Error::Other("The service returned an invalid page link.".into()));
+        }
+        Ok(())
+    }
+}
 enum Event {
     Head(Response),
     Data(Vec<u8>),
@@ -261,7 +276,13 @@ impl Request {
         Ok(res)
     }
     pub fn stream(self, c: &Cancel, w: &mut dyn Write, p: Progress) -> Result<Response> {
-        self.run(c, usize::MAX, w, p)
+        let full = self.method == "GET" && !self.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("range"));
+        let response = self.run(c, usize::MAX, w, p)?;
+        // Part of a file, or nothing yet, would look like all of it.
+        if full && !matches!(response.status, 200 | 203 | 204) {
+            return Err(Error::Other("The download was incomplete.".into()));
+        }
+        Ok(response)
     }
     fn run(mut self, c: &Cancel, cap: usize, w: &mut dyn Write, p: Progress) -> Result<Response> {
         c.check()?;
@@ -627,6 +648,12 @@ pub(crate) mod tests {
     }
     pub fn ok(body: &str) -> String {
         format!("200 OK\r\n\r\n{body}")
+    }
+    #[test]
+    fn incomplete_download() {
+        let (base, _) = server(vec!["206 Partial Content\r\nContent-Range: bytes 0-1/4\r\n\r\nab".into()]);
+        let r = Client::new().request("GET", &base).stream(&Cancel::new(), &mut Vec::new(), &mut |_, _| {});
+        assert!(r.is_err());
     }
     #[test]
     fn redirect() {

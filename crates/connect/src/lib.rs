@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 pub mod gdrive;
-pub use gdrive::safe_file_name;
+pub use gdrive::{folder_of, safe_file_name};
 pub mod github;
 pub mod gmail;
 pub mod http;

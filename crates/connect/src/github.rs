@@ -459,8 +459,10 @@ impl Github {
         mut batch: impl FnMut(&[Value]) -> Result<bool>,
     ) -> Result<()> {
         let mut url = format!("{}{path}", self.base);
+        let mut pages = http::Pages::default();
         loop {
             c.check()?;
+            pages.visit(&url)?;
             let r = self.call(&url, false, c, |r| r.send(c, 16 << 20))?;
             let v: Value = r.json()?;
             if !batch(
@@ -478,7 +480,7 @@ impl Github {
             else {
                 break;
             };
-            if !next.starts_with(&format!("{}/", self.base)) || next == url {
+            if !next.starts_with(&format!("{}/", self.base)) {
                 return Err(invalid());
             }
             url = next.to_owned();
@@ -831,6 +833,17 @@ mod tests {
         assert!(!dir.exists());
         assert!(!p.caps().upload);
         assert_eq!(p.make_dir("", "", &Cancel::new()), Err(Error::Unsupported));
+    }
+    #[test]
+    fn github_page_cycle() {
+        let (base, log) = server(vec![
+            "200 OK\r\nLink: <$base/b>; rel=\"next\"\r\n\r\n[]".into(),
+            "200 OK\r\nLink: <$base/a>; rel=\"next\"\r\n\r\n[]".into(),
+        ]);
+        let mut g = Github::new("org", "".into());
+        g.base = base;
+        assert!(matches!(g.pages("/a".into(), &Cancel::new(), |_| Ok(true)), Err(Error::Other(_))));
+        assert_eq!(log.join().unwrap().len(), 2);
     }
     #[test]
     fn paging_tree_and_refresh() {

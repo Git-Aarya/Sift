@@ -229,9 +229,10 @@ impl<S: Read + Write> Session<S> {
             .and_then(|_| stream.flush())
             .map_err(offline)?;
         let mut rows = vec![];
+        let mut replies = self.stream.by_ref().take(32 << 20);
         loop {
             c.check()?;
-            let row = response(&mut self.stream)?;
+            let row = response(&mut replies)?;
             if row.at(0).is(&tag) {
                 return if row.at(1).is("OK") {
                     Ok(rows)
@@ -992,6 +993,12 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+    #[test]
+    fn command_budget() {
+        let row = format!("* OK {}\r\n", "x".repeat(1 << 20));
+        let input = std::io::Cursor::new(format!("* OK ready\r\n{}A1 OK done\r\n", row.repeat(33)).into_bytes());
+        assert!(Session::login(Script { input, output: vec![] }, "test", "test", &Cancel::new()).is_err());
     }
     #[test]
     fn read_only() {
