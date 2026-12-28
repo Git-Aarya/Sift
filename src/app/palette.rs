@@ -1334,9 +1334,17 @@ impl App {
         };
         let tiny = ui.f.tiny;
         let mut x = foot.x + 18.0;
+        let mut end = foot.right() - 12.0;
+        // Programs and commands are there right away. Whoever looks for a file should know why it isn't.
+        if p.pick.is_none() && !p.rows.is_empty() && !p.field.text.trim().is_empty() && self.index.is_busy() && self.index.seen > 0 {
+            let text = format!("Still listing your files: {}", fmt::count(self.index.seen));
+            let w = ui.c.measure(&text, tiny).ceil() + 1.0;
+            ui.c.text(&text, Rect::new(end - w - 6.0, foot.y, w, foot.h), tiny, Align::Left, link);
+            end -= w + 24.0;
+        }
         for (key, what) in hints {
             let kw = ui.c.measure(key, tiny);
-            if x + kw + ui.c.measure(what, tiny) > foot.right() - 12.0 {
+            if x + kw + ui.c.measure(what, tiny) > end {
                 break;
             }
             ui.c.text(key, Rect::new(x, foot.y, kw + 1.0, foot.h), tiny, Align::Left, c2);

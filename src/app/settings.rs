@@ -623,7 +623,8 @@ impl App {
             _ => self.f_fact("Files and folders", "\u{2026}", None),
         }
         if let Some(why) = self.index.problem.clone().filter(|_| !busy) {
-            self.f_fact("The last time didn\u{2019}t work", &why, None);
+            let bad = self.ui.t.bad;
+            self.f_fact("Last update", &format!("It didn\u{2019}t work. {why}"), Some(bad));
         }
         self.f_button("Bring it up to date", "This also happens by itself, every half hour and when you search", if busy { "Working\u{2026}" } else { "Update" }, Button::Plain, |app| app.update_index());
         self.f_button("Make it again", "In case something is missing. Takes about a minute.", "Start", Button::Plain, |app| {
