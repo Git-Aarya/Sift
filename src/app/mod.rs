@@ -1,25 +1,33 @@
 //! The app itself: what is open, what is going on, and how all of it is drawn. Knows nothing
 //! about window messages, so the same code runs in a window and in tests without one.
 
+pub mod accounts;
 pub mod arrange;
 pub mod chrome;
+pub mod desktop;
 pub mod dialog;
 pub mod dragging;
 pub mod files;
 pub mod flow;
 pub mod form;
+pub mod home;
 pub mod input;
 pub mod jobs;
+pub mod keys;
 pub mod load;
+pub mod looks;
 pub mod menu;
 pub mod ops;
 pub mod palette;
+pub mod page;
 pub mod pane;
 pub mod place;
 pub mod remote;
 pub mod run;
 pub mod search;
+pub mod settings;
 pub mod side;
+pub mod space;
 pub mod thumbs;
 pub mod tools;
 pub mod undo;
@@ -119,6 +127,8 @@ pub enum Grab {
     Pin { from: usize, at: f32, moved: bool },
     Text(Wid),
     Slide(u16),
+    /// A row of a list that is put in order.
+    Order { list: u16, row: usize },
     Zoom,
 }
 
@@ -137,6 +147,10 @@ pub enum Act {
     /// Leaves the screen while something is still being finished, and comes back.
     Hide,
     Show,
+    /// Ends every window, and what waits in the background.
+    Quit,
+    /// The settings were written, which other windows should know.
+    Saved,
 }
 
 pub struct App {
@@ -178,10 +192,17 @@ pub struct App {
     queued: Vec<Dialog>,
     /// The focused control should be scrolled into view.
     reveal_stop: bool,
+    /// A shortcut that is being changed. Takes every key while its dialog is open.
+    recording: Option<keys::Recorder>,
+    /// Someone is signing in to an account in their browser.
+    signing: Option<accounts::SignIn>,
     pub jobs: Vec<Job>,
     pub toasts: Vec<Toast>,
     /// Close the window as soon as the last job has ended.
     pub close_when_done: bool,
+    pub desktop: desktop::Desktop,
+    /// The settings were deleted along with the program, so nothing writes them again.
+    pub gone: bool,
     /// Someone chose to close it no matter what.
     leaving: bool,
     pub path: PathEdit,
@@ -205,6 +226,9 @@ pub struct App {
     after: FxMap<u32, remote::Then>,
     opened: FxMap<String, Vec<PathBuf>>,
     pub index: search::Indexer,
+    pub home: home::Home,
+    /// Buttons of the toolbar that the window is too narrow for.
+    overflow: Vec<crate::cmd::Cmd>,
     /// What this PC can convert with, once somebody asked.
     tools: Option<Arc<convert::Tools>>,
     pub acts: Vec<Act>,
@@ -264,9 +288,13 @@ impl App {
             dialogs: Vec::new(),
             queued: Vec::new(),
             reveal_stop: false,
+            recording: None,
+            signing: None,
             jobs: Vec::new(),
             toasts: Vec::new(),
             close_when_done: false,
+            desktop: Default::default(),
+            gone: false,
             leaving: false,
             path: PathEdit::default(),
             rename: None,
@@ -283,6 +311,8 @@ impl App {
             after: FxMap::default(),
             opened: FxMap::default(),
             index,
+            home: Default::default(),
+            overflow: Vec::new(),
             tools: None,
             acts: Vec::new(),
             system_dark,
@@ -313,9 +343,9 @@ impl App {
         }
     }
 
-    /// Where windows and tabs start: with the person's own folders, until there is a home page.
+    /// Where windows and tabs start.
     pub fn start_place(&self) -> Place {
-        self.world.known(Known::Home).map_or(Place::Home, |p| Place::Folder(p.into()))
+        Place::parse(&self.cfg.start).unwrap_or(Place::Home)
     }
 
     pub fn id(&mut self) -> u32 {
@@ -477,8 +507,30 @@ impl App {
 
     pub fn save(&mut self) {
         self.save_at = None;
+        if self.gone {
+            return;
+        }
         self.remember_tabs();
-        let _ = self.cfg.save(&Config::file());
+        if self.cfg.save(&Config::file()).is_ok() {
+            self.acts.push(Act::Saved);
+        }
+    }
+
+    /// Catches up with what happened while no window was open.
+    pub fn wake(&mut self, now: f64) {
+        self.ui.now = now;
+        self.cfg = Config::load(&Config::file());
+        self.system_dark = reg::apps_use_dark();
+        self.keys = Keymap::new(&self.cfg.keys);
+        self.first_pins();
+        self.restyle();
+        self.look_around();
+        self.index.next = Some(now + 5.0);
+    }
+
+    /// The name of the window, as the taskbar shows it.
+    pub fn title(&self) -> String {
+        format!("{} \u{2013} Sift", self.names().title(&self.here().place))
     }
 
     pub fn remember_tabs(&mut self) {
@@ -513,17 +565,22 @@ impl App {
         let mut all = Rect::new(0.0, 0.0, w, h);
         let back = self.ui.t.back;
         self.ui.c.fill(all, back);
-        let want = if self.cfg.sidebar && w > 560.0 { self.cfg.sidebar_width } else { 0.0 };
+        let (right, side) = (self.cfg.sidebar_right, self.cfg.sidebar_width);
+        let want = if self.cfg.sidebar && w > 560.0 { side } else { 0.0 };
         let sw = self.ui.ease(1, want, want, 0.045);
+        // On the right it goes below the buttons of the window.
+        let over = if right { all.cut_top(44.0) } else { Rect::default() };
         if sw > 0.5 {
-            let r = all.cut_left(sw);
+            let r = if right { all.cut_right(sw) } else { all.cut_left(sw) };
             self.ui.c.push_clip(r);
             // Slides out as a whole and doesn't squeeze its text on the way.
-            self.draw_side(Rect::new(r.right() - self.cfg.sidebar_width, 0.0, self.cfg.sidebar_width, h));
+            self.draw_side(Rect::new(if right { r.x } else { r.right() - side }, r.y, side, r.h));
             self.ui.c.pop_clip();
+        } else {
+            self.side.area = Rect::default();
         }
-        let top = all.cut_top(44.0);
-        self.draw_top(top, sw < 1.0);
+        let top = if right { over } else { all.cut_top(44.0) };
+        self.draw_top(top, right || sw < 1.0);
         let nav = all.cut_top(44.0);
         self.draw_nav(nav);
         if self.cfg.status {
@@ -533,8 +590,9 @@ impl App {
             all.cut_bottom(8.0);
         }
         all.cut_right(8.0);
-        if sw < 8.0 {
-            all.cut_left(8.0 - sw);
+        let left = if right { 0.0 } else { sw };
+        if left < 8.0 {
+            all.cut_left(8.0 - left);
         }
         // A page keeps its controls apart from those of a dialog above it, and has no focus then.
         let below = !self.dialogs.is_empty();
@@ -562,7 +620,10 @@ impl App {
 impl App {
     pub fn focus_changed(&mut self, on: bool) {
         self.ui.window_active = on;
-        if !on {
+        if on {
+            // Switches may have been thrown in Windows' own settings meanwhile.
+            self.desktop.fresh = false;
+        } else {
             self.menu = None;
             self.drop_grab();
         }
