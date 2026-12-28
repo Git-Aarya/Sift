@@ -31,6 +31,17 @@ const FORMATS: [(&str, &str); 6] = [("ZIP", "zip"), ("7Z", "7z"), ("TAR.GZ", "ta
 /// Longest sides offered for converted pictures.
 const SIDES: [(&str, Option<u32>); 6] = [("Original", None), ("3840", Some(3840)), ("2560", Some(2560)), ("1920", Some(1920)), ("1280", Some(1280)), ("640", Some(640))];
 
+/// Whether everything is in the archive, so that the originals may go.
+fn packed_all(o: &Outcome) -> bool {
+    o.failed.is_empty() && !o.stopped && o.skipped == 0
+}
+
+/// Never replaces something that got the name in the meantime.
+fn save_picture(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::File::create_new(path)?.write_all(data)
+}
+
 impl App {
     /// Ends a job that created something: says what went wrong, selects what is new and lets it
     /// be undone. Returns what was created.
@@ -98,8 +109,11 @@ impl App {
         let what = format!("compressing {}", things(&from));
         let since = fileops::now();
         self.start(capital(&what), glyph::ZIP, Ask::Compress { from: from.clone(), to, level, password }, move |app, o| {
-            let fine = o.failed.is_empty() && !o.stopped;
+            let fine = packed_all(&o);
             let made = app.made(&what, "That couldn't be compressed", &o);
+            if erase && o.skipped > 0 {
+                app.warn("The originals were kept because some links were left out");
+            }
             if fine && erase && !made.is_empty() {
                 app.bin_packed(from, since);
             }
@@ -233,7 +247,7 @@ impl App {
         })
         .field("to", &start.to_string_lossy())
         .wide(500.0)
-        .ready(|app| Place::typed(&app.said("to"), None).is_some())
+        .ready(|app| matches!(Place::typed(&app.said("to"), None), Some(Place::Folder(_))))
         .ok("Extract", move |app| {
             if let Some(Place::Folder(to)) = Place::typed(&app.said("to"), None) {
                 app.extract(all.clone(), Some(to));
@@ -681,7 +695,7 @@ impl App {
         self.work.run(
             move || {
                 let p = fileops::free_name(&dir.join("Sift.png"));
-                crate::sys::png::encode(b.w, b.h, &b.px).and_then(|d| std::fs::write(&p, d)).map(|_| p)
+                crate::sys::png::encode(b.w, b.h, &b.px).and_then(|d| save_picture(&p, &d)).map(|_| p)
             },
             |app, r| match r {
                 Ok(p) => app.toast_with(glyph::PICTURE, format!("Saved as {}", name_of(&p)), "Show", move |app| app.reveal(&p)),
@@ -715,6 +729,30 @@ mod tests {
     use super::*;
     use crate::cmd::Cmd;
     use crate::sys::drives::Synced;
+
+    #[test]
+    fn extract_destination() {
+        let mut s = Stage::new("extract-destination", &["a.zip"]);
+        s.0.here_mut().pick_all();
+        s.0.extract_to();
+        s.0.form.set("to", &Place::Home.to_text());
+        assert!(!s.0.dialogs.last().unwrap().is_ready(&s.0));
+    }
+
+    #[test]
+    fn skipped_links() {
+        assert!(packed_all(&Outcome::default()));
+        assert!(!packed_all(&Outcome { skipped: 1, ..Default::default() }));
+    }
+
+    #[test]
+    fn picture_race() {
+        let s = Stage::new("picture-race", &[]);
+        let p = fileops::free_name(&s.1.join("Sift.png"));
+        std::fs::write(&p, "mine").unwrap();
+        assert!(save_picture(&p, b"picture").is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"mine");
+    }
 
     #[test]
     fn endings_are_counted_once() {
