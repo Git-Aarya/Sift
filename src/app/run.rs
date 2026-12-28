@@ -49,10 +49,15 @@ impl App {
             }
             Cmd::Home => self.go(Place::Home),
             Cmd::EditPath => self.edit_path(),
-            Cmd::FindHere => {
-                self.focus = Focus::Filter;
-                self.here_mut().filter.select_all();
-            }
+            Cmd::FindHere => match self.here().place {
+                Place::Settings(_) => self.focus_field("find"),
+                // There is nothing to filter on these.
+                ref p if p.is_page() => self.open_palette(),
+                _ => {
+                    self.focus = Focus::Filter;
+                    self.here_mut().filter.select_all();
+                }
+            },
             Cmd::NewTab => {
                 let p = self.start_place();
                 self.add_tab(vec![p], true);
@@ -161,13 +166,10 @@ impl App {
 
             Cmd::Pin | Cmd::Unpin => {
                 for p in self.folders_or_here() {
-                    if c == Cmd::Unpin {
-                        self.cfg.pins.retain(|q| path_key(&q.path) != path_key(&p));
-                    } else if !self.is_pinned(&p) {
-                        self.cfg.pins.push(Pin { path: p, name: String::new() });
+                    if c == Cmd::Unpin || !self.is_pinned(&p) {
+                        self.set_pinned(&p, c == Cmd::Pin);
                     }
                 }
-                self.changed();
             }
             Cmd::TagMenu => {
                 let items = self.tag_items();
@@ -223,13 +225,13 @@ impl App {
             Cmd::WindowsMenu => self.windows_menu(),
             Cmd::FullScreen => self.acts.push(Act::FullScreen),
             Cmd::NextTheme => self.next_theme(),
-            Cmd::Settings => self.go(Place::Settings(0)),
-            Cmd::Themes => self.go(Place::Settings(1)),
-            Cmd::Accounts => self.go(Place::Settings(5)),
-            Cmd::Keyboard => self.go(Place::Settings(6)),
-            Cmd::Integrate => self.go(Place::Settings(7)),
+            Cmd::Settings => self.open_settings(0),
+            Cmd::Themes => self.open_settings(1),
+            Cmd::Accounts => self.open_settings(5),
+            Cmd::Keyboard => self.open_settings(6),
+            Cmd::Integrate => self.open_settings(7),
             Cmd::CopyWindow => self.picture_of_window(),
-            Cmd::Quit => self.acts.push(Act::Close),
+            Cmd::Quit => self.acts.push(Act::Quit),
             Cmd::Search => self.open_palette(),
             Cmd::CopyTo | Cmd::MoveTo => self.send_to(c == Cmd::MoveTo),
             Cmd::BulkRename | Cmd::Shelve | Cmd::Tidy | Cmd::QuickLook | Cmd::TogglePreview => {
@@ -297,6 +299,13 @@ impl App {
         }
     }
 
+    pub fn set_pinned(&mut self, p: &Path, on: bool) {
+        self.cfg.pins.retain(|q| path_key(&q.path) != path_key(p));
+        if on {
+            self.cfg.pins.push(Pin { path: p.into(), name: String::new() });
+        }
+        self.changed();
+    }
     pub fn is_pinned(&self, p: &Path) -> bool {
         let k = path_key(p);
         self.cfg.pins.iter().any(|q| path_key(&q.path) == k)
@@ -663,6 +672,15 @@ impl App {
                     }));
                 }
             }
+            if let Place::Cloud { account, trail } = p {
+                if trail.is_empty() {
+                    let mut more = self.account_items(account);
+                    if let Some(first) = more.first_mut() {
+                        first.line = true;
+                    }
+                    out.append(&mut more);
+                }
+            }
         }
         let at = row.index;
         if row.section == "pinned" {
@@ -719,7 +737,7 @@ impl App {
                 self.here_mut().state = State::Loading;
                 self.reload(id);
             }
-            1 => self.run(Cmd::Accounts),
+            1 => self.reconnect(),
             2 => {
                 let (id, place) = (self.here().id, self.here().place.clone());
                 if let Place::Archive { file, .. } = place {
