@@ -22,6 +22,7 @@ pub enum Cursor {
     Arrow,
     Text,
     SizeH,
+    SizeV,
     Hand,
 }
 
@@ -79,8 +80,8 @@ pub struct Ui {
     pub focus: Wid,
     /// Where that is, for scrolling to it.
     pub focus_rect: Option<Rect>,
-    /// Widgets that can take the focus, in order.
-    pub stops: Vec<Wid>,
+    /// Widgets that can take the focus, in order, and where they are.
+    pub stops: Vec<(Wid, Rect)>,
     /// Set once Tab is used, so mouse users never see focus rings.
     pub show_focus: bool,
     anims: FxMap<u64, Anim>,
@@ -234,7 +235,7 @@ impl Ui {
 
     /// Lets Tab stop at a widget.
     pub fn stop(&mut self, id: Wid, r: Rect) {
-        self.stops.push(id);
+        self.stops.push((id, r));
         if self.focus == id {
             self.focus_rect = Some(r);
         }
@@ -503,14 +504,48 @@ impl Ui {
             return;
         }
         let n = self.stops.len();
-        let at = self.stops.iter().position(|s| *s == self.focus);
+        let at = self.stops.iter().position(|s| s.0 == self.focus);
         let next = match (at, back) {
             (None, false) => 0,
             (None, true) => n - 1,
             (Some(i), false) => (i + 1) % n,
             (Some(i), true) => (i + n - 1) % n,
         };
-        self.focus = self.stops[next];
+        self.focus = self.stops[next].0;
+    }
+
+    /// Moves the focus to the closest widget in the direction of an arrow key.
+    pub fn move_focus(&mut self, code: u16) -> bool {
+        self.show_focus = true;
+        let Some(from) = self.stops.iter().find(|s| s.0 == self.focus).map(|s| s.1) else {
+            let Some(&(id, _)) = self.stops.first() else { return false };
+            self.focus = id;
+            return true;
+        };
+        let apart = |a0: f32, a1: f32, b0: f32, b1: f32| (b0 - a1).max(a0 - b1).max(0.0);
+        let mut best: Option<(f32, Wid)> = None;
+        for &(id, r) in self.stops.iter().filter(|s| s.0 != self.focus) {
+            let (beside, below) = (apart(from.x, from.right(), r.x, r.right()), apart(from.y, from.bottom(), r.y, r.bottom()));
+            // How far it is that way, how far off to the side, and how well it lines up.
+            let (ahead, aside, line) = match code {
+                0x25 => (from.x - r.right(), below, (from.cy() - r.cy()).abs()),
+                0x27 => (r.x - from.right(), below, (from.cy() - r.cy()).abs()),
+                0x26 => (from.y - r.bottom(), beside, (from.cx() - r.cx()).abs()),
+                _ => (r.y - from.bottom(), beside, (from.cx() - r.cx()).abs()),
+            };
+            // Left and right stay in the row.
+            if ahead < -6.0 || (matches!(code, 0x25 | 0x27) && aside > 0.0) {
+                continue;
+            }
+            let score = ahead.max(0.0) + aside * 2.0 + line * 0.05;
+            if best.is_none_or(|b| score < b.0) {
+                best = Some((score, id));
+            }
+        }
+        if let Some((_, id)) = best {
+            self.focus = id;
+        }
+        best.is_some()
     }
 }
 
