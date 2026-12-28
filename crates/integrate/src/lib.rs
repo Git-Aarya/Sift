@@ -638,8 +638,19 @@ fn set_menu(p: &Places, on: bool, exe: &Path) -> Result<()> {
 
 // --- Startup ---
 
+fn startup_ours(p: &Places) -> Result<bool> {
+    let Some(cmd) = reg_get_string(p, RUN_KEY, "Sift")? else { return Ok(false) };
+    if let Some(ours) = reg_get_string(p, BEFORE_KEY, "Startup_Ours")? {
+        return Ok(cmd.eq_ignore_ascii_case(&ours));
+    }
+    // Older versions did not record their command.
+    Ok(cmd.strip_prefix('"').and_then(|s| s.strip_suffix("\" --background"))
+        .and_then(|s| Path::new(s).file_name())
+        .is_some_and(|name| os_eq_ignore_ascii_case(name, OsStr::new("Sift.exe"))))
+}
+
 fn is_startup_active(p: &Places) -> bool {
-    if !has_nonempty_string(p, RUN_KEY, "Sift") {
+    if !startup_ours(p).unwrap_or(false) {
         return false;
     }
     if let Ok(Some(raw)) = reg_get_raw(p, STARTUP_APPROVED_KEY, "Sift") {
@@ -652,21 +663,43 @@ fn is_startup_active(p: &Places) -> bool {
 }
 
 fn set_startup(p: &Places, on: bool, exe: &Path) -> Result<()> {
-    if on {
-        let prev_run = reg_get_raw(p, RUN_KEY, "Sift")?;
-        let val = format!("{} --background", quoted_exe(exe));
-        reg_set_string(p, RUN_KEY, "Sift", &val)?;
-        if let Err(err) = reg_delete_value_and_prune(p, STARTUP_APPROVED_KEY, "Sift") {
-            let _ = restore_raw_value(p, RUN_KEY, "Sift", prev_run.as_ref());
+    let ours = startup_ours(p)?;
+    if !on {
+        if ours {
+            restore_backup_to(p, "StartupApproval", STARTUP_APPROVED_KEY, "Sift")?;
+            prune_empty_keys(p, STARTUP_APPROVED_KEY);
+            restore_backup_to(p, "StartupRun", RUN_KEY, "Sift")?;
             prune_empty_keys(p, RUN_KEY);
-            return Err(err);
         }
-        Ok(())
-    } else {
-        reg_delete_value_and_prune(p, RUN_KEY, "Sift")?;
-        reg_delete_value_and_prune(p, STARTUP_APPROVED_KEY, "Sift")?;
-        Ok(())
+        clear_backup(p, "StartupRun")?;
+        clear_backup(p, "StartupApproval")?;
+        return reg_delete_value_and_prune(p, BEFORE_KEY, "Startup_Ours");
     }
+
+    let prev_run = reg_get_raw(p, RUN_KEY, "Sift")?;
+    let prev_ours = reg_get_raw(p, BEFORE_KEY, "Startup_Ours")?;
+    let val = format!("{} --background", quoted_exe(exe));
+    let write = (|| {
+        if !ours {
+            let approval = reg_get_raw(p, STARTUP_APPROVED_KEY, "Sift")?;
+            save_backup(p, "StartupRun", prev_run.as_ref())?;
+            save_backup(p, "StartupApproval", approval.as_ref())?;
+        }
+        reg_set_string(p, BEFORE_KEY, "Startup_Ours", &val)?;
+        reg_set_string(p, RUN_KEY, "Sift", &val)?;
+        reg_delete_value_and_prune(p, STARTUP_APPROVED_KEY, "Sift")
+    })();
+    if write.is_err() {
+        let _ = restore_raw_value(p, RUN_KEY, "Sift", prev_run.as_ref());
+        prune_empty_keys(p, RUN_KEY);
+        let _ = restore_raw_value(p, BEFORE_KEY, "Startup_Ours", prev_ours.as_ref());
+        if !ours {
+            let _ = clear_backup(p, "StartupRun");
+            let _ = clear_backup(p, "StartupApproval");
+        }
+        prune_empty_keys(p, BEFORE_KEY);
+    }
+    write
 }
 
 // --- Shortcuts (COM IShellLinkW + IPersistFile) ---
@@ -1462,6 +1495,41 @@ mod tests {
     fn system_ping_exe() -> PathBuf {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
         PathBuf::from(root).join("System32").join("PING.EXE")
+    }
+
+    #[test]
+    fn startup_takeover_survives_repair_and_removal() {
+        let env = TestEnv::new("");
+        let p = &env.places;
+        let exe = env.make_dummy_exe("Sift.exe");
+        turn(p, Way::Startup, true, &exe).unwrap();
+        reg_set_string(p, RUN_KEY, "Sift", "Another.exe").unwrap();
+        repair(p, &exe).unwrap();
+        turn(p, Way::Startup, false, &exe).unwrap();
+        assert_eq!(reg_get_string(p, RUN_KEY, "Sift").unwrap().as_deref(), Some("Another.exe"));
+    }
+
+    #[test]
+    fn previous_startup_is_restored() {
+        let env = TestEnv::new("");
+        let p = &env.places;
+        let exe = env.make_dummy_exe("Sift.exe");
+        reg_set_string(p, RUN_KEY, "Sift", "Previous.exe").unwrap();
+        turn(p, Way::Startup, true, &exe).unwrap();
+        turn(p, Way::Startup, false, &exe).unwrap();
+        assert_eq!(reg_get_string(p, RUN_KEY, "Sift").unwrap().as_deref(), Some("Previous.exe"));
+    }
+
+    #[test]
+    fn startup_of_an_older_version_is_known() {
+        let env = TestEnv::new("");
+        let p = &env.places;
+        let exe = env.make_dummy_exe("Sift.exe");
+        let val = format!("{} --background", quoted_exe(&exe));
+        reg_set_string(p, RUN_KEY, "Sift", &val).unwrap();
+        assert!(is_startup_active(p));
+        turn(p, Way::Startup, false, &exe).unwrap();
+        assert_eq!(reg_get_string(p, RUN_KEY, "Sift").unwrap(), None);
     }
 
     #[test]
