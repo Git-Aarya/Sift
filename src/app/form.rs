@@ -9,11 +9,32 @@ use std::rc::Rc;
 use gfx::{hash_of, Align, Color, FxMap, Rect};
 
 use super::menu::{Do, Item};
-use super::{App, Focus};
+use super::place::Place;
+use super::{App, Focus, Grab};
 use crate::cmd::Key;
 use crate::ui::{glyph, Button, Cursor, Field, Wid};
 
-type Slide = Rc<dyn Fn(&mut App, f32)>;
+type Items = Rc<dyn Fn(&App) -> Vec<Item>>;
+/// Puts the row at the first number where the second one is.
+type Moved = Rc<dyn Fn(&mut App, usize, usize)>;
+
+/// Something to drag inside of: a slider, or an area with two directions.
+#[derive(Clone)]
+struct Slide {
+    r: Rect,
+    at: (f32, f32),
+    pad: bool,
+    f: Rc<dyn Fn(&mut App, f32, f32)>,
+}
+
+/// A list whose rows can be put in another order.
+struct Order {
+    y: f32,
+    n: usize,
+    /// The control of the first row. Each row has one.
+    first: u16,
+    moved: Moved,
+}
 
 #[derive(Default)]
 pub struct Form {
@@ -21,7 +42,12 @@ pub struct Form {
     pub base: u16,
     /// What each control does, numbered as they were drawn.
     acts: Vec<Do>,
-    slides: Vec<(Rect, f32, Slide)>,
+    slides: Vec<Slide>,
+    orders: Vec<Order>,
+    /// Where controls lead, so they can also be opened in a tab or have files dropped on them.
+    places: Vec<(u16, Place)>,
+    /// What the second mouse button offers.
+    menus: Vec<(u16, Items)>,
     /// Controls that belong together. Arrow keys move within a group and Tab leaves it.
     groups: Vec<Range<u16>>,
     /// Text being typed, by the name of its field.
@@ -38,6 +64,23 @@ pub struct Form {
     card_at: usize,
     /// How high each card came out the last time.
     heights: Vec<f32>,
+    /// What someone is looking for on the page. Rows about other things are left out.
+    pub seek: String,
+    /// The heading that rows belong to, and whether it still has to be drawn.
+    head: String,
+    head_waits: bool,
+    /// The page a heading comes from, while all of them are being searched.
+    pub part: &'static str,
+    /// Space that the open card still needs below its last row.
+    pad: f32,
+}
+
+/// What is at the end of a row in a list that can be put in order.
+#[derive(Clone, Copy, PartialEq)]
+pub enum End {
+    Switch(bool),
+    Remove,
+    Nothing,
 }
 
 impl Form {
@@ -51,6 +94,11 @@ impl Form {
     pub fn clear(&mut self) {
         self.acts.clear();
         self.slides.clear();
+        self.orders.clear();
+        self.places.clear();
+        self.menus.clear();
+        self.head.clear();
+        self.head_waits = false;
         self.groups.clear();
         self.edits.clear();
         self.enters.clear();
@@ -73,6 +121,8 @@ impl Form {
 const CHIP: f32 = 30.0;
 /// How high a row with one control is.
 const ROW: f32 = 40.0;
+/// How high a row in a list that can be put in order is.
+const STEP: f32 = 40.0;
 
 impl App {
     /// Whether the keyboard belongs to the controls of a dialog or page.
@@ -90,13 +140,69 @@ impl App {
         id
     }
 
+    /// A control that leads to a place.
+    pub fn on_place(&mut self, place: Place) -> Wid {
+        let to = place.clone();
+        let id = self.on(move |app| app.go(to.clone()));
+        if let Wid::Act(i) = id {
+            self.form.places.push((i, place.clone()));
+        }
+        self.on_menu(id, move |app| app.place_items(&place));
+        id
+    }
+    /// A control that opens a menu below `from`.
+    pub fn on_drop_down(&mut self, from: Rect, items: impl Fn(&App) -> Vec<Item> + 'static) -> Wid {
+        let id = Wid::Act(self.form.next());
+        self.on(move |app| {
+            let list = items(app);
+            app.open_menu(list, from, id);
+        })
+    }
+    /// What the second mouse button offers on a control.
+    pub fn on_menu(&mut self, id: Wid, f: impl Fn(&App) -> Vec<Item> + 'static) {
+        if let Wid::Act(i) = id {
+            self.form.menus.push((i, Rc::new(f)));
+        }
+    }
+    /// Where a control on the page leads.
+    pub fn place_of(&self, id: Wid) -> Option<&Place> {
+        let Wid::Act(i) = id else { return None };
+        self.form.places.iter().find(|p| p.0 == i).map(|p| &p.1)
+    }
+
     pub fn f_gap(&mut self, h: f32) {
         self.form.at.y += h;
+    }
+
+    /// Whether a row is left out because someone is looking for something else. Its heading counts
+    /// as well, so "sidebar" finds everything about it.
+    pub fn f_skip(&mut self, words: &[&str]) -> bool {
+        if self.form.seek.is_empty() {
+            return false;
+        }
+        let all = words.iter().copied().chain([self.form.head.as_str()]).collect::<Vec<_>>().join(" ").to_lowercase();
+        if !self.form.seek.split_whitespace().all(|w| all.contains(w)) {
+            return true;
+        }
+        if std::mem::take(&mut self.form.head_waits) {
+            let title = self.form.head.clone();
+            self.draw_head(&title);
+        }
+        false
     }
 
     /// A quiet heading above the rows that follow, which share a card in the settings.
     pub fn f_head(&mut self, title: &str) {
         self.f_end();
+        self.form.head = title.into();
+        self.form.head_waits = !self.form.seek.is_empty();
+        if !self.form.head_waits {
+            self.draw_head(title);
+        }
+    }
+    fn draw_head(&mut self, title: &str) {
+        let from = if self.form.seek.is_empty() || self.form.part.is_empty() { String::new() } else { format!("{}  \u{203a}  ", self.form.part) };
+        let title = &format!("{from}{title}");
         let first = self.form.cards;
         let r = self.form.take(if first { 40.0 } else { 26.0 });
         let (f, c) = (self.ui.f.strong, self.ui.t.text2);
@@ -122,6 +228,7 @@ impl App {
     /// Ends the open card.
     pub fn f_end(&mut self) {
         if let Some(y) = self.form.card.take() {
+            self.form.at.y += std::mem::take(&mut self.form.pad);
             let (h, i) = (self.form.at.y - y, self.form.card_at);
             self.form.card_at += 1;
             if self.form.heights.len() <= i {
@@ -134,8 +241,9 @@ impl App {
         }
     }
     /// The space for one row, with a line between it and the one above.
-    fn f_row(&mut self, h: f32) -> Rect {
+    pub fn f_row(&mut self, h: f32) -> Rect {
         let first = self.form.card == Some(self.form.at.y);
+        self.form.pad = 0.0;
         let r = self.form.take(if self.form.cards { h + 8.0 } else { h });
         if self.form.cards {
             if !first {
@@ -147,8 +255,20 @@ impl App {
         r
     }
 
+    /// The space for one row of a dense list, without lines between them.
+    pub fn f_line(&mut self, h: f32) -> Rect {
+        if !self.form.cards {
+            return self.form.take(h);
+        }
+        if self.form.card == Some(self.form.at.y) {
+            self.f_gap(7.0);
+        }
+        self.form.pad = 7.0;
+        self.form.take(h).inset(16.0, 0.0)
+    }
+
     /// A label with a smaller explanation, cut to what the control beside it leaves.
-    fn f_label(&mut self, label: &str, note: &str, r: Rect) {
+    pub fn f_label(&mut self, label: &str, note: &str, r: Rect) {
         let (c1, c3) = (self.ui.t.text, self.ui.t.text3);
         if note.is_empty() {
             self.ui.text(label, r, c1);
@@ -161,6 +281,9 @@ impl App {
 
     /// Running text.
     pub fn f_note(&mut self, text: &str) {
+        if !self.form.seek.is_empty() {
+            return;
+        }
         let inset = if self.form.cards && self.form.card.is_some() { 16.0 } else { 0.0 };
         let r = self.form.at.inset(inset, 0.0);
         let (f, c) = (self.ui.f.body, self.ui.t.text2);
@@ -174,6 +297,9 @@ impl App {
 
     /// A text field. In dialogs its label goes above it, in the settings beside it.
     pub fn f_field(&mut self, label: &str, name: &'static str, hint: &str) {
+        if self.f_skip(&[label, hint]) {
+            return;
+        }
         let r = if self.form.cards {
             let mut r = self.f_row(ROW);
             let b = r.cut_right((r.w * 0.5).clamp(120.0, 300.0));
@@ -213,6 +339,9 @@ impl App {
     }
 
     pub fn f_switch(&mut self, label: &str, note: &str, on: bool, f: impl Fn(&mut App) + 'static) {
+        if self.f_skip(&[label, note]) {
+            return;
+        }
         let mut r = self.f_row(if note.is_empty() || self.form.cards { ROW } else { 46.0 });
         let id = self.on(f);
         self.ui.hit(id, r);
@@ -223,6 +352,9 @@ impl App {
 
     /// One of a few options, shown next to each other.
     pub fn f_choice(&mut self, label: &str, note: &str, options: &[&str], at: usize, f: impl Fn(&mut App, usize) + 'static) {
+        if self.f_skip(&[&[label, note], options].concat()) {
+            return;
+        }
         let mut r = self.f_row(ROW);
         let style = self.ui.f.body;
         let widths: Vec<f32> = options.iter().map(|o| self.ui.c.measure(o, style) + 24.0).collect();
@@ -270,6 +402,9 @@ impl App {
 
     /// One of many short names, on as many lines as they need.
     pub fn f_chips(&mut self, options: &[&str], at: Option<usize>, f: impl Fn(&mut App, usize) + 'static) {
+        if self.f_skip(options) {
+            return;
+        }
         let f = Rc::new(f);
         let start = self.form.next();
         let inset = if self.form.cards { 16.0 } else { 0.0 };
@@ -307,6 +442,9 @@ impl App {
 
     /// A value that is chosen from a menu.
     pub fn f_pick(&mut self, label: &str, note: &str, value: &str, items: impl Fn(&App) -> Vec<Item> + 'static) {
+        if self.f_skip(&[label, note, value]) {
+            return;
+        }
         let mut r = self.f_row(ROW);
         let style = self.ui.f.body;
         let most = r.w * if label.is_empty() { 1.0 } else { 0.62 };
@@ -319,11 +457,7 @@ impl App {
         self.pick_in(b, value, items);
     }
     pub fn pick_in(&mut self, b: Rect, value: &str, items: impl Fn(&App) -> Vec<Item> + 'static) {
-        let id = Wid::Act(self.form.next());
-        self.on(move |app| {
-            let list = items(app);
-            app.open_menu(list, b, id);
-        });
+        let id = self.on_drop_down(b, items);
         self.ui.field_box(b, false);
         self.ui.hit(id, b);
         self.ui.wash(id, b, 8.0);
@@ -337,6 +471,9 @@ impl App {
     }
 
     pub fn f_slider(&mut self, label: &str, note: &str, value: &str, v: f32, f: impl Fn(&mut App, f32) + 'static) {
+        if self.f_skip(&[label, note]) {
+            return;
+        }
         let mut r = self.f_row(ROW);
         let b = r.cut_right((r.w * 0.5).clamp(120.0, 260.0));
         r.cut_right(12.0);
@@ -346,14 +483,168 @@ impl App {
         let (small, c2) = (self.ui.f.small, self.ui.t.text2);
         self.ui.c.text(value, t, small, Align::Right, c2);
         let b = b.center(b.w, 24.0);
-        let id = Wid::Slide(self.form.base + self.form.slides.len() as u16);
-        self.form.slides.push((b, v, Rc::new(f)));
+        let id = self.on_slide(b, (v, 0.0), false, move |app, x, _| f(app, x));
         self.ui.focus_ring(id, b, 8.0);
         super::chrome::draw_slider(&mut self.ui, id, b, v);
+    }
+    fn on_slide(&mut self, r: Rect, at: (f32, f32), pad: bool, f: impl Fn(&mut App, f32, f32) + 'static) -> Wid {
+        let id = Wid::Slide(self.form.base + self.form.slides.len() as u16);
+        self.form.slides.push(Slide { r, at, pad, f: Rc::new(f) });
+        id
+    }
+    /// An area to drag in, in both directions. The caller draws what it shows.
+    pub fn pad_in(&mut self, r: Rect, at: (f32, f32), f: impl Fn(&mut App, f32, f32) + 'static) -> Wid {
+        let id = self.on_slide(r, at, true, f);
+        self.ui.hit(id, r);
+        self.ui.focus_ring(id, r, 8.0);
+        id
+    }
+
+    /// Colours to choose from, as dots at the end of a row.
+    pub fn f_colors(&mut self, label: &str, note: &str, colors: &[Color], at: Option<usize>, f: impl Fn(&mut App, usize) + 'static) {
+        if self.f_skip(&[label, note]) {
+            return;
+        }
+        let f = Rc::new(f);
+        let mut r = self.f_row(ROW);
+        const D: f32 = 29.0;
+        let mut b = r.cut_right((colors.len() as f32 * D).min(r.w));
+        r.cut_right(12.0);
+        self.f_label(label, note, r);
+        let start = self.form.next();
+        for (i, &c) in colors.iter().enumerate() {
+            let g = f.clone();
+            let id = self.on(move |app| g(app, i));
+            let dot = b.cut_left(D).center(20.0, 20.0);
+            let ui = &mut self.ui;
+            ui.hit(id, dot.inset(-4.0, -4.0));
+            let on = at == Some(i);
+            let glow = ui.glow(id);
+            if on || glow > 0.01 {
+                let ring = if on { ui.t.text } else { ui.t.text3.a(glow) };
+                ui.c.stroke_w(dot.inset(-3.0, -3.0), 13.0, 1.5, gfx::Corners::ALL, ring);
+            }
+            if c == Color::CLEAR {
+                // Not a colour yet, but a way to choose one.
+                let (edge, ink) = (ui.t.text3, ui.t.text2);
+                ui.c.stroke(dot, 10.0, edge);
+                ui.c.icon(glyph::ADD, dot, 9.0, ink);
+            } else {
+                ui.c.round(dot, 10.0, c);
+            }
+            if on || at.is_none() && i == 0 || ui.focus == id {
+                ui.focus_ring(id, dot.inset(-1.0, -1.0), 11.0);
+            }
+        }
+        let end = self.form.next();
+        self.form.groups.push(start..end);
+    }
+
+    /// A list that is put in order by dragging its rows, or with Alt and the arrow keys.
+    pub fn f_order(&mut self, rows: &[(String, char, End)], moved: impl Fn(&mut App, usize, usize) + 'static, turned: impl Fn(&mut App, usize) + 'static) {
+        let turned = Rc::new(turned);
+        let (n, list) = (rows.len(), self.form.orders.len());
+        let area = self.form.take(n as f32 * STEP);
+        let first = self.form.next();
+        self.form.orders.push(Order { y: area.y, n, first, moved: Rc::new(moved) });
+        for i in 0..n {
+            let g = turned.clone();
+            self.on(move |app| g(app, i));
+        }
+        let held = match self.grab {
+            Grab::Order { list: l, row } if l as usize == list => Some(row),
+            _ => None,
+        };
+        // The one being moved goes on top of the others.
+        for i in (0..n).filter(|&i| held != Some(i)).chain(held.filter(|&h| h < n)) {
+            let (title, ch, on) = &rows[i];
+            let id = Wid::Act(first + i as u16);
+            let ui = &mut self.ui;
+            let home = i as f32 * STEP;
+            let key = hash_of(&("order", list, title.as_str()));
+            let lifted = held == Some(i);
+            let dy = match ui.mouse {
+                Some(m) if lifted => {
+                    let to = (m.1 - area.y - STEP * 0.5).clamp(0.0, (n - 1) as f32 * STEP);
+                    ui.ease(key, to, to, 0.001)
+                }
+                _ => ui.ease(key, home, home, 0.05),
+            };
+            let b = Rect::new(area.x, area.y + dy, area.w, STEP);
+            let grip = Wid::Grip(list as u16, i as u16);
+            ui.hit_with(grip, b, Cursor::SizeV, None);
+            if lifted {
+                let (fill, edge, shadow) = (ui.t.raised, ui.t.border, ui.t.shadow);
+                let card = b.inset(6.0, 2.0);
+                ui.c.shadow(card, 8.0, 14.0, 4.0, shadow);
+                ui.c.round(card, 8.0, fill);
+                ui.c.stroke(card, 8.0, edge);
+            } else {
+                ui.wash(grip, b.inset(6.0, 2.0), 7.0);
+            }
+            let mut r = b.inset(16.0, 0.0);
+            let g = ui.glow(grip);
+            let dots = ui.t.text3.a(0.45 + 0.55 * g);
+            let at = r.cut_left(12.0);
+            for (dx, dy) in [(0.0, -5.0), (0.0, 0.0), (0.0, 5.0), (5.0, -5.0), (5.0, 0.0), (5.0, 5.0)] {
+                ui.c.round(Rect::new(at.x + dx, at.cy() + dy - 1.0, 2.0, 2.0), 1.0, dots);
+            }
+            let off = *on == End::Switch(false);
+            let (c1, c2, c3) = (ui.t.text, ui.t.text2, ui.t.text3);
+            let icon = r.cut_left(24.0);
+            ui.c.icon(*ch, icon, 14.0, if off { c3 } else { c2 });
+            r.cut_left(8.0);
+            match on {
+                End::Switch(on) => {
+                    ui.hit(id, Rect::new(b.right() - 70.0, b.y, 64.0, b.h));
+                    ui.switch(id, r, *on);
+                }
+                End::Nothing => ui.focus_ring(id, b.inset(6.0, 2.0), 7.0),
+                End::Remove => {
+                    let x = Rect::new(r.right() - 28.0, r.cy() - 14.0, 28.0, 28.0);
+                    ui.icon_button(id, x, glyph::CLOSE, 9.0, "Remove", true, false);
+                    ui.focus_ring(id, x, 7.0);
+                }
+            }
+            r.cut_right(46.0);
+            ui.text(title, r, if off { c3 } else { c1 });
+        }
+    }
+
+    /// The row a control belongs to, in a list that can be put in order.
+    fn order_of(&self, id: Wid) -> Option<(usize, usize)> {
+        let Wid::Act(i) = id else { return None };
+        self.form.orders.iter().enumerate().find(|(_, o)| (o.first..o.first + o.n as u16).contains(&i)).map(|(l, o)| (l, (i - o.first) as usize))
+    }
+    fn move_row(&mut self, list: usize, from: usize, to: usize) {
+        if let Some(f) = self.form.orders.get(list).map(|o| o.moved.clone()) {
+            f(self, from, to);
+        }
+    }
+    /// A row was picked up with the mouse.
+    pub fn grip(&mut self, list: u16, row: u16) {
+        if let Some(o) = self.form.orders.get(list as usize) {
+            self.focus = Focus::Form;
+            self.ui.focus = Wid::Act(o.first + row);
+            self.grab = Grab::Order { list, row: row as usize };
+        }
+    }
+    /// Follows the mouse with a row. The others make room right away.
+    pub fn drag_row(&mut self, list: u16, row: usize, y: f32) {
+        let Some(o) = self.form.orders.get(list as usize) else { return };
+        let to = ((y - o.y) / STEP).floor().clamp(0.0, (o.n.max(1) - 1) as f32) as usize;
+        if to != row {
+            self.ui.focus = Wid::Act(o.first + to as u16);
+            self.move_row(list as usize, row, to);
+            self.grab = Grab::Order { list, row: to };
+        }
     }
 
     /// A row with a button at its end.
     pub fn f_button(&mut self, label: &str, note: &str, button: &str, kind: Button, f: impl Fn(&mut App) + 'static) {
+        if self.f_skip(&[label, note, button]) {
+            return;
+        }
         let mut r = self.f_row(ROW);
         let w = self.ui.button_width(button, false);
         let b = r.cut_right(w).center(w, 32.0);
@@ -378,6 +669,9 @@ impl App {
 
     /// Two columns of text, such as a fact and what it is about.
     pub fn f_fact(&mut self, name: &str, value: &str, tint: Option<Color>) {
+        if self.f_skip(&[name]) {
+            return;
+        }
         let r = self.f_row(if self.form.cards { 28.0 } else { 24.0 });
         let (c1, c3) = (self.ui.t.text, self.ui.t.text3);
         self.ui.small(name, Rect::new(r.x, r.y, 120.0, r.h), c3);
@@ -386,6 +680,9 @@ impl App {
 
     /// A line of buttons.
     pub fn f_buttons(&mut self, list: Vec<(&str, Option<char>, Button, Do)>) {
+        if self.f_skip(&list.iter().map(|b| b.0).collect::<Vec<_>>()) {
+            return;
+        }
         let r = self.f_row(ROW);
         let mut x = r.x;
         for (label, icon, kind, run) in list {
@@ -443,9 +740,19 @@ impl App {
     }
 
     /// Follows the mouse on a slider.
-    pub fn slide_to(&mut self, i: u16, x: f32) {
-        if let Some((r, _, f)) = self.form.slides.get(i.wrapping_sub(self.form.base) as usize).cloned() {
-            f(self, super::chrome::slider_at(r, x));
+    pub fn slide_to(&mut self, i: u16, x: f32, y: f32) {
+        let Some(s) = self.form.slides.get(i.wrapping_sub(self.form.base) as usize).cloned() else { return };
+        let part = |v: f32, from: f32, len: f32| ((v - from) / len.max(1.0)).clamp(0.0, 1.0);
+        let (x, y) = if s.pad { (part(x, s.r.x, s.r.w), part(y, s.r.y, s.r.h)) } else { (super::chrome::slider_at(s.r, x), 0.0) };
+        (s.f)(self, x, y);
+    }
+
+    /// The menu of a control, if it has one.
+    pub fn form_menu(&mut self, id: Wid) {
+        let Wid::Act(i) = id else { return };
+        if let Some(f) = self.form.menus.iter().find(|m| m.0 == i).map(|m| m.1.clone()) {
+            let items = f(self);
+            self.menu_at_mouse(items);
         }
     }
 
@@ -465,49 +772,87 @@ impl App {
         f.touched = now;
     }
 
+    /// The focus has moved to another control.
+    fn stepped(&mut self) {
+        self.focus = Focus::Form;
+        if let Wid::Field(name) = self.ui.focus {
+            self.focus_field(name);
+        }
+        self.show_stop();
+    }
+
     /// Keys for the control that has the focus. Returns whether one took the key.
     pub fn form_key(&mut self, k: Key) -> bool {
         let id = self.ui.focus;
         if k.code == 0x09 && !k.ctrl && !k.alt {
-            self.focus = Focus::Form;
             self.ui.step_focus(k.shift);
-            if let Wid::Field(name) = self.ui.focus {
-                self.focus_field(name);
-            }
-            self.show_stop();
+            self.stepped();
             return true;
         }
-        if k.ctrl || k.alt || !self.in_form() {
+        let mine = self.in_form();
+        if let (0x26 | 0x28, true, false, Some((list, row))) = (k.code, k.alt && mine, k.ctrl, self.order_of(id)) {
+            let o = &self.form.orders[list];
+            let to = if k.code == 0x26 { row.checked_sub(1) } else { Some(row + 1).filter(|&t| t < o.n) };
+            if let Some(to) = to {
+                self.ui.focus = Wid::Act(o.first + to as u16);
+                self.ui.show_focus = true;
+                self.move_row(list, row, to);
+                self.show_stop();
+            }
+            return true;
+        }
+        let page = self.dialogs.is_empty() && self.here().place.is_page();
+        if k.ctrl || k.alt || !(mine || page && self.focus == Focus::Files) {
             return false;
         }
+        let sideways = matches!(k.code, 0x25 | 0x27);
         match (id, k.code) {
-            (Wid::Field(name), 0x0d) => match self.form.enters.iter().find(|e| e.0 == name).map(|e| e.1.clone()) {
+            (Wid::Field(name), 0x0d) if mine => match self.form.enters.iter().find(|e| e.0 == name).map(|e| e.1.clone()) {
                 Some(f) => f(self),
                 None => return false,
             },
-            (Wid::Act(_), 0x0d | 0x20) => self.form_click(id),
-            (Wid::Act(i), 0x25..=0x28) => {
-                let back = matches!(k.code, 0x25 | 0x26);
-                let Some(g) = self.form.groups.iter().find(|g| g.contains(&i)).cloned() else {
-                    // Rows below each other, such as the options of a question.
-                    if matches!(k.code, 0x25 | 0x27) {
-                        return false;
-                    }
-                    self.ui.step_focus(back);
-                    self.show_stop();
-                    return true;
-                };
-                let to = if back { i.max(g.start + 1) - 1 } else { (i + 1).min(g.end - 1) };
+            (Wid::Act(_), 0x0d | 0x20) if mine => self.form_click(id),
+            (Wid::Act(i), 0x25..=0x28) if (sideways || !page) && self.form.groups.iter().any(|g| g.contains(&i)) => {
+                let Some(g) = self.form.groups.iter().find(|g| g.contains(&i)).cloned() else { return false };
+                let to = if matches!(k.code, 0x25 | 0x26) { i.max(g.start + 1) - 1 } else { (i + 1).min(g.end - 1) };
                 if to != i {
                     self.ui.focus = Wid::Act(to);
                     self.form_click(Wid::Act(to));
                 }
             }
-            (Wid::Slide(i), 0x25..=0x28) => {
-                if let Some((_, v, f)) = self.form.slides.get(i.wrapping_sub(self.form.base) as usize).cloned() {
-                    let d = if matches!(k.code, 0x25 | 0x28) { -0.05 } else { 0.05 };
-                    f(self, (v + d).clamp(0.0, 1.0));
+            (Wid::Slide(i), 0x25..=0x28) if self.form.slides.get(i.wrapping_sub(self.form.base) as usize).is_some_and(|s| s.pad || sideways || !page) => {
+                let s = self.form.slides[(i - self.form.base) as usize].clone();
+                let (dx, dy) = match k.code {
+                    0x25 => (-0.05, 0.0),
+                    0x27 => (0.05, 0.0),
+                    0x26 if s.pad => (0.0, -0.05),
+                    0x28 if s.pad => (0.0, 0.05),
+                    0x26 => (0.05, 0.0),
+                    _ => (-0.05, 0.0),
+                };
+                (s.f)(self, (s.at.0 + dx).clamp(0.0, 1.0), (s.at.1 + dy).clamp(0.0, 1.0));
+            }
+            (_, 0x25..=0x28) if page => {
+                if self.ui.move_focus(k.code) {
+                    self.stepped();
+                } else if !sideways {
+                    let d = if k.code == 0x26 { -120.0 } else { 120.0 };
+                    self.here_mut().scroll.by(d);
                 }
+            }
+            (_, 0x21..=0x24) if page => {
+                let s = &mut self.here_mut().scroll;
+                match k.code {
+                    0x21 => s.by(-s.view * 0.9),
+                    0x22 => s.by(s.view * 0.9),
+                    0x23 => s.by(1e9),
+                    _ => s.by(-1e9),
+                }
+            }
+            // Rows below each other, such as the options of a question.
+            (Wid::Act(_), 0x26 | 0x28) => {
+                self.ui.step_focus(k.code == 0x26);
+                self.stepped();
             }
             _ => return false,
         }
