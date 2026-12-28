@@ -53,7 +53,8 @@ fn frames(d: &BitmapDecoder, ext: &str) -> Result<Vec<IBitmapFrame>> {
     let count = d.FrameCount()?;
     let get = |i| -> Result<IBitmapFrame> { Ok(d.GetFrameAsync(i)?.join()?.cast()?) };
     match ext {
-        "tiff" => (0..count.min(2000)).map(get).collect(),
+        "tiff" if count > 5000 => Err(Error::Other("This picture has more than 5,000 pages.".into())),
+        "tiff" => (0..count).map(get).collect(),
         "ico" => {
             let all = (0..count.min(64)).map(get).collect::<Result<Vec<_>>>()?;
             Ok(all.into_iter().max_by_key(|f| f.PixelWidth().unwrap_or(0)).into_iter().collect())
@@ -210,7 +211,7 @@ pub fn convert(src: &Path, dir: &Path, to: &str, o: &Options, c: &Control) -> Re
         } else {
             write(&out, to, pixels(f, o.max_side, 0, BitmapAlphaMode::Straight)?, o.quality)?;
         }
-        made.push(Piece { path: out, note: if all.len() > 1 { page_note(i, all.len()) } else { String::new() } });
+        made.push(Piece { path: out, note: if all.len() > 1 { page_note(i, all.len()) } else { String::new() }, links: 0 });
         (c.progress)((i + 1) as f32 / all.len() as f32);
     }
     Ok(made)
@@ -416,7 +417,7 @@ pub fn pages(src: &Path, dir: &Path, to: &str, o: &Options, c: &Control) -> Resu
         let image = render(&doc, i, |w, h| o.max_side.map_or(2.0, |m| m as f32 / w.max(h)).min(8000.0 / w.max(h)))?;
         let path = dir.join(format!("{i}.{to}"));
         write(&path, to, image, o.quality)?;
-        made.push(Piece { path, note: page_note(i as usize, count as usize) });
+        made.push(Piece { path, note: page_note(i as usize, count as usize), links: 0 });
         (c.progress)((i + 1) as f32 / count as f32);
     }
     Ok(made)
