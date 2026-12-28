@@ -51,6 +51,21 @@ pub struct Doc {
     width: f32,
     pub height: f32,
     pub area: Rect,
+    /// Which of the cards with notes it is in, counted from 1. Tells its links and ticks apart
+    /// from those of others on screen.
+    pub card: u8,
+}
+
+const LINKS: u16 = 10_000;
+const TICKS: u32 = 10_000_000;
+
+/// The card and the number of a link, from `Wid::Link`.
+pub fn link_of(n: u16) -> (u8, u16) {
+    ((n / LINKS) as u8, n % LINKS)
+}
+/// The card and the line of a task, from `Wid::Tick`.
+pub fn tick_of(n: u32) -> (u8, usize) {
+    ((n / TICKS) as u8, (n % TICKS) as usize)
 }
 
 impl Doc {
@@ -64,7 +79,7 @@ impl Doc {
             return;
         }
         self.width = width;
-        let mut l = Lay { c, f, out: Vec::new(), links: Vec::new() };
+        let mut l = Lay { c, f, small: self.card > 0, out: Vec::new(), links: Vec::new() };
         self.height = l.blocks(&self.blocks, Rect::new(0.0, 0.0, width, 0.0), Ink::Text, false);
         (self.pieces, self.links) = (l.out, l.links);
     }
@@ -107,7 +122,7 @@ impl Doc {
                         ui.c.round(r.inset(-3.0, 1.0), 4.0, back);
                     }
                     if let Some(i) = *link {
-                        let id = Wid::Link(i);
+                        let id = Wid::Link(i.min(LINKS - 1) + self.card as u16 * LINKS);
                         ui.hit_with(id, r, Cursor::Hand, self.links.get(i as usize).map(String::as_str));
                         if ui.hot == id {
                             c = ui.t.text;
@@ -136,7 +151,7 @@ impl Doc {
                 }
                 What::Tick { done, line } => {
                     if live {
-                        ui.hit_with(Wid::Tick(*line as u32), r.inset(-4.0, -3.0), Cursor::Hand, None);
+                        ui.hit_with(Wid::Tick(*line as u32 + self.card as u32 * TICKS), r.inset(-4.0, -3.0), Cursor::Hand, None);
                     }
                     let c = ui.t.accent;
                     ui.check(r, *done, c);
@@ -272,6 +287,8 @@ struct Run {
 struct Lay<'a> {
     c: &'a mut Canvas,
     f: &'a Fonts,
+    /// Headings that suit a card.
+    small: bool,
     out: Vec<Piece>,
     links: Vec<String>,
 }
@@ -290,6 +307,8 @@ impl Lay<'_> {
             y = match b {
                 Block::Heading(level, s) => {
                     let (size, line) = match level {
+                        1 | 2 if self.small => (15.5, 22.0),
+                        _ if self.small => (13.5, LINE),
                         1 => (22.0, 30.0),
                         2 => (18.0, 25.0),
                         3 => (15.5, 22.0),

@@ -416,6 +416,7 @@ impl Pane {
     pub fn mark(&mut self, cfg: &Config) {
         self.extra.tags.clear();
         self.extra.colors.clear();
+        self.extra.notes.clear();
         if !self.on_disk() {
             return;
         }
@@ -427,8 +428,10 @@ impl Pane {
         };
         let tags: Vec<_> = cfg.tags.iter().filter_map(|(k, t)| find(k).map(|i| (i, t.clone()))).collect();
         let colors: Vec<_> = cfg.folder_colors.iter().filter_map(|(k, c)| find(k).map(|i| (i, *c))).collect();
+        let notes: Vec<_> = cfg.notes.keys().filter_map(|k| find(k)).collect();
         self.extra.tags.extend(tags);
         self.extra.colors.extend(colors);
+        self.extra.notes.extend(notes);
     }
 
     pub fn arrange(&mut self, cfg: &Config) {

@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use gfx::FxMap;
+use gfx::{FxMap, FxSet};
 
 use crate::config::{Column, Group, View};
 use crate::sys::fmt::{self, Ticks, DAY};
@@ -17,6 +17,8 @@ use crate::sys::sort;
 pub struct Extra {
     pub tags: FxMap<u32, Vec<u8>>,
     pub colors: FxMap<u32, u8>,
+    /// Rows with a note.
+    pub notes: FxSet<u32>,
     /// Git status letters: M modified, A added, ? new, ! ignored and so on.
     pub git: FxMap<u32, u8>,
 }
