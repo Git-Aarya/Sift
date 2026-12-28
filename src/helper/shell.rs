@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use windows::core::{w, Interface, BOOL, HSTRING, PCSTR, PCWSTR, PSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::NetworkManagement::WNet::*;
 use windows::Win32::System::Com::StructuredStorage::{PropVariantToFileTime, PropVariantToStringAlloc, PropVariantToUInt64};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::*;
@@ -113,7 +114,7 @@ pub fn run() {
                 // Only actions that can show a window need a message loop afterwards.
                 let may_open = matches!(
                     ask,
-                    Ask::Open { .. } | Ask::OpenWith(_) | Ask::OpenBy { .. } | Ask::Properties(_) | Ask::Classic { .. } | Ask::Menu { .. }
+                    Ask::Open { .. } | Ask::OpenWith(_) | Ask::OpenBy { .. } | Ask::Properties(_) | Ask::Classic { .. } | Ask::Menu { .. } | Ask::SignIn(_) | Ask::MapDrive(_)
                 );
                 let (out, open) = (out.clone(), open.clone());
                 open.fetch_add(1, Ordering::SeqCst);
@@ -465,6 +466,16 @@ fn act(ask: Ask) -> Tell {
                 done(r, p)
             }
             Ask::Eject(p) => done(verb(std::slice::from_ref(&p), "eject"), p),
+            Ask::Nearby => Tell::Handlers(nearby().unwrap_or_default()),
+            Ask::SignIn(p) => done(sign_in(&p), p),
+            Ask::MapDrive(p) => match map_drive(p.as_deref()) {
+                Ok(root) => Tell::Done(Outcome { done: vec![(p.unwrap_or_default(), root)], ..Default::default() }),
+                Err(e) => done(Err(e), p.unwrap_or_default()),
+            },
+            Ask::Unmap(p) => {
+                let name = p.to_string_lossy().trim_end_matches('\\').to_string();
+                done(WNetCancelConnection2W(&HSTRING::from(name), CONNECT_UPDATE_PROFILE, false).ok(), p)
+            }
             Ask::Windows(w) => windows_side(w),
             _ => Tell::Done(Outcome::default()),
         }
@@ -540,6 +551,43 @@ unsafe fn execute(p: &Path, verb: &str, args: &str, dir: Option<&Path>) -> Res<(
 /// it by.
 unsafe fn programs() -> Res<Vec<Handler>> {
     let all: IShellItem = SHCreateItemFromParsingName(w!("shell:AppsFolder"), None)?;
+    let mut list = children(&all, SIGDN_PARENTRELATIVEPARSING)?;
+    list.iter_mut().for_each(|h| h.id.insert_str(0, "shell:AppsFolder\\"));
+    Ok(list)
+}
+
+/// The computers Windows finds in the network. It takes its time for that.
+unsafe fn nearby() -> Res<Vec<Handler>> {
+    let all: IShellItem = SHGetKnownFolderItem(&FOLDERID_NetworkFolder, KF_FLAG_DEFAULT, None)?;
+    let mut list = children(&all, SIGDN_DESKTOPABSOLUTEPARSING)?;
+    // Printers, televisions and routers are in there, too.
+    list.retain(|h| crate::app::network::server(Path::new(&h.id)).is_some());
+    Ok(list)
+}
+
+/// Windows asks for the name and the password, and keeps them when somebody ticks the box for it.
+unsafe fn sign_in(p: &Path) -> Res<()> {
+    let at = HSTRING::from(p.as_os_str());
+    let r = NETRESOURCEW { dwType: RESOURCETYPE_ANY, lpRemoteName: PWSTR(at.as_ptr() as *mut u16), ..Default::default() };
+    WNetAddConnection3W(None, &r, PCWSTR::null(), PCWSTR::null(), CONNECT_INTERACTIVE | CONNECT_PROMPT).ok()
+}
+
+/// Shows Windows' dialog for network drives. Returns the new drive.
+unsafe fn map_drive(p: Option<&Path>) -> Res<PathBuf> {
+    let at = p.map(|p| HSTRING::from(p.as_os_str()));
+    let name = at.as_ref().map_or(PWSTR::null(), |a| PWSTR(a.as_ptr() as *mut u16));
+    let mut r = NETRESOURCEW { dwType: RESOURCETYPE_DISK, lpRemoteName: name, ..Default::default() };
+    let mut c = CONNECTDLGSTRUCTW { cbStructure: std::mem::size_of::<CONNECTDLGSTRUCTW>() as u32, lpConnRes: &mut r, dwFlags: if p.is_some() { CONNDLG_RO_PATH } else { CONNDLG_USE_MRU }, ..Default::default() };
+    match WNetConnectionDialog1W(&mut c) {
+        NO_ERROR if (1..=26).contains(&c.dwDevNum) => Ok(format!("{}:\\", (b'A' + c.dwDevNum as u8 - 1) as char).into()),
+        // Somebody thought better of it.
+        NO_ERROR | WIN32_ERROR(u32::MAX) => Err(ERROR_CANCELLED.to_hresult().into()),
+        e => Err(e.to_hresult().into()),
+    }
+}
+
+/// What is in a folder of Windows' own, with names of the given kind.
+unsafe fn children(all: &IShellItem, what: SIGDN) -> Res<Vec<Handler>> {
     let list: IEnumShellItems = all.BindToHandler(None, &BHID_EnumItems)?;
     let text = |i: &IShellItem, what: SIGDN| -> Res<String> {
         let s = i.GetDisplayName(what)?;
@@ -554,9 +602,9 @@ unsafe fn programs() -> Res<Vec<Handler>> {
         // Says no when fewer than that are left, and still hands them over.
         let _ = list.Next(&mut some, Some(&mut n));
         for i in some.iter().take(n as usize).flatten() {
-            if let (Ok(name), Ok(id)) = (text(i, SIGDN_NORMALDISPLAY), text(i, SIGDN_PARENTRELATIVEPARSING)) {
+            if let (Ok(name), Ok(id)) = (text(i, SIGDN_NORMALDISPLAY), text(i, what)) {
                 if !name.is_empty() && !id.is_empty() {
-                    out.push(Handler { id: format!("shell:AppsFolder\\{id}"), name });
+                    out.push(Handler { id, name });
                 }
             }
         }

@@ -117,6 +117,13 @@ pub enum Ask {
     Resolve(PathBuf),
     Wallpaper(PathBuf),
     Eject(PathBuf),
+    /// Computers in the network.
+    Nearby,
+    /// Lets Windows ask for an account on another computer.
+    SignIn(PathBuf),
+    /// Gives a shared folder a letter, and takes it back.
+    MapDrive(Option<PathBuf>),
+    Unmap(PathBuf),
     /// What Windows knows about this program, and what it should know.
     Windows(Wish),
 }
