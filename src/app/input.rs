@@ -106,7 +106,8 @@ impl App {
                 }
             }
             Grab::SideEdge => {
-                self.cfg.sidebar_width = x.clamp(170.0, 420.0);
+                let w = self.ui.c.size().0;
+                self.cfg.sidebar_width = if self.cfg.sidebar_right { w - x } else { x }.clamp(170.0, 420.0);
                 self.save_at = Some(self.ui.now + 0.8);
             }
             Grab::PreviewEdge => {
@@ -150,7 +151,8 @@ impl App {
                     self.grab = Grab::Pin { from, at, moved: true };
                 }
             }
-            Grab::Slide(i) => self.slide_to(i, x),
+            Grab::Slide(i) => self.slide_to(i, x, y),
+            Grab::Order { list, row } => self.drag_row(list, row, y),
             Grab::Text(id) => {
                 if let Some((f, c)) = self.field_of(id) {
                     f.caret = f.index_at(c, x);
@@ -244,6 +246,12 @@ impl App {
             }
         }
         self.ui.hot = id;
+        // A page in the other half of a split view.
+        if self.dialogs.is_empty() && matches!(id, Wid::Act(_) | Wid::Slide(_) | Wid::Grip(..) | Wid::Field(_)) {
+            if let Some(side) = super::page::side_of(&self.tabs[self.tab].panes, x, y) {
+                self.activate(side);
+            }
+        }
         match b {
             Mouse::Back | Mouse::Forward => {
                 if self.dialogs.is_empty() && self.palette.is_none() {
@@ -340,8 +348,9 @@ impl App {
                 self.focus = Focus::Form;
                 self.ui.focus = id;
                 self.grab = Grab::Slide(i);
-                self.slide_to(i, x);
+                self.slide_to(i, x, y);
             }
+            Wid::Grip(list, row) => self.grip(list, row),
             Wid::SearchBox | Wid::PathField | Wid::RenameField | Wid::PaletteField | Wid::Field(_) => {
                 match id {
                     Wid::SearchBox => self.focus = Focus::Filter,
@@ -436,7 +445,7 @@ impl App {
                     return;
                 }
                 Grab::Carry => return self.drop_carried(),
-                Grab::Tab { moved: true, .. } | Grab::Marquee { .. } | Grab::Bar { .. } | Grab::SideEdge | Grab::PreviewEdge | Grab::PaneEdge | Grab::Column { .. } | Grab::Text(_) | Grab::Slide(_) | Grab::Zoom => return,
+                Grab::Tab { moved: true, .. } | Grab::Marquee { .. } | Grab::Bar { .. } | Grab::SideEdge | Grab::PreviewEdge | Grab::PaneEdge | Grab::Column { .. } | Grab::Text(_) | Grab::Slide(_) | Grab::Order { .. } | Grab::Zoom => return,
                 _ => {}
             }
         }
@@ -464,6 +473,11 @@ impl App {
                     }
                 }
                 Wid::PaletteRow(i) => self.palette_open(i as usize, Mods { shift: true, ..m }),
+                Wid::Act(_) => {
+                    if let Some(p) = self.place_of(id).cloned() {
+                        self.add_tab(vec![p], false);
+                    }
+                }
                 _ => {}
             },
             Mouse::Right => self.right_click(id),
@@ -474,6 +488,15 @@ impl App {
     fn right_click(&mut self, id: Wid) {
         match id {
             Wid::PaletteRow(i) => self.palette_menu(i as usize),
+            Wid::Act(_) => self.form_menu(id),
+            Wid::Do(c) if self.cfg.toolbar.iter().any(|t| t == c.id()) => {
+                let items = self.toolbar_items(Some(c));
+                self.menu_at_mouse(items);
+            }
+            Wid::Overflow => {
+                let items = self.toolbar_items(None);
+                self.menu_at_mouse(items);
+            }
             Wid::Row(..) => {
                 let items = self.file_items();
                 self.menu_at_mouse(items);
@@ -505,6 +528,10 @@ impl App {
     fn click(&mut self, id: Wid, m: Mods) {
         match id {
             Wid::Do(c) => self.run_from(c, id),
+            Wid::Overflow => {
+                let (items, from) = (self.overflow_items(), self.ui.rect_of(id).unwrap_or_default());
+                self.open_menu(items, from, id);
+            }
             Wid::Minimize => self.acts.push(Act::Minimize),
             Wid::Maximize => self.acts.push(Act::Maximize),
             Wid::CloseWindow => self.acts.push(Act::Close),
@@ -589,7 +616,10 @@ impl App {
             Wid::PaletteRow(i) => self.palette_open(i as usize, m),
             Wid::PaletteChip(i) => self.palette_chip(i as usize),
             Wid::Scrim if self.palette.is_some() => self.close_palette(),
-            Wid::Act(_) => self.form_click(id),
+            Wid::Act(_) => match self.place_of(id).filter(|_| m.ctrl).cloned() {
+                Some(p) => self.add_tab(vec![p], true),
+                None => self.form_click(id),
+            },
             Wid::DialogOk => self.accept_dialog(),
             Wid::DialogCancel => self.dismiss_dialog(),
             Wid::DialogOther => self.dialog_other(),
@@ -626,7 +656,7 @@ impl App {
         if let Some((s, _)) = self.dialog_scroll() {
             return push(s, 60.0);
         }
-        if self.side.area.contains(x, y) && self.cfg.sidebar {
+        if self.side.area.contains(x, y) {
             return push(&mut self.side.scroll, 90.0);
         }
         for p in &mut self.tabs[self.tab].panes {
@@ -658,7 +688,7 @@ impl App {
             }
         }
         if !self.dialogs.is_empty() {
-            return self.dialog_key(k);
+            return self.record(k) || self.dialog_key(k);
         }
         if (self.focus == Focus::Form || self.here().place.is_page()) && self.form_key(k) {
             return true;
@@ -872,8 +902,22 @@ impl App {
             }
             return;
         }
-        if ch == ' ' || !self.dialogs.is_empty() || self.here().place.is_page() {
+        if ch == ' ' || !self.dialogs.is_empty() {
             return;
+        }
+        match self.here().place {
+            // On the settings this looks for a setting, and on other pages for anything.
+            Place::Settings(_) => {
+                self.focus_field("find");
+                self.typed(ch);
+                return;
+            }
+            Place::Home | Place::Space(_) => {
+                self.open_palette();
+                self.typed(ch);
+                return;
+            }
+            _ => {}
         }
         match self.cfg.typing {
             Typing::Filter => {
