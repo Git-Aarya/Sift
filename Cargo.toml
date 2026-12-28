@@ -159,13 +159,25 @@ debug = false
 opt-level = 0
 debug = false
 
+# Small by default. Code that works through a lot of data is made fast instead, see below.
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
 
+[profile.release.package]
+archive.opt-level = 3
+convert.opt-level = 3
+crc32fast.opt-level = 3
+diff.opt-level = 3
+flate2.opt-level = 3
+gfx.opt-level = 3
+git.opt-level = 3
+index.opt-level = 3
+memchr.opt-level = 3
+miniz_oxide.opt-level = 3
+simd-adler32.opt-level = 3
+syntax.opt-level = 3
 # Split up and lightly optimised, for the same reason as in dev builds.
-[profile.release.package.windows]
-opt-level = 1
-codegen-units = 16
+windows = { opt-level = 1, codegen-units = 16 }
