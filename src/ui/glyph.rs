@@ -78,7 +78,7 @@ glyphs! {
     OPEN_WITH = '\u{e7ac}',
     NEW_WINDOW = '\u{e8a7}',
     LINK = '\u{e71b}',
-    SHARE = '\u{e72a}',
+    SHARE = '\u{e72d}',
     ROTATE = '\u{e7ad}',
     PALETTE = '\u{e790}',
     FULLSCREEN = '\u{e740}',

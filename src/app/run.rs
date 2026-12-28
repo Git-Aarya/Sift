@@ -246,7 +246,7 @@ impl App {
             Cmd::BulkRename => self.not_ready(c),
             Cmd::Compare => self.compare_selection(),
             Cmd::Note => self.note_here(),
-            Cmd::QuickShare => self.not_ready(c),
+            Cmd::QuickShare => self.quick_share(false),
             Cmd::Scripts => self.not_ready(c),
             Cmd::Shelve => self.shelve(),
             Cmd::ShowShelf => self.toggle_shelf(),
