@@ -21,13 +21,30 @@ pub struct Offer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// A device opened the page.
-    Opened { device: String },
+    Opened {
+        device: String,
+    },
     /// (bytes so far, total)
-    Sending { name: String, bytes: u64, total: u64 },
-    Sent { name: String },
-    Receiving { name: String, bytes: u64, total: u64 },
-    Received { path: PathBuf },
-    Failed { name: String, why: String },
+    Sending {
+        name: String,
+        bytes: u64,
+        total: u64,
+    },
+    Sent {
+        name: String,
+    },
+    Receiving {
+        name: String,
+        bytes: u64,
+        total: u64,
+    },
+    Received {
+        path: PathBuf,
+    },
+    Failed {
+        name: String,
+        why: String,
+    },
     Expired,
 }
 
@@ -35,19 +52,7 @@ pub enum Event {
 pub struct Server {
     /// `http://192.168.1.20:49231/k7…/`, for the QR code.
     pub url: String,
-}
-
-impl Server {
-    /// Starts listening on one address of this PC. `tell` is called from the server's threads.
-    pub fn start(_offer: Offer, _on: Ipv4Addr, _tell: impl Fn(Event) + Send + Sync + 'static) -> Result<Server, String> {
-        Err("Not available.".into())
-    }
-}
-
-/// Addresses of this PC that a phone could reach, best guess first: Wi-Fi and Ethernet with a
-/// default gateway before virtual adapters such as WSL, Hyper-V and VPNs. With the adapter's name.
-pub fn addresses() -> Vec<(Ipv4Addr, String)> {
-    Vec::new()
+    state: std::sync::Arc<server::State>,
 }
 
 /// A QR code: `size` modules per side, dark ones true, row by row, without the quiet zone.
@@ -57,8 +62,13 @@ pub struct Qr {
     pub dark: Vec<bool>,
 }
 
-/// Encodes text (byte mode, error correction level M, the smallest version that fits).
-/// `None` when it is too long.
-pub fn qr(_text: &str) -> Option<Qr> {
-    None
-}
+mod http;
+mod net;
+mod page;
+mod qr;
+mod server;
+mod zip;
+pub use net::addresses;
+pub use qr::qr;
+#[cfg(test)]
+mod tests;

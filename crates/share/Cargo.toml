@@ -7,3 +7,4 @@ description = "Sending files to and from a phone on the same network for Sift"
 
 [dependencies]
 windows.workspace = true
+flate2.workspace = true

@@ -1,0 +1,31 @@
+<section><h2>Send to this PC</h2>
+<input type="file" id="pick" multiple><label class="button" for="pick">Choose files</label>
+<progress hidden></progress><p role="status"></p>
+<noscript>Turn on JavaScript to send files.</noscript></section>
+<script nonce="@nonce">
+const input=document.querySelector('input'), bar=document.querySelector('progress'), note=document.querySelector('p');
+function send(file) {
+  return new Promise(resolve=>{
+    const request=new XMLHttpRequest();
+    request.open('PUT','upload/'+encodeURIComponent(file.name));
+    request.upload.onprogress=e=>{bar.value=e.loaded};
+    request.onloadend=()=>resolve(request.status===201);
+    request.send(file);
+  });
+}
+input.onchange=async()=>{
+  const files=[...input.files], failed=[];
+  input.disabled=true;
+  bar.hidden=false;
+  for(const file of files){
+    note.textContent='Sending '+file.name;
+    bar.max=file.size||1;
+    bar.value=0;
+    if(!await send(file)) failed.push(file.name);
+  }
+  note.textContent=failed.length?'Could not send '+failed.join(', '):'Sent to your PC.';
+  input.value='';
+  input.disabled=false;
+  bar.hidden=true;
+};
+</script>
