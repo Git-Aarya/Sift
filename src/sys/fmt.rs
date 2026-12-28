@@ -99,6 +99,11 @@ pub fn friendly_date(t: Ticks, today: Ticks) -> String {
     }
 }
 
+/// "Monday 28 December".
+pub fn long_day(t: Ticks) -> String {
+    local(t).map(|l| date_text(&l, Some("dddd d MMMM"))).unwrap_or_default()
+}
+
 pub fn month(t: Ticks) -> String {
     local(t).map(|l| date_text(&l, Some("MMMM yyyy"))).unwrap_or_default()
 }
