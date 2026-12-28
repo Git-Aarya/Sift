@@ -22,6 +22,7 @@ pub mod load;
 pub mod look;
 pub mod looks;
 pub mod menu;
+pub mod notes;
 pub mod ops;
 pub mod palette;
 pub mod page;
@@ -239,6 +240,7 @@ pub struct App {
     clip_seen: u32,
     pub undo: Vec<Past>,
     pub redo: Vec<Past>,
+    pub notes: notes::Notes,
     /// Open connections to accounts, and what their folders looked like.
     clouds: FxMap<String, Arc<dyn Provider>>,
     seen: Vec<(String, Vec<Item>, Caps)>,
@@ -336,6 +338,7 @@ impl App {
             inner_clip: None,
             clip_seen: 0,
             undo: Vec::new(),
+            notes: Default::default(),
             redo: Vec::new(),
             clouds: FxMap::default(),
             seen: Vec::new(),
@@ -602,6 +605,7 @@ impl App {
     }
 
     fn draw(&mut self) {
+        self.notes.begin();
         let (w, h) = self.ui.c.size();
         let mut all = Rect::new(0.0, 0.0, w, h);
         let back = self.ui.t.back;
@@ -660,6 +664,7 @@ impl App {
         self.draw_palette();
         self.draw_menu();
         self.draw_letters();
+        self.notes.end();
     }
 }
 

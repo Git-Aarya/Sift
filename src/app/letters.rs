@@ -47,6 +47,7 @@ fn pressable(id: Wid) -> bool {
             | Zoom
             | RowCheck(..)
             | Look(0)
+            | Note(_, 0)
     )
 }
 

@@ -180,13 +180,20 @@ impl Pen<'_> {
         self.ui.c.text_keep_end(shown, tail, r, style, c)
     }
 
+    /// Dots for the tags, and a sign for a note.
     fn tags(&mut self, p: &Pane, i: usize, x: f32, cy: f32) -> f32 {
-        let Some(tags) = p.extra.tags.get(&(i as u32)) else { return 0.0 };
-        for (n, &t) in tags.iter().take(4).enumerate() {
+        let tags = p.extra.tags.get(&(i as u32)).map_or(&[][..], |t| &t[..t.len().min(4)]);
+        for (n, &t) in tags.iter().enumerate() {
             let c = TAGS[t as usize % 8].1;
             self.ui.c.round(Rect::new(x + n as f32 * 11.0, cy - 4.0, 8.0, 8.0), 4.0, c);
         }
-        tags.len().min(4) as f32 * 11.0
+        let used = tags.len() as f32 * 11.0;
+        if p.extra.notes.contains(&(i as u32)) {
+            let c = self.ui.t.text3;
+            self.ui.c.icon(glyph::NOTE, Rect::new(x + used, cy - 7.0, 14.0, 14.0), 11.0, c);
+            return used + 16.0;
+        }
+        used
     }
 
     /// Selection, hover and keyboard highlight behind an item.
@@ -251,7 +258,7 @@ impl Pen<'_> {
             let h = 24.0f32.min(r.h);
             self.rename_box(Rect::new(b.x - 7.0, b.cy() - h * 0.5, b.w + 7.0, h), body);
         } else {
-            let badges = p.extra.tags.get(&(i as u32)).map_or(0.0, |t| t.len().min(4) as f32 * 11.0 + 6.0);
+            let badges = marks_w(p, i, 6.0);
             let git = p.extra.git.get(&(i as u32)).copied();
             let extra = badges + if git.is_some() { 18.0 } else { 0.0 };
             let name = Rect::new(b.x, b.y, (b.w - extra).max(20.0), b.h);
@@ -316,7 +323,7 @@ impl Pen<'_> {
         if self.rename.as_ref().is_some_and(|re| re.pane == p.id && re.row == i) {
             self.rename_box(Rect::new(b.x - 6.0, line.y - 2.0, b.w + 6.0, 22.0), body);
         } else {
-            let badges = p.extra.tags.get(&(i as u32)).map_or(0.0, |t| t.len().min(4) as f32 * 11.0 + 4.0);
+            let badges = marks_w(p, i, 4.0);
             let w = self.name(p, i, Rect::new(line.x, line.y, line.w - badges, line.h), body, text.a(if e.is_hidden() { 0.6 } else { 1.0 }));
             self.tags(p, i, line.x + w + 6.0, line.cy());
         }
@@ -358,12 +365,18 @@ impl Pen<'_> {
                 self.ui.c.text(shown[a..b].trim(), line, body, Align::Center, c);
             }
         }
-        let tags = p.extra.tags.get(&(i as u32)).map_or(0, |t| t.len().min(4)) as f32;
-        self.tags(p, i, r.right() - 8.0 - tags * 11.0, r.y + 12.0);
+        self.tags(p, i, r.right() - 8.0 - marks_w(p, i, 0.0), r.y + 12.0);
         if self.cfg.checkboxes {
             self.checkbox(p, pos, Rect::new(r.x + 8.0, r.y + 6.0, 20.0, 20.0));
         }
     }
+}
+
+/// How wide the dots and the sign behind a name are, with a gap before them if there are any.
+fn marks_w(p: &Pane, i: usize, gap: f32) -> f32 {
+    let i = i as u32;
+    let w = p.extra.tags.get(&i).map_or(0, |t| t.len().min(4)) as f32 * 11.0 + if p.extra.notes.contains(&i) { 16.0 } else { 0.0 };
+    if w > 0.0 { w + gap } else { 0.0 }
 }
 
 /// The colour and word for a git status letter.
@@ -433,6 +446,11 @@ impl App {
         }
         if self.tabs[self.tab].panes[side as usize].place.is_page() {
             return self.draw_page(side, r);
+        }
+        if let (true, Place::Folder(dir)) = (self.cfg.show_notes, &self.tabs[self.tab].panes[side as usize].place) {
+            let dir = dir.clone();
+            let used = self.draw_note(side, &dir, r, (r.h * 0.42).min(300.0));
+            r.cut_top(used);
         }
         if self.tabs[self.tab].panes[side as usize].view.mode == Mode::Columns {
             return self.draw_columns(side, r);

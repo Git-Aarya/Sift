@@ -169,7 +169,7 @@ impl App {
             Grab::Order { list, row } => self.drag_row(list, row, y),
             Grab::Text(id) => {
                 if let Some((f, c)) = self.field_of(id) {
-                    f.caret = f.index_at(c, x);
+                    f.caret = f.index_at(c, x, y);
                 }
             }
             Grab::Zoom => self.zoom_to(x),
@@ -216,6 +216,8 @@ impl App {
             Bar::Dialog => self.dialog_scroll(),
             Bar::Palette => self.palette.as_mut().map(|p| (&mut p.scroll, p.area)),
             Bar::Preview => self.look.now.as_mut().map(|v| (&mut v.scroll, v.area)),
+            Bar::Note(n) => self.notes.scroll(n),
+            Bar::Field(name) => self.form.fields.get_mut(name).and_then(|f| f.lines.as_mut().map(|l| (&mut l.scroll, f.area))),
             _ => None,
         }
     }
@@ -399,7 +401,7 @@ impl App {
                 }
                 let now = self.ui.now;
                 if let Some((f, c)) = self.field_of(id) {
-                    let i = f.index_at(c, x);
+                    let i = f.index_at(c, x, y);
                     f.touched = now;
                     match clicks {
                         2 => {
@@ -675,6 +677,8 @@ impl App {
             Wid::Look(n) => self.look_click(n),
             Wid::LookRow(i) => self.look_row(i as usize),
             Wid::Link(i) => self.look_link(i),
+            Wid::Tick(n) => self.note_tick(n),
+            Wid::Note(card, part) => self.note_click(card, part),
             Wid::ToastAction(i) => self.toast_action(i),
             Wid::ToastClose(i) => self.close_toast(i),
             Wid::JobStop(i) => self.stop_job(i),
@@ -689,6 +693,11 @@ impl App {
         self.ui.mouse = Some((x, y));
         if self.menu.is_some() {
             return self.menu_wheel(dy * 60.0);
+        }
+        if self.dialogs.is_empty() && self.palette.is_none() && !self.look.open {
+            if let Some(s) = self.notes.at(x, y) {
+                return s.by(dy * 60.0);
+            }
         }
         if self.dialogs.is_empty() && self.palette.is_none() && (self.look.open || self.look.pane.contains(x, y)) {
             return self.look_wheel(x, y, dy, m);
@@ -707,6 +716,12 @@ impl App {
         };
         if let Some(p) = &mut self.palette {
             return push(&mut p.scroll, 92.0);
+        }
+        // A long text scrolls by itself, and what is around it once that has come to its end.
+        if let Wid::Field(name) = self.ui.at(x, y) {
+            if let Some((s, _)) = self.scroll_of(Bar::Field(name)).filter(|(s, _)| if dy < 0.0 { s.to > 0.5 } else { s.to < s.max() - 0.5 }) {
+                return push(s, 60.0);
+            }
         }
         if let Some((s, _)) = self.dialog_scroll() {
             return push(s, 60.0);
@@ -966,6 +981,13 @@ impl App {
         let Some((f, _)) = self.field_of(id) else { return false };
         f.touched = now;
         let before = f.text.clone();
+        let Some((f, c)) = self.field_of(id) else { return false };
+        if f.lines_key(c, k) {
+            if f.text != before {
+                self.field_changed(id);
+            }
+            return true;
+        }
         match (k.code, k.ctrl) {
             (0x25, w) => f.go(if w { Move::WordLeft } else { Move::Left }, k.shift),
             (0x27, w) => f.go(if w { Move::WordRight } else { Move::Right }, k.shift),

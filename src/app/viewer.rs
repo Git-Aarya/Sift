@@ -1,6 +1,8 @@
 //! Draws what `look` found out, in the pane beside the list and in the large view above it, and
 //! says what the mouse and the keys do there.
 
+use std::path::PathBuf;
+
 use convert::How;
 use gfx::{hash_of, Align, Color, Rect};
 
@@ -230,6 +232,12 @@ impl App {
             let name = v.of.name.clone();
             let tail = name.rfind('.').filter(|_| !v.of.dir).map_or(0, |i| name.len() - i).min(12);
             self.ui.c.text_keep_end(&name, tail, head, f, c);
+            // The note on the open folder is above its files already.
+            let here = v.of.here.is_some() && self.cfg.show_notes;
+            if let Some(path) = v.of.disk().filter(|_| !here).map(PathBuf::from) {
+                let used = self.draw_note(super::notes::IN_PREVIEW, &path, r, (r.h * 0.45).min(320.0));
+                r.cut_top(used);
+            }
             // While the large view is open the file is shown there.
             if !self.look.open {
                 self.draw_look(&mut v, r, false);
@@ -780,16 +788,22 @@ impl App {
 
     /// Opens a link in formatted text: pages in the browser, and files next to this one here.
     pub fn look_link(&mut self, i: u16) {
-        let Some(v) = &self.look.now else { return };
-        let Body::Page(d) = &v.body else { return };
-        let Some(link) = d.link(i).map(str::to_string) else { return };
+        let (link, dir) = match self.note_link(i) {
+            Some((link, dir)) => (link, Some(dir)),
+            None => {
+                let Some(v) = &self.look.now else { return };
+                let Body::Page(d) = &v.body else { return };
+                let Some(link) = d.link(i) else { return };
+                (link.to_string(), v.of.disk().and_then(|p| p.parent()).map(PathBuf::from))
+            }
+        };
         let low = link.to_ascii_lowercase();
         if ["https://", "http://", "mailto:"].iter().any(|s| low.starts_with(s)) {
             return self.open_page(&link);
         }
         // Anything else that names a program or a protocol isn't followed.
         let path = link.split(['#', '?']).next().unwrap_or_default();
-        let Some(dir) = v.of.disk().and_then(|p| p.parent()).filter(|_| !path.is_empty() && !path.contains(':') && !path.starts_with(['/', '\\'])) else { return };
+        let Some(dir) = dir.filter(|_| !path.is_empty() && !path.contains(':') && !path.starts_with(['/', '\\'])) else { return };
         let to = dir.join(percent(path).replace('/', "\\"));
         if to.exists() {
             self.look.open = false;
