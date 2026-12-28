@@ -713,7 +713,7 @@ impl App {
             out.push(self.item(if p.place.folder().is_some_and(|f| self.is_pinned(f)) { Cmd::Unpin } else { Cmd::Pin }));
             out.push(self.note_item(p.place.folder()));
             let receive = Item::new("Receive files over Wi-Fi\u{2026}", glyph::SHARE, |app| app.quick_share(true)).keys(self.keys.label(Cmd::QuickShare));
-            let tools = vec![self.item(Cmd::Tidy), self.item(Cmd::Space), self.item(Cmd::Duplicates), Item::sub("Run a script", glyph::CODE, self.script_items()).line(), receive];
+            let tools = vec![self.item(Cmd::Tidy), self.item(Cmd::Space), self.item(Cmd::Duplicates), self.item(Cmd::Filters), Item::sub("Run a script", glyph::CODE, self.script_items()).line(), receive];
             out.push(Item::sub("Tools", glyph::WRENCH, tools).line());
             out.push(self.item(Cmd::Properties).line());
         }
@@ -721,7 +721,8 @@ impl App {
             out.push(Item { danger: true, ..self.item(Cmd::EmptyBin) }.off(p.list.is_empty()).line());
         }
         if matches!(p.place, Place::Search { .. }) {
-            out.push(self.item(Cmd::SaveSearch).line());
+            out.push(Item::sub("Filters", glyph::FILTER, self.sieve_items(p.id)).line());
+            out.push(self.item(Cmd::SaveSearch));
         }
         if p.caps.make_dir && !folder {
             out.push(self.item(Cmd::NewFolder).line());
