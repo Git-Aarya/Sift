@@ -1,0 +1,254 @@
+//! The settings page about Windows itself: the ways to get here from anywhere, starting along
+//! with Windows, and installing and removing the program.
+
+use std::path::Path;
+
+use integrate::{State, Way};
+
+use super::dialog::Dialog;
+use super::keys::Recorder;
+use super::{Act, App};
+use crate::cmd::Key;
+use crate::config::Config;
+use crate::helper::{Ask, Role, Tell, Wish};
+use crate::ui::{glyph, Button};
+
+/// What Windows knows about Sift, as far as this window knows.
+#[derive(Default)]
+pub struct Desktop {
+    state: Option<State>,
+    /// The state was read since someone last came back to this window.
+    pub fresh: bool,
+    busy: bool,
+    /// Settings go as well when the program is removed.
+    wipe: bool,
+}
+
+/// Keys the way Windows keeps them in a shortcut file, and back.
+fn from_windows(v: u16) -> Option<Key> {
+    let m = v >> 8;
+    (v & 0xff != 0).then(|| Key { code: v & 0xff, shift: m & 1 != 0, ctrl: m & 2 != 0, alt: m & 4 != 0 })
+}
+fn to_windows(k: Key) -> u16 {
+    // Arrows and the keys around them have doubles on the number pad and are marked for that.
+    let extended = matches!(k.code, 0x21..=0x28 | 0x2d | 0x2e);
+    let m = k.shift as u16 | (k.ctrl as u16) << 1 | (k.alt as u16) << 2 | (extended as u16) << 3;
+    k.code & 0xff | m << 8
+}
+
+/// Whether Windows takes these keys for a shortcut that works everywhere.
+pub fn works_anywhere(k: Key) -> bool {
+    let held = k.ctrl as u8 + k.shift as u8 + k.alt as u8;
+    held >= 2 || held == 1 && matches!(k.code, 0x70..=0x87)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+}
+
+impl App {
+    /// Asks Windows something, or tells it. What it says back is what the page shows.
+    fn windows_side(&mut self, wish: Wish, then: impl FnOnce(&mut App) + 'static) {
+        (self.desktop.busy, self.desktop.fresh) = (true, true);
+        let was_there = self.desktop.state.as_ref().is_none_or(|s| s.installed.is_some());
+        let removing = matches!(wish, Wish::Remove { .. });
+        let mut then = Some(then);
+        self.ask(Role::Shell, Ask::Windows(wish), move |app, tell, _| {
+            app.desktop.busy = false;
+            match tell {
+                Tell::Windows { state, wrong } => {
+                    let new = state.installed.is_some() && !was_there && !removing;
+                    app.desktop.state = Some(state);
+                    match wrong {
+                        Some(e) => app.warn(e),
+                        None => {
+                            if new {
+                                app.toast(glyph::CHECK, "Sift is installed. You find it in the Start menu.");
+                            }
+                            if let Some(f) = then.take() {
+                                f(app);
+                            }
+                        }
+                    }
+                }
+                _ => app.warn("Windows didn\u{2019}t answer. Please try again."),
+            }
+            false
+        });
+    }
+
+    fn windows_switch(&mut self, label: &str, note: &str, get: fn(&mut State) -> &mut bool, way: Way) {
+        let mut s = self.desktop.state.clone().unwrap_or_default();
+        let on = *get(&mut s);
+        self.f_switch(label, note, on, move |app| {
+            if app.desktop.busy {
+                return;
+            }
+            // Shown at once. What Windows says in a moment has the last word.
+            if let Some(s) = &mut app.desktop.state {
+                *get(s) = !on;
+            }
+            app.windows_side(Wish::Turn(way, !on), |_| {});
+        });
+    }
+
+    pub fn settings_windows(&mut self) {
+        if !self.desktop.fresh && !self.desktop.busy {
+            self.windows_side(Wish::Look, |_| {});
+        }
+        let known = self.desktop.state.is_some();
+        let s = self.desktop.state.clone().unwrap_or_default();
+        let here = std::env::current_exe().unwrap_or_default();
+        let seeking = !self.form.seek.is_empty();
+
+        self.f_head("Get here from anywhere");
+        if known && s.installed.is_none() && !seeking {
+            self.f_note("Turning one of these on installs Sift first, so it keeps working when the file you started is moved or deleted. It is only for you and needs no administrator.");
+        }
+        self.windows_switch("Win + E opens Sift", "In place of File Explorer. Turn it off and File Explorer is back.", |s| &mut s.win_e, Way::WinE);
+        self.windows_switch("Folders open in Sift", "On the desktop, and when another program shows a folder", |s| &mut s.folders, Way::Folders);
+        self.windows_switch("\u{201c}Open in Sift\u{201d} in the right-click menu", "For folders and drives. Windows 11 keeps it under \u{201c}Show more options\u{201d}.", |s| &mut s.menu, Way::Menu);
+        let keys = from_windows(s.hotkey).map(|k| k.label());
+        let note = match &keys {
+            Some(k) => format!("{k} works in every program"),
+            None => "Works in every program".into(),
+        };
+        self.f_button("Keys that open Sift", &note, if keys.is_some() { "Change\u{2026}" } else { "Choose\u{2026}" }, Button::Plain, |app| app.record_anywhere());
+
+        self.f_head("Starting");
+        self.windows_switch("Start with Windows", "Sift waits unseen and opens at once when you need it.", |s| &mut s.startup, Way::Startup);
+        self.flag("Stay ready after the last window is closed", "Opens faster and keeps a few MB of memory. Ctrl+Q quits for real.", |c| &mut c.background, |_| {});
+
+        self.f_head("This PC");
+        match s.installed.clone() {
+            Some(p) => {
+                self.windows_switch("In the Start menu", "", |s| &mut s.start_menu, Way::StartMenu);
+                self.windows_switch("On the desktop", "", |s| &mut s.desktop, Way::Desktop);
+                if !same_file(&p, &here) {
+                    let note = format!("This window runs version {} from {}", env!("CARGO_PKG_VERSION"), here.display());
+                    self.f_button("Put this version in place of the installed one", &note, "Replace", Button::Plain, |app| {
+                        app.windows_side(Wish::Install, |app| app.toast(glyph::CHECK, "This version is the installed one now."));
+                    });
+                }
+                self.f_fact("Installed in", &p.parent().unwrap_or(&p).to_string_lossy(), None);
+                self.f_button("Remove Sift", "Puts everything on this page back to how it was", "Remove\u{2026}", Button::Danger, |app| app.ask_to_remove());
+            }
+            None => {
+                self.f_button("Install Sift", "Adds it to the Start menu and to the list of apps in Windows. It is only for you and needs no administrator.", "Install", Button::Main, |app| {
+                    if !app.desktop.busy {
+                        app.windows_side(Wish::Install, |_| {});
+                    }
+                });
+            }
+        }
+    }
+
+    /// Asks for the keys that open Sift wherever someone is.
+    fn record_anywhere(&mut self) {
+        let keys = self.desktop.state.as_ref().and_then(|s| from_windows(s.hotkey)).into_iter().collect();
+        self.recording = Some(Recorder { cmd: None, keys });
+        let d = Dialog::new("Keys that open Sift", glyph::KEYBOARD, |app| app.draw_recorder())
+            .wide(420.0)
+            .ok("Save", |app| {
+                let keys = app.recording.take().and_then(|r| r.keys.first().copied()).map_or(0, to_windows);
+                app.windows_side(Wish::Keys(keys), |_| {});
+            })
+            .dismissed(|app| app.recording = None);
+        self.open_dialog(d);
+    }
+
+    /// Asks whether Sift should go, and what else should.
+    pub fn ask_to_remove(&mut self) {
+        self.desktop.wipe = false;
+        let d = Dialog::new("Remove Sift from this PC?", glyph::DELETE, |app| {
+            app.f_note("Win+E, folders and the menus go back to how they were, and the program is deleted. Your files stay as they are.");
+            app.f_gap(6.0);
+            let on = app.desktop.wipe;
+            app.f_check("Delete settings, sign-ins and the search list too", on, |app| app.desktop.wipe = !app.desktop.wipe);
+        })
+        .danger()
+        .ok("Remove", |app| app.remove_sift());
+        self.open_dialog(d);
+    }
+
+    fn remove_sift(&mut self) {
+        if !self.jobs.is_empty() {
+            return self.warn("Something is still being copied or converted. Please wait for it or stop it first.");
+        }
+        let wipe = self.desktop.wipe;
+        self.toast(glyph::DELETE, "Removing Sift\u{2026}");
+        let accounts = if wipe { self.cfg.accounts.clone() } else { Vec::new() };
+        let headless = self.headless;
+        self.work.slow(move |tx| {
+            // Other windows would write the settings again, and keep the program's file in use.
+            let alone = headless || crate::win::close_others();
+            if alone {
+                let cancel = connect::Cancel::new();
+                for a in accounts.iter().filter(|a| a.host != "git" && a.service != connect::Service::Rclone) {
+                    // Without a connection the service keeps the sign-in, but nobody has it any more.
+                    let _ = connect::sign_out(a, &super::remote::secrets(), &cancel);
+                }
+            }
+            tx.send(move |app| {
+                if !alone {
+                    return app.warn("Another window of Sift is still busy. Please close it first.");
+                }
+                app.index.open.shut();
+                app.rest_role(Role::Quiet);
+                app.windows_side(Wish::Remove { settings: wipe }, move |app| {
+                    app.gone = wipe;
+                    app.acts.push(Act::Quit);
+                });
+            });
+        });
+    }
+
+    /// Another window changed the settings.
+    pub fn read_settings(&mut self) {
+        // Changes of its own that aren't written yet win, and get written in a moment.
+        if self.save_at.is_some() || self.gone {
+            return;
+        }
+        let mut new = Config::load(&Config::file());
+        new.tabs.clone_from(&self.cfg.tabs);
+        new.active_tab = self.cfg.active_tab;
+        new.window = self.cfg.window.clone();
+        if new == self.cfg {
+            return;
+        }
+        // Where people went and what they opened changes all the time and redraws nothing.
+        let old = std::mem::replace(&mut self.cfg, new);
+        let n = &mut self.cfg;
+        let looks = (&old.visits, &old.launches, &old.recent) != (&n.visits, &n.launches, &n.recent)
+            && Config { visits: n.visits.clone(), launches: n.launches.clone(), recent: n.recent.clone(), ..old.clone() } == *n;
+        self.side.stale = true;
+        if !looks {
+            self.keys = crate::cmd::Keymap::new(&self.cfg.keys);
+            self.restyle();
+            self.views_changed();
+            if (old.show_hidden, old.show_system) != (self.cfg.show_hidden, self.cfg.show_system) {
+                self.reload_all();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_go_to_windows_and_back() {
+        for t in ["Ctrl+Alt+E", "Ctrl+Shift+Home", "Shift+F9", "Ctrl+Alt+Shift+7"] {
+            let k = Key::parse(t).unwrap();
+            assert!(works_anywhere(k), "{t}");
+            assert_eq!(from_windows(to_windows(k)), Some(k), "{t}");
+        }
+        // As the shortcut's own window in Windows has it: Ctrl is 2, Alt is 4.
+        assert_eq!(to_windows(Key::parse("Ctrl+Alt+E").unwrap()), 0x0645);
+        assert_eq!(from_windows(0), None);
+        for t in ["Ctrl+E", "F5", "Alt+Left"] {
+            assert!(!works_anywhere(Key::parse(t).unwrap()), "{t}");
+        }
+    }
+}
