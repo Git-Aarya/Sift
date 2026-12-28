@@ -35,6 +35,8 @@ pub enum Wid {
     PathField,
     PathHint(u8),
     SearchBox,
+    /// The buttons of the toolbar that didn't fit.
+    Overflow,
 
     /// Pane, then position in the list.
     Row(u8, u32),
@@ -66,6 +68,8 @@ pub enum Wid {
     /// A control on a page or in a dialog, numbered as it was drawn.
     Act(u16),
     Slide(u16),
+    /// The handle of a row in a list that can be put in another order: the list, then the row.
+    Grip(u16, u16),
     Field(&'static str),
     DialogOk,
     DialogCancel,
