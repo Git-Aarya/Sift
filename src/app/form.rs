@@ -147,6 +147,8 @@ impl Form {
 const CHIP: f32 = 30.0;
 /// How high a row with one control is.
 const ROW: f32 = 40.0;
+/// A line of an explanation below a label.
+const NOTE_LINE: f32 = 16.0;
 /// How high a row in a list that can be put in order is.
 const STEP: f32 = 40.0;
 
@@ -297,15 +299,33 @@ impl App {
         self.form.take(h).inset(16.0, 0.0)
     }
 
-    /// A label with a smaller explanation, cut to what the control beside it leaves.
+    /// How wide a row is inside.
+    fn f_width(&self) -> f32 {
+        self.form.at.w - if self.form.cards { 32.0 } else { 0.0 }
+    }
+    /// A row with a control this wide. It grows when the explanation needs more than one line.
+    fn f_row_beside(&mut self, note: &str, control: f32) -> Rect {
+        let (w, small) = ((self.f_width() - control).max(60.0), self.ui.f.small);
+        let lines = if note.is_empty() { 1 } else { self.ui.c.wrap(note, small, w, 3).len().max(1) };
+        self.f_row(ROW + (lines - 1) as f32 * NOTE_LINE)
+    }
+    /// A label with a smaller explanation, in as many lines as there is room for.
     pub fn f_label(&mut self, label: &str, note: &str, r: Rect) {
         let (c1, c3) = (self.ui.t.text, self.ui.t.text3);
         if note.is_empty() {
             self.ui.text(label, r, c1);
+            return;
+        }
+        let most = 1 + ((r.h - ROW + 1.0) / NOTE_LINE).max(0.0) as usize;
+        let small = self.ui.f.small;
+        let lines = if most == 1 { 1 } else { self.ui.c.wrap(note, small, r.w, most).len().max(1) };
+        let y = r.cy() - (18.0 + lines as f32 * NOTE_LINE) / 2.0;
+        self.ui.text(label, Rect::new(r.x, y, r.w, 18.0), c1);
+        let below = Rect::new(r.x, y + 18.0, r.w, NOTE_LINE);
+        if lines == 1 {
+            self.ui.small(note, below, c3);
         } else {
-            let y = r.cy() - 17.0;
-            self.ui.text(label, Rect::new(r.x, y, r.w, 18.0), c1);
-            self.ui.small(note, Rect::new(r.x, y + 18.0, r.w, 16.0), c3);
+            self.ui.para(note, below, small, NOTE_LINE, lines, Align::Left, c3);
         }
     }
 
@@ -383,7 +403,7 @@ impl App {
         if self.f_skip(&[label, note]) {
             return;
         }
-        let mut r = self.f_row(if note.is_empty() || self.form.cards { ROW } else { 46.0 });
+        let mut r = if note.is_empty() || self.form.cards { self.f_row_beside(note, 50.0) } else { self.f_row(46.0) };
         let id = self.on(f);
         self.ui.hit(id, r);
         self.ui.switch(id, r, on);
@@ -397,10 +417,10 @@ impl App {
         if self.f_skip(&[&[label, note], options].concat()) {
             return;
         }
-        let mut r = self.f_row(ROW);
         let style = self.ui.f.body;
         let widths: Vec<f32> = options.iter().map(|o| self.ui.c.measure(o, style) + 24.0).collect();
         let w = widths.iter().sum::<f32>() + 6.0;
+        let mut r = self.f_row_beside(note, w + 12.0);
         let b = if label.is_empty() { Rect::new(r.x, r.cy() - 16.0, w, 32.0) } else { r.cut_right(w).center(w, 32.0) };
         r.cut_right(12.0);
         if !label.is_empty() {
@@ -535,10 +555,10 @@ impl App {
         if self.f_skip(&[label, note, value]) {
             return;
         }
-        let mut r = self.f_row(ROW);
         let style = self.ui.f.body;
-        let most = r.w * if label.is_empty() { 1.0 } else { 0.62 };
+        let most = self.f_width() * if label.is_empty() { 1.0 } else { 0.62 };
         let w = (self.ui.c.measure(value, style) + 46.0).clamp(120.0, most.max(120.0));
+        let mut r = self.f_row_beside(note, w + 12.0);
         let b = if label.is_empty() { Rect::new(r.x, r.cy() - 16.0, r.w, 32.0) } else { r.cut_right(w).center(w, 32.0) };
         r.cut_right(12.0);
         if !label.is_empty() {
@@ -567,8 +587,9 @@ impl App {
         if self.f_skip(&[label, note]) {
             return;
         }
-        let mut r = self.f_row(ROW);
-        let b = r.cut_right((r.w * 0.5).clamp(120.0, 260.0));
+        let w = (self.f_width() * 0.5).clamp(120.0, 260.0);
+        let mut r = self.f_row_beside(note, w + 12.0);
+        let b = r.cut_right(w);
         r.cut_right(12.0);
         self.f_label(label, note, r);
         let mut b = b;
@@ -770,8 +791,8 @@ impl App {
         if self.f_skip(&[label, note, button]) {
             return;
         }
-        let mut r = self.f_row(ROW);
         let w = self.ui.button_width(button, false);
+        let mut r = self.f_row_beside(note, w + 12.0);
         let b = r.cut_right(w).center(w, 32.0);
         r.cut_right(12.0);
         self.f_label(label, note, r);
