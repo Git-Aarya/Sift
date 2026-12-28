@@ -123,6 +123,7 @@ pub fn arrange(l: &Listing, extra: &Extra, r: &Rules) -> (Vec<u32>, Vec<Section>
             Column::Size => e.known_size().map_or(0, |s| s + 1),
             Column::Tags => extra.tags.get(&(i as u32)).and_then(|t| t.first()).map_or(99, |&t| t as u64),
             Column::Git => extra.git.get(&(i as u32)).map_or(0, |&g| g as u64),
+            Column::Rank => i as u64,
             _ => text.get(i).copied().unwrap_or(0),
         };
         let group = match v.group {
@@ -132,7 +133,7 @@ pub fn arrange(l: &Listing, extra: &Extra, r: &Rules) -> (Vec<u32>, Vec<Section>
             Group::Size => size_class(e).0,
             Group::Letter => first_letter(name),
         };
-        keys.push(Key { group, file: (r.folders_first && !e.is_dir()) as u8, num: if v.down { !num } else { num }, name: sort::key(name), at: i as u32 });
+        keys.push(Key { group, file: (r.folders_first && v.sort != Column::Rank && !e.is_dir()) as u8, num: if v.down { !num } else { num }, name: sort::key(name), at: i as u32 });
     }
     let by_name = v.sort == Column::Name;
     let order = |a: &Key, b: &Key| {
