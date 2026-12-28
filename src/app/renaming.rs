@@ -26,8 +26,8 @@ use crate::sys::{fmt, kind, sort};
 use crate::ui::{glyph, Button, Cursor, Wid};
 
 const PATTERN: &str = "rename_pattern";
-const FIND: &str = "rename_find";
-const WITH: &str = "rename_with";
+pub const FIND: &str = "rename_find";
+pub const WITH: &str = "rename_with";
 const START: &str = "rename_start";
 const STEP: &str = "rename_step";
 const DIGITS: &str = "rename_digits";
@@ -114,6 +114,15 @@ struct Plan {
     lacks: Option<Detail>,
 }
 
+/// Where the files are, if they aren't simply on a drive.
+enum Home {
+    Drive,
+    /// The account, and what it calls them.
+    Account(String, Vec<connect::Item>),
+    /// A folder of a ZIP file.
+    Zip(PathBuf, String),
+}
+
 /// The dialog that is open.
 pub struct Batch {
     run: u32,
@@ -121,8 +130,7 @@ pub struct Batch {
     /// The files as they were listed, and where each one was.
     all: Arc<Vec<File>>,
     rows: Vec<usize>,
-    /// When they aren't on this PC: the account, and what it calls them.
-    account: Option<(String, Vec<connect::Item>)>,
+    at_home: Home,
     folders: usize,
     /// The order they are counted in: positions in `all`, and the files themselves.
     ids: Arc<Vec<usize>>,
@@ -278,9 +286,10 @@ impl Batch {
 impl App {
     pub fn bulk_rename(&mut self) {
         let p = self.here();
-        let account = match &p.place {
-            Place::Cloud { account, .. } if p.caps.rename => Some(account.clone()),
-            _ if p.on_disk() => None,
+        let mut home = match &p.place {
+            Place::Cloud { account, .. } if p.caps.rename => Home::Account(account.clone(), Vec::new()),
+            Place::Archive { file, inner } if p.caps.rename => Home::Zip(file.clone(), inner.clone()),
+            _ if p.on_disk() => Home::Drive,
             _ => return self.toast(glyph::RENAME, "Names can\u{2019}t be changed here"),
         };
         // Without a selection it is about every file in the list.
@@ -300,11 +309,13 @@ impl App {
         let mut dirs: Vec<PathBuf> = files.iter().filter_map(|f| f.path.parent().map(Path::to_path_buf)).collect();
         dirs.sort();
         dirs.dedup();
-        // Files of an account are all in the folder that is open.
-        let names = account.is_some().then(|| Arc::new((0..p.list.len()).map(|i| key(Path::new(&*p.list.name(i)))).collect()));
-        let account = account.map(|a| (a, rows.iter().filter_map(|&r| p.list.remote.get(r).cloned()).collect::<Vec<_>>()));
-        if account.as_ref().is_some_and(|a| a.1.len() != files.len()) {
-            return;
+        // Files that aren't on a drive are all in the folder that is open.
+        let names = (!matches!(home, Home::Drive)).then(|| Arc::new((0..p.list.len()).map(|i| key(Path::new(&*p.list.name(i)))).collect()));
+        if let Home::Account(_, items) = &mut home {
+            items.extend(rows.iter().filter_map(|&r| p.list.remote.get(r).cloned()));
+            if items.len() != files.len() {
+                return;
+            }
         }
         let run = self.id();
         let all = Arc::new(files);
@@ -312,7 +323,7 @@ impl App {
             run,
             pane,
             rows,
-            account,
+            at_home: home,
             folders: dirs.len(),
             ids: Arc::new((0..all.len()).collect()),
             files: all.clone(),
@@ -423,7 +434,7 @@ impl App {
             return;
         }
         b.asked.extend(&need);
-        if b.account.is_some() {
+        if !matches!(b.at_home, Home::Drive) {
             return;
         }
         let files: Vec<usize> = b.ids.iter().copied().filter(|&i| !b.all[i].dir).collect();
@@ -905,11 +916,18 @@ impl App {
         self.stop_reading(&b);
         let recipe = self.recipe_typed(&b);
         self.remember_recipe(recipe);
-        let Batch { pane, all, rows, account, ids, files, plan, .. } = *b;
+        let Batch { pane, all, rows, at_home, ids, files, plan, .. } = *b;
         let changed: Vec<usize> = (0..files.len()).filter(|&i| plan.rows.get(i).is_some_and(|r| r.changed)).collect();
-        if let Some((account, items)) = account {
-            let list = changed.iter().map(|&i| (items[ids[i]].clone(), plan.rows[i].name.clone())).collect();
-            return self.rename_many_remote(account, list);
+        match at_home {
+            Home::Drive => {}
+            Home::Account(account, items) => {
+                let list = changed.iter().map(|&i| (items[ids[i]].clone(), plan.rows[i].name.clone())).collect();
+                return self.rename_many_remote(account, list);
+            }
+            Home::Zip(file, inner) => {
+                let list = changed.iter().map(|&i| (name_of(&files[i].path), plan.rows[i].name.clone())).collect();
+                return self.rename_inside(file, &inner, list);
+            }
         }
         // The new names show at once where the list isn't read again right away, as in a search.
         let now: Vec<(usize, PathBuf, String)> = changed.iter().map(|&i| (rows[ids[i]], all[ids[i]].path.clone(), plan.rows[i].name.clone())).collect();
