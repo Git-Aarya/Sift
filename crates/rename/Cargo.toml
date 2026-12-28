@@ -1,0 +1,10 @@
+[package]
+name = "rename"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "New names for many files at once, for Sift"
+
+[dependencies]
+fileops.workspace = true
+regex-lite.workspace = true
