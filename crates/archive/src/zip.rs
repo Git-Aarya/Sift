@@ -96,6 +96,8 @@ struct Directory {
     /// How much is in front of the archive that isn't part of it, like the program that unpacks it.
     /// Nothing in the archive counts it.
     shift: u64,
+    /// What somebody wrote about the whole archive.
+    comment: Vec<u8>,
 }
 fn directory(f: &mut File) -> Result<Directory> {
     let size = f.metadata()?.len();
@@ -118,7 +120,8 @@ fn directory(f: &mut File) -> Result<Directory> {
     if !matches!(u32at(end, 4)?, 0 | u32::MAX) || u16at(end, 8)? != u16at(end, 10)? {
         return Err(parts());
     }
-    let mut d = Directory { count: u16at(end, 10)? as u64, len: u32at(end, 12)? as u64, start: u32at(end, 16)? as u64, shift: 0 };
+    let comment = end[22..22 + u16at(end, 20)? as usize].to_vec();
+    let mut d = Directory { count: u16at(end, 10)? as u64, len: u32at(end, 12)? as u64, start: u32at(end, 16)? as u64, shift: 0, comment };
     let mut end = size - n + pos as u64;
     if let Some(place) = end.checked_sub(20) {
         let mut loc = [0; 20];
@@ -138,7 +141,7 @@ fn directory(f: &mut File) -> Result<Directory> {
             if u64at(&h, 16)? != 0 || u64at(&h, 24)? != u64at(&h, 32)? {
                 return Err(parts());
             }
-            d = Directory { count: u64at(&h, 32)?, len: u64at(&h, 40)?, start: u64at(&h, 48)?, shift: 0 };
+            (d.count, d.len, d.start) = (u64at(&h, 32)?, u64at(&h, 40)?, u64at(&h, 48)?);
             end = at
         }
     }
@@ -455,7 +458,7 @@ impl Header<'_> {
         Ok(b)
     }
 }
-fn end(count: u64, len: u64, offset: u64) -> Vec<u8> {
+pub(super) fn end(count: u64, len: u64, offset: u64, comment: &[u8]) -> Vec<u8> {
     let mut b = vec![];
     if count >= 65535 || len >= MAX || offset >= MAX {
         w32(&mut b, 0x06064b50);
@@ -479,7 +482,8 @@ fn end(count: u64, len: u64, offset: u64) -> Vec<u8> {
     }
     w32(&mut b, len.min(MAX) as u32);
     w32(&mut b, offset.min(MAX) as u32);
-    w16(&mut b, 0);
+    w16(&mut b, comment.len() as u16);
+    b.extend(comment);
     b
 }
 /// Gives everything a name that isn't taken yet, or takes the place of what has it.
@@ -516,6 +520,17 @@ fn resolve(input: Vec<Source>, records: &mut Vec<Record>, conflict: Conflict) ->
     }
     result.into_iter().flatten().collect()
 }
+/// What is new of these. Only the folder is named for something in a new one.
+fn fresh(records: &[Record], input: &[Source]) -> Vec<String> {
+    fn tops(path: &str) -> impl Iterator<Item = &str> {
+        path.match_indices('/').map(|m| m.0).chain([path.len()]).map(move |i| &path[..i])
+    }
+    let there: HashSet<String> = records.iter().flat_map(|r| tops(&r.entry.path)).map(key).collect();
+    let mut seen = HashSet::new();
+    let new = |s: &Source| tops(&s.entry.path).find(|t| !there.contains(&key(t))).map(str::to_owned);
+    input.iter().filter_map(new).filter(|t| seen.insert(t.clone())).collect()
+}
+/// Writes a new ZIP file, or one that has more in it than an `existing` one. Says what is new.
 pub fn write(
     dest: &Path,
     input: Vec<Source>,
@@ -523,11 +538,12 @@ pub fn write(
     password: Option<&str>,
     existing: Option<(&Path, Conflict)>,
     ctl: &Control,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let mut out = BufWriter::with_capacity(1 << 17, File::create_new(dest)?);
     let mut records = vec![];
     let mut conflict = Conflict::KeepBoth;
     let mut old = None;
+    let mut comment = vec![];
     if let Some((path, mode)) = existing {
         conflict = mode;
         let mut file = File::open(path)?;
@@ -540,9 +556,11 @@ pub fn write(
             return Err(Error::Unreadable("There is a program in front of this ZIP file. Nothing can be added to it.".into()));
         }
         file.rewind()?;
-        old = Some((file.take(d.start), d.start))
+        old = Some((file.take(d.start), d.start));
+        comment = d.comment
     }
     let input = resolve(input, &mut records, conflict);
+    let new = fresh(&records, &input);
     let total = input.iter().map(|s| s.entry.size).chain(old.as_ref().map(|o| o.1)).try_fold(0u64, |n, s| n.checked_add(s)).ok_or(Error::DiskFull)?;
     let meter = Meter { ctl, done: AtomicU64::new(0), total };
     if let Some((mut old, _)) = old {
@@ -634,10 +652,143 @@ pub fn write(
     })?;
     let offset = out.stream_position()?;
     out.write_all(&central)?;
-    out.write_all(&end(count, central.len() as u64, offset))?;
+    out.write_all(&end(count, central.len() as u64, offset, &comment))?;
+    out.flush()?;
+    out.get_ref().sync_all()?;
+    Ok(new)
+}
+/// Copies an archive without what `fate` has no name for, and with other names for the rest where
+/// it has some. Everything stays packed, and encrypted if it is.
+pub fn change(from: &Path, dest: &Path, fate: &dyn Fn(&str) -> Option<String>, ctl: &Control) -> Result<()> {
+    let mut file = File::open(from)?;
+    let d = directory(&mut file)?;
+    if d.shift != 0 {
+        return Err(Error::Unreadable("There is a program in front of this ZIP file. It can't be changed.".into()));
+    }
+    let mut records = read(&mut file, ctl)?;
+    let names: Vec<Option<String>> = records.iter().map(|r| fate(&r.entry.path)).collect();
+    // Two things must not end up with one name. A folder doesn't have to be in the list itself, so
+    // this looks at every part of every path.
+    let mut origins: HashMap<String, String> = HashMap::new();
+    for (r, new) in records.iter().zip(&names) {
+        let Some(new) = new else { continue };
+        let old: Vec<&str> = r.entry.path.split('/').collect();
+        let mut at = 0;
+        for (i, part) in new.split('/').enumerate() {
+            at += part.len();
+            let was = key(&old[..old.len().min(i + 1)].join("/"));
+            let there = origins.entry(key(&new[..at])).or_insert_with(|| was.clone());
+            if *there != was {
+                return Err(Error::Io("There is something else with that name already.".into()));
+            }
+            at += 1
+        }
+    }
+    // What belongs to an entry ends where the next one starts.
+    let mut order: Vec<usize> = (0..records.len()).collect();
+    order.sort_by_key(|i| records[*i].offset);
+    let ends: Vec<u64> = order.iter().skip(1).map(|i| records[*i].offset).chain([d.start]).collect();
+    if order.iter().zip(&ends).any(|(i, end)| records[*i].offset.checked_add(30).is_none_or(|at| at > *end)) {
+        return Err(bad());
+    }
+    let mut out = BufWriter::with_capacity(1 << 17, File::create_new(dest)?);
+    let meter = Meter { ctl, done: AtomicU64::new(0), total: d.start };
+    let mut buf = vec![0; 1 << 20];
+    let mut copy = |out: &mut BufWriter<File>, from: u64, to: u64| -> Result<()> {
+        file.seek(SeekFrom::Start(from))?;
+        let mut left = to - from;
+        while left > 0 {
+            let n = left.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..n])?;
+            out.write_all(&buf[..n])?;
+            left -= n as u64;
+            meter.step(n as u64, "")?
+        }
+        Ok(())
+    };
+    // Whatever is in front of the first one stays there. After that, neighbours go in one piece.
+    let mut piece = (0, order.first().map_or(d.start, |i| records[*i].offset));
+    let mut start = 0;
+    let mut local = File::open(from)?;
+    for (i, end) in order.iter().zip(ends) {
+        let r = &mut records[*i];
+        let Some(name) = &names[*i] else {
+            copy(&mut out, piece.0, piece.1)?;
+            start += piece.1 - piece.0;
+            piece = (end, end);
+            continue;
+        };
+        let at = r.offset;
+        let new = start + (at - piece.0);
+        if *name != r.entry.path {
+            let mut head = [0; 30];
+            local.seek(SeekFrom::Start(at))?;
+            local.read_exact(&mut head)?;
+            let rest = at + 30 + u16at(&head, 26)? as u64;
+            if !head.starts_with(b"PK\x03\x04") || rest > end {
+                return Err(bad());
+            }
+            let name = if r.entry.is_dir { format!("{name}/") } else { name.clone() };
+            let len: u16 = name.len().try_into().map_err(|_| Error::Io("This name is too long.".into()))?;
+            copy(&mut out, piece.0, at)?;
+            head[26..28].copy_from_slice(&len.to_le_bytes());
+            if !name.is_ascii() {
+                head[7] |= 8;
+                r.raw[9] |= 8
+            }
+            out.write_all(&head)?;
+            out.write_all(name.as_bytes())?;
+            let old = u16at(&r.raw, 28)? as usize;
+            r.raw.splice(46..46 + old, name.bytes());
+            r.raw[28..30].copy_from_slice(&len.to_le_bytes());
+            start = new + 30 + len as u64;
+            piece.0 = rest
+        }
+        piece.1 = end;
+        r.offset = new
+    }
+    copy(&mut out, piece.0, piece.1)?;
+    let offset = out.stream_position()?;
+    let (mut count, mut len) = (0, 0);
+    for r in records.iter_mut().zip(&names).filter(|v| v.1.is_some()).map(|v| v.0) {
+        ctl.check()?;
+        let old = u32at(&r.raw, 42)? as u64;
+        if old == MAX {
+            // It is in an extra field then, after the sizes if those are there too.
+            let mut at = 46 + u16at(&r.raw, 28)? as usize;
+            let stop = at + u16at(&r.raw, 30)? as usize;
+            while at + 4 <= stop && u16at(&r.raw, at)? != 1 {
+                at += 4 + u16at(&r.raw, at + 2)? as usize
+            }
+            let sizes = [20, 24].into_iter().filter(|p| u32at(&r.raw, *p).is_ok_and(|v| v == u32::MAX)).count();
+            let at = at + 4 + 8 * sizes;
+            r.raw.get_mut(at..at + 8).filter(|_| at + 8 <= stop).ok_or_else(bad)?.copy_from_slice(&r.offset.to_le_bytes())
+        } else if r.offset >= MAX {
+            return Err(Error::Unreadable("This ZIP file is too large to be changed.".into()));
+        } else {
+            r.raw[42..46].copy_from_slice(&(r.offset as u32).to_le_bytes())
+        }
+        out.write_all(&r.raw)?;
+        len += r.raw.len() as u64;
+        count += 1
+    }
+    out.write_all(&end(count, len, offset, &d.comment))?;
     out.flush()?;
     out.get_ref().sync_all()?;
     Ok(())
+}
+/// The way an entry is listed when it is far behind in a large archive.
+#[cfg(test)]
+pub fn placed_far(r: &Record) -> Vec<u8> {
+    let mut raw = r.raw.clone();
+    raw[42..46].fill(0xff);
+    let at = 46 + u16at(&raw, 28).unwrap() as usize;
+    let mut extra = vec![1, 0, 8, 0];
+    extra.extend(r.offset.to_le_bytes());
+    let len = u16at(&raw, 30).unwrap() + extra.len() as u16;
+    raw[30..32].copy_from_slice(&len.to_le_bytes());
+    raw.splice(at..at, extra);
+    raw
 }
 #[cfg(test)]
 mod tests {
@@ -684,7 +835,7 @@ mod tests {
         assert_eq!(u32at(&h, 42).unwrap(), u32::MAX);
         assert_eq!(u64at(&h, 51).unwrap(), MAX + 1);
         assert_eq!(u64at(&h, 67).unwrap(), MAX + 42);
-        let tail = end(65536, 0, 0);
+        let tail = end(65536, 0, 0, b"");
         assert_eq!(u64at(&tail, 32).unwrap(), 65536);
         assert_eq!(u32at(&tail, 56).unwrap(), 0x07064b50)
     }

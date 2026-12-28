@@ -117,7 +117,10 @@ fn empty_and_add() {
     let file = d.0.join("a");
     fs::write(&file, b"first").unwrap();
     for mode in [Conflict::KeepBoth, Conflict::KeepBoth, Conflict::Replace] {
-        add_to_zip(&zip, "test", std::slice::from_ref(&file), mode, &CTL).unwrap();
+        let new = add_to_zip(&zip, "test", std::slice::from_ref(&file), mode, &CTL).unwrap().paths;
+        // The folder came with the first one.
+        let first = fs::read(&file).unwrap() == b"first";
+        assert_eq!(new, [if first { "test" } else if mode == Conflict::Replace { "test/a" } else { "test/a (2)" }]);
         fs::write(&file, b"second").unwrap()
     }
     let v = list(&zip, &CTL).unwrap();
@@ -381,7 +384,7 @@ fn from_other_programs() {
     // Adding something leaves everything that was there as it is.
     let new = d.0.join("new.txt");
     fs::write(&new, b"new").unwrap();
-    assert_eq!(add_to_zip(&path, "", std::slice::from_ref(&new), Conflict::KeepBoth, &CTL), Ok(0));
+    assert_eq!(add_to_zip(&path, "", std::slice::from_ref(&new), Conflict::KeepBoth, &CTL), Ok(Added { paths: vec!["new.txt".into()], links: 0 }));
     let got = unpack(&path, &d.0.join("again")).unwrap();
     assert_eq!((got.paths.len(), got.links), (5, 2));
     // A program in front of it that unpacks it, and a comment behind it that nobody announced.
@@ -392,6 +395,161 @@ fn from_other_programs() {
     assert!(add_to_zip(&path, "", &[new], Conflict::KeepBoth, &CTL).is_err());
     fs::write(&path, [&zip[..], b"what is this"].concat()).unwrap();
     assert_eq!(fs::read(unpack(&path, &d.0.join("behind")).unwrap().paths[0].join("ü.txt")).unwrap(), b"u");
+}
+/// What is in the files of an archive, by path. Folders have nothing.
+fn inside(zip: &Path, password: Option<&str>) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+    let d = temp();
+    extract(zip, &[], &d.0, Conflict::KeepBoth, password, &CTL).unwrap();
+    let read = |e: Entry| {
+        let data = (!e.is_dir).then(|| fs::read(d.0.join(&e.path)).unwrap());
+        (e.path, data)
+    };
+    list(zip, &CTL).unwrap().into_iter().map(read).collect()
+}
+#[test]
+fn changing_what_is_inside() {
+    let d = temp();
+    let dir = d.0.join("All");
+    for (name, n) in [("a.txt", 10), ("b/c.txt", 200_000), ("b/d/e.bin", 3_000_000), ("bb.txt", 5), ("last.txt", 70_000)] {
+        let p = dir.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, mixed(n)).unwrap()
+    }
+    let zip = d.0.join("x.zip");
+    let s = str::to_owned;
+    for password in [None, Some("example")] {
+        let _ = fs::remove_file(&zip);
+        create(&zip, std::slice::from_ref(&dir), Format::Zip, Level::Normal, password, &CTL).unwrap();
+        let names = || inside(&zip, password).into_iter().map(|e| format!("{} {}", e.0, e.1.map_or(0, |d| d.len()))).collect::<Vec<_>>();
+        let change = |c: Change| change_zip(&zip, &c, &CTL);
+        let rename = |all: &[(&str, &str)]| change(Change::Rename(all.iter().map(|(a, b)| (s(a), s(b))).collect()));
+        let born = fs::metadata(&zip).unwrap().created().unwrap();
+        change(Change::Remove(vec![s("All/b")])).unwrap();
+        assert_eq!(names(), ["All 0", "All/a.txt 10", "All/bb.txt 5", "All/last.txt 70000"]);
+        rename(&[("All/last.txt", "All/Größe 夏.txt"), ("All/a.txt", "All/bb.txt"), ("All/bb.txt", "All/a.txt")]).unwrap();
+        assert_eq!(names(), ["All 0", "All/Größe 夏.txt 70000", "All/a.txt 5", "All/bb.txt 10"], "two traded places");
+        rename(&[("All", "Everything there is")]).unwrap();
+        assert!(inside(&zip, password)["Everything there is/Größe 夏.txt"].as_deref() == Some(&mixed(70_000)[..]));
+        let before = fs::read(&zip).unwrap();
+        assert!(rename(&[("Everything there is/a.txt", "Everything there is/BB.txt")]).is_err(), "taken already");
+        assert!(change(Change::NewFolder(s("everything THERE is"))).is_err());
+        assert!(fs::read(&zip).unwrap() == before, "nothing happens then");
+        rename(&[("Everything there is/a.txt", "Everything there is/A.txt")]).unwrap();
+        if password.is_none() {
+            change(Change::NewFolder(s("Everything there is/New"))).unwrap();
+            let e = list(&zip, &CTL).unwrap().into_iter().find(|e| e.path.ends_with("New")).unwrap();
+            assert!(e.is_dir && e.modified > 1_700_000_000);
+        }
+        assert_eq!(fs::metadata(&zip).unwrap().created().unwrap(), born, "it is still the same file");
+        change(Change::Remove(vec![s("Everything there is")])).unwrap();
+        assert!(names().is_empty() && fs::metadata(&zip).unwrap().len() == 22);
+    }
+    assert_eq!(fs::read_dir(&d.0).unwrap().count(), 2, "nothing is left behind");
+}
+#[test]
+fn changing_odd_archives() {
+    let d = temp();
+    let path = d.0.join("x.zip");
+    let s = str::to_owned;
+    // Something in front that everything counts, a comment, links, and a folder that isn't listed.
+    let all = [odd("a.txt", b"1"), Odd { system: 3, attr: 0o120777 << 16, ..odd("in/link", b"../..") }, odd("in/b.txt", b"22"), odd("c.txt", b"333")];
+    let mut zip = by_hand(&all);
+    let at = zip.len() - 2;
+    zip[at..].copy_from_slice(&5u16.to_le_bytes());
+    zip.extend(b"hello");
+    fs::write(&path, &zip).unwrap();
+    change_zip(&path, &Change::Rename(vec![(s("in"), s("inside"))]), &CTL).unwrap();
+    change_zip(&path, &Change::Remove(vec![s("a.txt")]), &CTL).unwrap();
+    let got = inside(&path, None);
+    assert_eq!(got.keys().collect::<Vec<_>>(), ["c.txt", "inside", "inside/b.txt"]);
+    assert_eq!(got["inside/b.txt"].as_deref(), Some(&b"22"[..]));
+    let now = fs::read(&path).unwrap();
+    assert!(now.ends_with(b"\x05\0hello") && now.windows(11).filter(|w| w == b"inside/link").count() == 2);
+    let more = d.0.join("more");
+    fs::write(&more, "more").unwrap();
+    add_to_zip(&path, "", std::slice::from_ref(&more), Conflict::KeepBoth, &CTL).unwrap();
+    assert!(fs::read(&path).unwrap().ends_with(b"hello"));
+    // Large archives have the place of everything in an extra field.
+    let mut f = File::open(&path).unwrap();
+    let records = zip::read(&mut f, &CTL).unwrap();
+    let start = now_start(&fs::read(&path).unwrap());
+    let mut large = fs::read(&path).unwrap()[..start].to_vec();
+    let mut len = 0;
+    for r in &records {
+        let raw = zip::placed_far(r);
+        len += raw.len();
+        large.extend(raw)
+    }
+    large.extend(zip::end(records.len() as u64, len as u64, start as u64, b""));
+    drop(f);
+    fs::write(&path, &large).unwrap();
+    let before = inside(&path, None);
+    assert_eq!(before.len(), 4);
+    change_zip(&path, &Change::Remove(vec![s("c.txt")]), &CTL).unwrap();
+    change_zip(&path, &Change::Rename(vec![(s("more"), s("much more"))]), &CTL).unwrap();
+    let got = inside(&path, None);
+    assert_eq!(got.keys().collect::<Vec<_>>(), ["inside", "inside/b.txt", "much more"]);
+    assert_eq!(got["much more"].as_deref(), Some(&b"more"[..]));
+    // Two entries in one place are a trick, and a program in front of it is best left alone.
+    let mut twice = by_hand(&[odd("a.txt", b"1"), odd("b.txt", b"2")]);
+    let second = now_start(&twice) + 46 + 5 + 42;
+    twice[second..second + 4].fill(0);
+    fs::write(&path, &twice).unwrap();
+    assert!(change_zip(&path, &Change::Remove(vec![s("a.txt")]), &CTL).is_err());
+    fs::write(&path, [&mixed(5000)[..], &by_hand(&all)].concat()).unwrap();
+    assert!(change_zip(&path, &Change::Remove(vec![s("a.txt")]), &CTL).is_err());
+}
+/// Where the list of an archive starts.
+fn now_start(zip: &[u8]) -> usize {
+    zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap()
+}
+#[test]
+fn changing_at_random() {
+    use std::collections::BTreeMap;
+    let d = temp();
+    let path = d.0.join("x.zip");
+    let mut x = 77u32;
+    let mut roll = move |n: usize| {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        (x >> 8) as usize % n
+    };
+    create(&path, &[], Format::Zip, Level::Normal, None, &CTL).unwrap();
+    let mut model: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for round in 0..160 {
+        let names: Vec<String> = model.keys().cloned().collect();
+        if names.len() < 4 || roll(3) == 0 {
+            let name = format!("{}{round}", ["f", "Ü", "long name "][roll(3)]);
+            let folder = ["", "one", "one/two"][roll(3)];
+            let data = mixed([0, 1, 900, 70_000][roll(4)]);
+            fs::write(d.0.join(&name), &data).unwrap();
+            add_to_zip(&path, folder, &[d.0.join(&name)], Conflict::KeepBoth, &CTL).unwrap();
+            model.insert(if folder.is_empty() { name } else { format!("{folder}/{name}") }, data);
+        } else {
+            let mut some: Vec<String> = (0..1 + roll(3)).map(|_| names[roll(names.len())].clone()).collect();
+            some.sort();
+            some.dedup();
+            if roll(2) == 0 {
+                some.iter().for_each(|n| drop(model.remove(n)));
+                change_zip(&path, &Change::Remove(some), &CTL).unwrap();
+            } else {
+                let new = |n: &String| (n.clone(), format!("{}{}", &n[..n.rfind('/').map_or(0, |i| i + 1)], ["r", "é", "something longer "][round % 3].to_owned() + &format!("{round} {}", n.len()) + &n.replace('/', "")));
+                let all: Vec<_> = some.iter().map(new).collect();
+                for (a, b) in &all {
+                    let data = model.remove(a).unwrap();
+                    model.insert(b.clone(), data);
+                }
+                change_zip(&path, &Change::Rename(all), &CTL).unwrap();
+            }
+        }
+        if round % 8 == 0 || round > 155 {
+            let files: BTreeMap<_, _> = inside(&path, None).into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect();
+            assert!(files == model, "round {round}: {:?} and not {:?}", files.keys(), model.keys());
+        }
+    }
+    // Windows agrees.
+    let out = Command::new(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/tar.exe")).creation_flags(0x08000000).arg("-tf").arg(&path).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.ends_with('/')).count(), model.len());
 }
 #[test]
 fn deflate64() {

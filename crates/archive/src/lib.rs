@@ -140,7 +140,7 @@ use std::{
 use windows::{
     core::HSTRING,
     Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-    Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, MoveFileW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN},
+    Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, MoveFileW, ReplaceFileW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, REPLACEFILE_IGNORE_MERGE_ERRORS},
 };
 
 impl From<io::Error> for Error {
@@ -750,7 +750,7 @@ pub fn create(
     let stage = Stage::new(parent(dest))?;
     let tmp = stage.0.join(format!("new.{}", format.ext()));
     match format {
-        Format::Zip => zip::write(&tmp, input, level, password, None, ctl)?,
+        Format::Zip => zip::write(&tmp, input, level, password, None, ctl).map(|_| ())?,
         Format::SevenZ => seven::create(&tmp, input, level, ctl)?,
         _ => system::create(&tmp, &input, format, level, ctl)?,
     }
@@ -758,31 +758,80 @@ pub fn create(
     move_new(&tmp, dest)?;
     Ok(links)
 }
+/// What came into a ZIP file.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Added {
+    /// What is new in it. Only the folder is named for something in a new one.
+    pub paths: Vec<String>,
+    /// How many links were left out.
+    pub links: usize,
+}
+/// Puts files and folders into a folder of a ZIP file, which has an empty name at the top.
 pub fn add_to_zip(
     archive: &Path,
     folder: &str,
     paths: &[PathBuf],
     conflict: Conflict,
     ctl: &Control,
-) -> Result<usize> {
+) -> Result<Added> {
     ctl.check()?;
     let (input, links) = sources(paths, folder, ctl)?;
+    let mut paths = vec![];
+    replaced(archive, ctl, |new| {
+        paths = zip::write(new, input, Level::Normal, None, Some((archive, conflict)), ctl)?;
+        Ok(())
+    })?;
+    Ok(Added { paths, links })
+}
+/// Something to do with what is in a ZIP file. All paths are the ones that [`list`] has.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Change {
+    Remove(Vec<String>),
+    /// What things are called now, and what they should be called.
+    Rename(Vec<(String, String)>),
+    NewFolder(String),
+}
+/// Changes a ZIP file without unpacking anything. So this needs no password, and takes no longer
+/// than copying the file.
+pub fn change_zip(archive: &Path, change: &Change, ctl: &Control) -> Result<()> {
+    // The part of a path below another one, with the slash in front.
+    let below = |path: &str, top: &str| path.strip_prefix(top).filter(|r| r.is_empty() || r.starts_with('/')).map(str::to_owned);
+    replaced(archive, ctl, |new| match change {
+        Change::Remove(gone) => zip::change(archive, new, &|p| gone.iter().all(|g| below(p, g).is_none()).then(|| p.to_owned()), ctl),
+        Change::Rename(names) => {
+            let name = |p: &str| names.iter().find_map(|(a, b)| below(p, a).map(|rest| format!("{b}{rest}")));
+            zip::change(archive, new, &|p| Some(name(p).unwrap_or_else(|| p.to_owned())), ctl)
+        }
+        Change::NewFolder(path) => {
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            let entry = Entry { path: path.clone(), is_dir: true, modified: now, ..Entry::default() };
+            let made = zip::write(new, vec![Source { path: PathBuf::new(), entry }], Level::Normal, None, Some((archive, Conflict::Skip)), ctl)?;
+            if made.is_empty() { Err(Error::Io("There is something else with that name already.".into())) } else { Ok(()) }
+        }
+    })
+}
+/// Puts what `make` writes in place of an archive, once it is complete.
+fn replaced(archive: &Path, ctl: &Control, make: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let stage = Stage::new(parent(archive))?;
-    let tmp = stage.0.join("new.zip");
-    zip::write(
-        &tmp,
-        input,
-        Level::Normal,
-        None,
-        Some((archive, conflict)),
-        ctl,
-    )?;
+    let new = stage.0.join("new.zip");
+    make(&new)?;
     if let Some(b) = mark(archive)? {
-        fs::write(zone(&tmp), b)?
+        fs::write(zone(&new), b)?
     }
     ctl.check()?;
-    fs::rename(tmp, archive)?;
-    Ok(links)
+    // It stays the same file for everybody: the day it was made, who may open it, and so on. Not
+    // every drive can do that.
+    if unsafe { ReplaceFileW(&wide(archive), &wide(&new), None, REPLACEFILE_IGNORE_MERGE_ERRORS, None, None) }.is_ok() {
+        return Ok(());
+    }
+    fs::rename(new, archive).map_err(|e| {
+        let name = archive.file_name().unwrap_or_default().to_string_lossy();
+        match e.raw_os_error() {
+            Some(32 | 33) => Error::Io(format!("Another program is using \u{201c}{name}\u{201d}.")),
+            Some(5) => Error::Io(format!("You don't have permission to change \u{201c}{name}\u{201d}.")),
+            _ => e.into(),
+        }
+    })
 }
 #[cfg(test)]
 mod tests;
