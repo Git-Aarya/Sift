@@ -75,11 +75,61 @@ pub fn today() -> Ticks {
     local(now()).and_then(|l| from_local(l.wYear, l.wMonth, l.wDay, 0, 0, 0)).unwrap_or(0)
 }
 
-fn date_text(l: &SYSTEMTIME, format: Option<&str>) -> String {
+fn date_text(l: &SYSTEMTIME, format: &str) -> String {
+    date_as(l, ENUM_DATE_FORMATS_FLAGS(0), super::wide::Wide::new(format).ptr())
+}
+
+fn date_as(l: &SYSTEMTIME, flags: ENUM_DATE_FORMATS_FLAGS, format: PCWSTR) -> String {
     let mut buf = [0u16; 80];
-    let fmt = format.map(super::wide::Wide::new);
-    let n = unsafe { GetDateFormatEx(PCWSTR::null(), if fmt.is_some() { ENUM_DATE_FORMATS_FLAGS(0) } else { DATE_SHORTDATE }, Some(l), fmt.as_ref().map(|f| f.ptr()).unwrap_or(PCWSTR::null()), Some(&mut buf), PCWSTR::null()) };
+    let n = unsafe { GetDateFormatEx(PCWSTR::null(), flags, Some(l), format, Some(&mut buf), PCWSTR::null()) };
     String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize])
+}
+
+/// How this region writes a day of the week with its date, and a short date with the month as a word.
+fn patterns() -> &'static [String; 2] {
+    static HERE: std::sync::OnceLock<[String; 2]> = std::sync::OnceLock::new();
+    HERE.get_or_init(|| {
+        let mut buf = [0u16; 81];
+        let n = unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_SLONGDATE, Some(&mut buf)) };
+        let long = String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize]);
+        [pattern(&long, false), pattern(&long, true)]
+    })
+}
+
+/// Made from the region's own long form, such as "dddd, MMMM d, yyyy": without the year, or
+/// short and without the day of the week.
+fn pattern(long: &str, short: bool) -> String {
+    struct Part { before: String, letter: char, text: String, after: String }
+    let mut parts: Vec<Part> = Vec::new();
+    let (mut between, mut quoted) = (String::new(), false);
+    let mut chars = long.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' { quoted = !quoted; }
+        if quoted || !"dMyg".contains(c) {
+            // What touches a part belongs to it, like the full stop in "19." or the word for "year".
+            match parts.last_mut() {
+                Some(p) if between.is_empty() && c != ',' && (quoted || !c.is_whitespace()) => p.after.push(c),
+                _ => between.push(c),
+            }
+            continue;
+        }
+        let mut text = c.to_string();
+        while chars.next_if_eq(&c).is_some() { text.push(c); }
+        let letter = if c == 'd' && text.len() > 2 { 'w' } else { c };
+        parts.push(Part { before: std::mem::take(&mut between), letter, text, after: String::new() });
+    }
+    if let Some(p) = parts.last_mut() { p.after += &between; }
+    parts.retain(|p| if short { p.letter != 'w' } else { !"yg".contains(p.letter) });
+    if parts.len() < 2 { return if short { "d MMM yyyy" } else { "dddd d MMMM" }.into() }
+    let mut out = String::new();
+    for (i, p) in parts.iter().enumerate() {
+        let word = p.before.contains(|c: char| c.is_ascii_alphabetic());
+        if i > 0 { out += if short && word { " " } else { &p.before }; }
+        out += if short && p.text == "MMMM" { "MMM" } else { &p.text };
+        out += &p.after;
+    }
+    if !short && !parts.iter().any(|p| p.letter == 'w') { out += " dddd"; }
+    out
 }
 
 fn time_text(l: &SYSTEMTIME) -> String {
@@ -90,7 +140,7 @@ fn time_text(l: &SYSTEMTIME) -> String {
 
 /// Date and time in the format chosen in Windows settings.
 pub fn date(t: Ticks) -> String {
-    local(t).map(|l| format!("{}  {}", date_text(&l, None), time_text(&l))).unwrap_or_default()
+    local(t).map(|l| format!("{}  {}", date_as(&l, DATE_SHORTDATE, PCWSTR::null()), time_text(&l))).unwrap_or_default()
 }
 
 /// "Today 14:03", "Yesterday 09:12", then a weekday, then the date.
@@ -102,19 +152,19 @@ pub fn friendly_date(t: Ticks, today: Ticks) -> String {
     } else if t < today && t >= today - DAY {
         format!("Yesterday  {time}")
     } else if t < today && t >= today - 6 * DAY {
-        format!("{}  {time}", date_text(&l, Some("dddd")))
+        format!("{}  {time}", date_text(&l, "dddd"))
     } else {
-        date_text(&l, Some("d MMM yyyy"))
+        date_text(&l, &patterns()[1])
     }
 }
 
-/// "Monday 28 December".
+/// "Monday 28 December", or "Monday, December 28" where the month comes first.
 pub fn long_day(t: Ticks) -> String {
-    local(t).map(|l| date_text(&l, Some("dddd d MMMM"))).unwrap_or_default()
+    local(t).map(|l| date_text(&l, &patterns()[0])).unwrap_or_default()
 }
 
 pub fn month(t: Ticks) -> String {
-    local(t).map(|l| date_text(&l, Some("MMMM yyyy"))).unwrap_or_default()
+    local(t).map(|l| date_as(&l, DATE_YEARMONTH, PCWSTR::null())).unwrap_or_default()
 }
 
 /// "24.5 MB". Units are powers of 1024, as everywhere else in Windows.
@@ -186,6 +236,28 @@ mod tests {
         assert_eq!(count(1234567), "1,234,567");
         assert_eq!(count(12), "12");
         assert_eq!(plural(1, "item", "items"), "1 item");
+    }
+
+    #[test]
+    fn regions_order_dates_their_own_way() {
+        for (long, day, short) in [
+            ("dddd, MMMM d, yyyy", "dddd, MMMM d", "MMM d, yyyy"),
+            ("dd MMMM yyyy", "dd MMMM dddd", "dd MMM yyyy"),
+            ("dddd, d. MMMM yyyy", "dddd, d. MMMM", "d. MMM yyyy"),
+            ("dddd d MMMM yyyy", "dddd d MMMM", "d MMM yyyy"),
+            ("dddd, d 'de' MMMM 'de' yyyy", "dddd, d 'de' MMMM", "d MMM yyyy"),
+            ("yyyy'\u{5e74}'M'\u{6708}'d'\u{65e5}'", "M'\u{6708}'d'\u{65e5}' dddd", "yyyy'\u{5e74}'M'\u{6708}'d'\u{65e5}'"),
+            ("yyyy. MMMM d., dddd", "MMMM d., dddd", "yyyy. MMM d."),
+            ("d MMMM yyyy '\u{433}.'", "d MMMM dddd", "d MMM yyyy '\u{433}.'"),
+            ("yyyy-MM-dd", "MM-dd dddd", "yyyy-MM-dd"),
+            ("", "dddd d MMMM", "d MMM yyyy"),
+            ("'d' M", "dddd d MMMM", "d MMM yyyy"),
+        ] {
+            assert_eq!((pattern(long, false).as_str(), pattern(long, true).as_str()), (day, short), "{long}");
+        }
+        let t = from_local(2026, 12, 28, 9, 0, 0).unwrap();
+        assert!(long_day(t).contains("28") && !long_day(t).contains("2026"), "{}", long_day(t));
+        assert!(month(t).contains("2026") && !month(t).contains("28"), "{}", month(t));
     }
 
     #[test]
