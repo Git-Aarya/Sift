@@ -1,6 +1,5 @@
 //! Sound and video, with the encoders Windows has. They use the graphics chip where they can.
 
-use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
@@ -13,7 +12,7 @@ use windows::Media::Transcoding::{MediaTranscoder, TranscodeFailureReason};
 use windows::Storage::StorageFile;
 use windows_future::{AsyncActionProgressHandler, AsyncStatus, IAsyncInfo};
 
-use super::{bad, images, Control, Error, Options, Quality, Result};
+use super::{bad, images, stream, Control, Error, Options, Quality, Result};
 
 /// One second in the units Windows counts in.
 const SECOND: i64 = 10_000_000;
@@ -33,7 +32,7 @@ pub fn length(p: &Path) -> Option<f64> {
 
 /// How many pixels the longer side of a video has.
 pub fn longest(p: &Path) -> Option<u32> {
-    let v = open(p).ok()?.Properties().ok()?.GetVideoPropertiesAsync().and_then(|v| v.join()).ok()?;
+    let v = MediaEncodingProfile::CreateFromStreamAsync(&stream::open(p, false).ok()?).and_then(|v| v.join()).and_then(|v| v.Video()).ok()?;
     Some(v.Width().ok()?.max(v.Height().ok()?)).filter(|n| *n > 0)
 }
 
@@ -96,12 +95,11 @@ pub fn convert(src: &Path, out: &Path, to: &str, o: &Options, c: &Control) -> Re
         };
         video.SetBitrate((w as f64 * h as f64 * fps.clamp(10.0, 60.0) * bits).max(300_000.0).min(most) as u32)?;
     }
-    fs::File::create_new(out)?;
-    let target = open(out)?;
+    let (from, target) = (file.OpenReadAsync()?.join()?, stream::open(out, true)?);
     let engine = MediaTranscoder::new()?;
     engine.SetHardwareAccelerationEnabled(true)?;
     engine.SetAlwaysReencode(true)?;
-    let ready = engine.PrepareFileTranscodeAsync(&file, &target, &profile)?.join().map_err(|_| unreadable())?;
+    let ready = engine.PrepareStreamTranscodeAsync(&from, &target, &profile)?.join().map_err(|_| unreadable())?;
     if !ready.CanTranscode()? {
         return Err(match ready.FailureReason()? {
             TranscodeFailureReason::CodecNotFound => unreadable(),
@@ -135,6 +133,7 @@ pub fn convert(src: &Path, out: &Path, to: &str, o: &Options, c: &Control) -> Re
         std::thread::sleep(Duration::from_millis(60));
     }
     run.GetResults()?;
+    target.Close()?;
     Ok(())
 }
 

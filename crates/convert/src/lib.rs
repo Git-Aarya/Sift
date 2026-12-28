@@ -28,6 +28,7 @@ mod peek;
 mod programs;
 mod routes;
 mod sheet;
+mod stream;
 mod svg;
 mod tags;
 mod words;

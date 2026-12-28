@@ -39,6 +39,7 @@ dependencies = [
  "serde_json",
  "syntax",
  "windows",
+ "windows-core",
  "windows-future",
 ]
 

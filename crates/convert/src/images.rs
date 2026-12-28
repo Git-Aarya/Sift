@@ -7,12 +7,11 @@ use windows::core::{Interface, GUID, HSTRING};
 use windows::Data::Pdf::PdfDocument;
 use windows::Foundation::{PropertyType, PropertyValue};
 use windows::Graphics::Imaging::*;
-use windows::Storage::Streams::{IRandomAccessStream, InMemoryRandomAccessStream};
+use windows::Storage::Streams::InMemoryRandomAccessStream;
 use windows::Win32::Graphics::Direct2D::Common::D2D_COLOR_F;
-use windows::Win32::System::WinRT::CreateRandomAccessStreamOnFile;
 use windows::Win32::System::WinRT::Pdf::{PdfCreateRenderer, PDF_RENDER_PARAMS};
 
-use super::{bad, bare, canvas, ext_of, page_note, pdf, svg, Control, Error, Options, Piece, Quality, Result};
+use super::{bad, bare, canvas, ext_of, page_note, pdf, stream, svg, Control, Error, Options, Piece, Quality, Result};
 
 /// Straight blue, green, red and alpha bytes from the top left.
 pub struct Pixels {
@@ -34,16 +33,8 @@ pub struct Look {
 /// Decoding more than this would take gigabytes.
 const MOST_PIXELS: u64 = 400_000_000;
 
-fn stream(p: &Path, write: bool) -> Result<IRandomAccessStream> {
-    let p = std::path::absolute(p)?;
-    if write {
-        fs::File::create_new(&p)?;
-    }
-    Ok(unsafe { CreateRandomAccessStreamOnFile(&HSTRING::from(p.as_os_str()), u32::from(write))? })
-}
-
 fn decoder(p: &Path) -> Result<BitmapDecoder> {
-    BitmapDecoder::CreateAsync(&stream(p, false)?).and_then(|d| d.join()).map_err(|e| match e.code().0 as u32 {
+    BitmapDecoder::CreateAsync(&stream::open(p, false)?).and_then(|d| d.join()).map_err(|e| match e.code().0 as u32 {
         // No codec for this kind of file.
         0x8898_2f50 | 0xc00d_5212 => Error::Missing("Windows needs an extension from the Microsoft Store to read this kind of picture.".into()),
         _ => e.into(),
@@ -148,7 +139,7 @@ fn put(enc: &BitmapEncoder, mut image: Pixels, ext: &str) -> Result<()> {
 }
 
 pub fn write(path: &Path, e: &str, image: Pixels, quality: Quality) -> Result<()> {
-    let out = stream(path, true)?;
+    let out = stream::open(path, true)?;
     let enc = if e == "jpg" {
         let q = match quality {
             Quality::Small => 0.6,
@@ -349,7 +340,7 @@ pub fn gif(out: &Path, count: usize, ms: u32, c: &Control, mut get: impl FnMut(u
     if count == 0 {
         return Err(bad());
     }
-    let s = stream(out, true)?;
+    let s = stream::open(out, true)?;
     let enc = BitmapEncoder::CreateAsync(encoder("gif")?, &s)?.join()?;
     // Repeats forever, which has to be said in the words of an old browser.
     let app = BitmapPropertySet::new()?;
@@ -397,7 +388,7 @@ fn fit(p: &Pixels, w: u32, h: u32) -> Pixels {
 }
 
 fn open_pdf(src: &Path) -> Result<PdfDocument> {
-    PdfDocument::LoadFromStreamAsync(&stream(src, false)?).and_then(|d| d.join()).map_err(|e| match e.code().0 as u32 {
+    PdfDocument::LoadFromStreamAsync(&stream::open(src, false)?).and_then(|d| d.join()).map_err(|e| match e.code().0 as u32 {
         0x8007_052b => Error::Unreadable("This PDF has a password.".into()),
         _ => e.into(),
     })
