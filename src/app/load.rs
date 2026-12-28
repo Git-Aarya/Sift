@@ -274,10 +274,10 @@ impl App {
         if self.pane_by_id(run.id).is_none_or(|p| !p.list.entries.iter().any(|e| e.is_dir())) {
             return;
         }
-        let home = index_dir();
+        let index = self.index.open.clone();
         self.work.run(
             move || {
-                let ix = index::Index::open(&home);
+                let ix = index.get();
                 let folder = ix.find(&dir)?;
                 let sizes: FxMap<Vec<u8>, u64> = ix.children(folder).into_iter().filter_map(|c| ix.info(c)).filter(|i| i.attrs & DIRECTORY != 0).filter_map(|i| Some((i.path.file_name()?.as_encoded_bytes().to_ascii_lowercase(), i.size))).collect();
                 Some(sizes)
@@ -408,10 +408,10 @@ impl App {
             return;
         }
         let fresh = self.index.is_fresh(self.ui.now);
-        let home = index_dir();
+        let index = self.index.open.clone();
         self.work.run(
             move || {
-                let ix = index::Index::open(&home);
+                let ix = index.get();
                 if ix.is_empty() {
                     return None;
                 }
