@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "access"
+version = "1.0.0"
+dependencies = [
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -132,6 +140,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "integrate"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "windows",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -152,6 +168,10 @@ dependencies = [
  "adler2",
  "simd-adler32",
 ]
+
+[[package]]
+name = "note"
+version = "1.0.0"
 
 [[package]]
 name = "proc-macro2"
@@ -255,6 +275,7 @@ dependencies = [
  "flate2",
  "gfx",
  "index",
+ "integrate",
  "memchr",
  "serde",
  "serde_json",
@@ -294,6 +315,14 @@ dependencies = [
 [[package]]
 name = "syntax"
 version = "1.0.0"
+
+[[package]]
+name = "tidy"
+version = "1.0.0"
+dependencies = [
+ "regex-lite",
+ "serde",
+]
 
 [[package]]
 name = "unicode-ident"

@@ -27,6 +27,7 @@ fileops = { path = "crates/fileops" }
 git = { path = "crates/git" }
 diff = { path = "crates/diff" }
 index = { path = "crates/index" }
+integrate = { path = "crates/integrate" }
 rename = { path = "crates/rename" }
 share = { path = "crates/share" }
 syntax = { path = "crates/syntax" }
@@ -126,6 +127,7 @@ fileops.workspace = true
 flate2.workspace = true
 gfx.workspace = true
 index.workspace = true
+integrate.workspace = true
 memchr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
