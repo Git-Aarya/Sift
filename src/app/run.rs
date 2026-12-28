@@ -243,10 +243,19 @@ impl App {
                 self.cfg.preview = !self.cfg.preview;
                 self.changed();
             }
-            Cmd::BulkRename | Cmd::Shelve | Cmd::Tidy => {
-                self.toast(c.icon(), format!("\u{201c}{}\u{201d} isn't ready yet", c.title().trim_end_matches('\u{2026}')));
-            }
+            Cmd::BulkRename => self.not_ready(c),
+            Cmd::Compare => self.not_ready(c),
+            Cmd::Note => self.not_ready(c),
+            Cmd::QuickShare => self.not_ready(c),
+            Cmd::Scripts => self.not_ready(c),
+            Cmd::Shelve => self.not_ready(c),
+            Cmd::ShowShelf => self.not_ready(c),
+            Cmd::Tidy => self.not_ready(c),
         }
+    }
+
+    fn not_ready(&mut self, c: Cmd) {
+        self.toast(c.icon(), format!("\u{201c}{}\u{201d} isn't ready yet", c.title().trim_end_matches('\u{2026}')));
     }
 
     /// Where opening an item leads, when it is a folder of some kind.

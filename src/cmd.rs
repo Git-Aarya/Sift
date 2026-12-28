@@ -93,6 +93,9 @@ commands! {
     Properties, "Properties", g::INFO, "Alt+Enter", "details info attributes";
     WhoUses, "What's using this?", g::LOCK, "", "locked in use process unlock handle";
     Hash, "Checksums", g::HASH, "", "sha256 md5 verify hash";
+    Compare, "Compare\u{2026}", g::SPLIT, "Ctrl+Shift+D", "diff differences two files folders side by side";
+    Scripts, "Run a script\u{2026}", g::PLAY, "Ctrl+Shift+R", "powershell python batch custom command program automate";
+    QuickShare, "Share over Wi-Fi\u{2026}", g::SHARE, "Ctrl+Shift+L", "send phone qr code link local network quick nearby receive";
 
     // Archives and conversion
     Compress, "Compress to ZIP", g::ZIP, "Ctrl+Shift+X", "zip archive pack";
@@ -111,7 +114,9 @@ commands! {
     Unpin, "Unpin from sidebar", g::UNPIN, "", "quick access favourite favorite";
     TagMenu, "Tag\u{2026}", g::TAG, "Ctrl+J", "label colour color";
     FolderColor, "Folder colour\u{2026}", g::PALETTE, "", "color icon customize";
+    Note, "Note\u{2026}", g::NOTE, "Ctrl+Shift+J", "write comment to-do todo list markdown remember";
     Shelve, "Add to shelf", g::SHELF, "Ctrl+B", "collect stash basket";
+    ShowShelf, "Shelf", g::SHELF, "Ctrl+Shift+B", "collected basket show open";
     Tidy, "Tidy up this folder\u{2026}", g::BROOM, "", "organise organize sort clean by type date";
     Duplicates, "Find duplicates here", g::STACK, "", "same identical copies";
     Space, "See what's taking up space", g::CHART, "Ctrl+U", "disk usage size treemap analyse storage";
