@@ -34,6 +34,8 @@ pub enum Column {
     /// Sender and subject, for mail attachments and shared files.
     From,
     Note,
+    /// The order things were found in.
+    Rank,
 }
 
 impl Column {
@@ -51,6 +53,7 @@ impl Column {
             Column::Folder => "Folder",
             Column::From => "From",
             Column::Note => "Details",
+            Column::Rank => "Best match",
         }
     }
     pub fn width(self) -> f32 {
@@ -65,6 +68,7 @@ impl Column {
             Column::Folder => 260.0,
             Column::From => 180.0,
             Column::Note => 260.0,
+            Column::Rank => 0.0,
         }
     }
 }
@@ -164,6 +168,9 @@ pub struct Workspace {
 pub struct SavedSearch {
     pub name: String,
     pub text: String,
+    /// Only looks in here, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<PathBuf>,
 }
 
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
@@ -174,6 +181,13 @@ pub struct WindowPlace {
     pub w: i32,
     pub h: i32,
     pub maximized: bool,
+}
+
+/// A file that was opened from here, and when.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Opened {
+    pub path: PathBuf,
+    pub at: i64,
 }
 
 macro_rules! config {
@@ -251,10 +265,13 @@ config! {
     tag_names: Vec<String> = Vec::new(),
     /// Folder icon colours by path.
     folder_colors: BTreeMap<String, u8> = BTreeMap::new(),
+    /// What people wrote about a file or folder, by path.
+    notes: BTreeMap<String, String> = BTreeMap::new(),
     searches: Vec<SavedSearch> = Vec::new(),
     workspaces: Vec<Workspace> = Vec::new(),
     /// How often each folder is opened, for ranking suggestions. Never leaves this PC.
     visits: BTreeMap<String, u32> = BTreeMap::new(),
+    recent: Vec<Opened> = Vec::new(),
     keys: BTreeMap<String, String> = BTreeMap::new(),
 
     accounts: Vec<connect::Account> = Vec::new(),
@@ -289,6 +306,13 @@ impl Config {
             return d.into();
         }
         std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Sift")
+    }
+    /// For what is large and can be made again, and so shouldn't follow anyone to another PC.
+    pub fn local_dir() -> PathBuf {
+        if let Some(d) = std::env::var_os("SIFT_HOME") {
+            return d.into();
+        }
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Sift")
     }
     pub fn file() -> PathBuf {
         Self::dir().join("settings.json")
@@ -363,8 +387,11 @@ impl Config {
         p
     }
 
-    pub fn view_for(&self, key: &str) -> View {
-        self.views.get(key).cloned().unwrap_or_else(|| self.default_view.clone())
+    /// Notes that a file was opened, for the list of recent files.
+    pub fn opened(&mut self, path: &Path) {
+        self.recent.retain(|r| r.path != path);
+        self.recent.insert(0, Opened { path: path.into(), at: crate::sys::fmt::now() });
+        self.recent.truncate(80);
     }
 
     /// Notes a visit. The list is halved when it gets long, which slowly forgets old habits.
