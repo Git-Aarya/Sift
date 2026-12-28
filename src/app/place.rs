@@ -26,6 +26,7 @@ pub enum Place {
     Cloud { account: String, trail: Vec<Step> },
     /// What takes up space below a folder.
     Space(PathBuf),
+    Compare { left: PathBuf, right: PathBuf },
     /// Files with the same contents below a folder.
     Twins(PathBuf),
     Settings(u8),
@@ -62,6 +63,7 @@ impl Place {
                 trail.iter().for_each(|s| parts.extend([s.id.as_str(), s.name.as_str()]));
                 join("app:cloud", &parts)
             }
+            Place::Compare { left, right } => join("app:compare", &[&path(left), &path(right)]),
             Place::Space(p) => join("app:space", &[&path(p)]),
             Place::Twins(p) => join("app:twins", &[&path(p)]),
             Place::Settings(n) => format!("app:settings|{n}"),
@@ -85,6 +87,11 @@ impl Place {
                 Place::Search { within: (!within.is_empty()).then(|| within.into()), text: take() }
             }
             "archive" => Place::Archive { file: take().into(), inner: take() },
+            "compare" => {
+                let (left, right) = (take(), take());
+                if left.is_empty() || right.is_empty() { return None }
+                Place::Compare { left: left.into(), right: right.into() }
+            }
             "space" => Place::Space(take().into()),
             "twins" => Place::Twins(take().into()),
             "cloud" => {
@@ -146,7 +153,7 @@ impl Place {
 
     /// Drawn by code of its own, not as a list of files.
     pub fn is_page(&self) -> bool {
-        matches!(self, Place::Home | Place::Settings(_) | Place::Space(_))
+        matches!(self, Place::Home | Place::Settings(_) | Place::Space(_) | Place::Compare { .. })
     }
 
     /// Which saved view settings apply.
@@ -173,6 +180,7 @@ impl Place {
                 Some(Place::Archive { file: file.clone(), inner: up.into() })
             }
             Place::Cloud { account, trail } if !trail.is_empty() => Some(Place::Cloud { account: account.clone(), trail: trail[..trail.len() - 1].to_vec() }),
+            Place::Compare { left, .. } => left.parent().map(|p| Place::Folder(p.into())).or(Some(Place::Home)),
             Place::Space(p) => Some(p.parent().map(|q| Place::Space(q.into())).unwrap_or(Place::Home)),
             Place::Twins(p) => Some(Place::Folder(p.clone())),
             Place::Search { within: Some(p), .. } => Some(Place::Folder(p.clone())),
@@ -377,6 +385,15 @@ impl Names<'_> {
                 Some(s) => s.name.clone(),
                 None => self.account(account),
             },
+            Place::Compare { left, right } => {
+                let (mut a, mut b) = (left.as_path(), right.as_path());
+                while a.file_name() == b.file_name() && a != b {
+                    let (Some(x), Some(y)) = (a.parent(), b.parent()) else { break };
+                    (a, b) = (x, y);
+                }
+                let label = |p: &Path| name(p).unwrap_or_else(|| self.root(p));
+                format!("{} and {}", label(a), label(b))
+            }
             Place::Space(p) => format!("Space in {}", name(p).unwrap_or_else(|| self.root(p))),
             Place::Twins(p) => format!("Duplicates in {}", name(p).unwrap_or_else(|| self.root(p))),
             Place::Settings(_) => "Settings".into(),
@@ -431,6 +448,7 @@ impl Names<'_> {
             Place::Archive { .. } => glyph::ZIP,
             Place::Cloud { account, .. } if account.starts_with(PUBLIC_GITHUB) => glyph::CODE,
             Place::Cloud { account, .. } => self.cfg.accounts.iter().find(|a| a.id == *account).map(|a| service_glyph(a.service)).unwrap_or(glyph::CLOUD),
+            Place::Compare { .. } => glyph::SPLIT,
             Place::Space(_) => glyph::CHART,
             Place::Twins(_) => glyph::STACK,
             Place::Settings(_) => glyph::SETTINGS,
@@ -480,6 +498,7 @@ mod tests {
             Place::Tag(3),
             Place::Archive { file: "C:\\a.zip".into(), inner: "x/y".into() },
             Place::Cloud { account: "q1".into(), trail: vec![step("id|1", "Na%me"), step("", "b")] },
+            Place::Compare { left: "C:/old/a.txt".into(), right: "D:/new/a.txt".into() },
             Place::Space("C:\\".into()),
             Place::Settings(4),
         ] {
