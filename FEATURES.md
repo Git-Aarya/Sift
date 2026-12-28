@@ -1,6 +1,6 @@
 # Sift: what it will do
 
-Status on 27 December 2026.
+Status on 28 December 2026.
 
 - [x] A ticked box works in the window today.
 - [ ] An empty box is planned or being built.
@@ -14,8 +14,8 @@ Many empty boxes are closer than they look: the parts that copy and delete files
 - [x] Opens in about 0.12 seconds
 - [x] Uses about 4 MB of memory with a folder of 4,900 files open, and no processor time while idle
 - [x] No graphics driver, browser engine or background service needed
-- [ ] Heavy work (copying, converting, previews) runs in separate small processes that close when they're done, so their memory is given back and a crash can't take the window down
-- [ ] Search across the whole drive in a few hundredths of a second (the search engine took 9–40 ms with 1.5 million files here)
+- [x] Heavy work (copying, converting, previews) runs in separate small processes that close when they're done, so their memory is given back and a crash can't take the window down
+- [x] Search across the whole drive in a few hundredths of a second (the search engine took 9–40 ms with 1.5 million files here)
 
 These numbers were measured on this PC. They will go up a little as more features are added.
 
@@ -29,7 +29,7 @@ These numbers were measured on this PC. They will go up a little as more feature
 - [x] Sidebar with pinned folders, drives, synced cloud folders and Linux (WSL) folders ★
 - [x] Folders update by themselves when files change
 - [x] Tabs and window position come back the next time you open it
-- [ ] Home page with pinned folders, drives and recent files
+- [x] Home page with pinned folders, drives and recent files
 - [ ] Workspaces: save a set of tabs under a name and open them all again
 - [ ] Network folders and shared computers
 - [x] Recycle Bin inside the app, with restore
@@ -47,6 +47,7 @@ Everything will work without a mouse. These are the defaults, and every one can 
 | Space | Quick Look |
 | Ctrl+T, Ctrl+W, Ctrl+Shift+T | New tab, close tab, reopen tab |
 | Ctrl+\\, Ctrl+. | Split the view, switch sides |
+| Ctrl+M, Ctrl+Shift+M | Move or copy to a folder you pick, with search |
 | F7, F8 | Copy or move to the other side |
 | F2, Shift+F2 | Rename one, rename many |
 | Ctrl+Shift+N, Ctrl+Alt+N | New folder, new file |
@@ -73,7 +74,7 @@ Everything will work without a mouse. These are the defaults, and every one can 
 - [x] Sort and group by name, date, type or size
 - [x] Choose and resize columns
 - [x] Start typing to filter the folder
-- [ ] Thumbnails for pictures, videos and documents
+- [x] Thumbnails for pictures, videos and documents
 - [ ] Quick Look with Space: pictures, PDFs, code with colours, archives, sound, video
 - [ ] Preview pane with details such as size, camera and length
 - [ ] Log files keep scrolling in the preview while a program writes to them
@@ -83,6 +84,7 @@ Everything will work without a mouse. These are the defaults, and every one can 
 ## Working with files
 
 - [x] Copy, move, rename, delete, drag and drop, and new files and folders
+- [x] "Move to…" and "Copy to…" on the right-click menu: a box with search, your last folders on top, and you can make a new folder right there
 - [x] Undo and redo for all of these
 - [ ] Copying shows speed and time left, and can be paused ★
 - [x] When a file already exists: compare both, then replace, skip or keep both
