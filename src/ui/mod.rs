@@ -273,10 +273,12 @@ impl Ui {
     pub fn marks(&mut self, s: &str, marks: &[(usize, usize)], r: Rect, style: Style) {
         let fill = self.t.accent.a(if self.t.dark { 0.42 } else { 0.24 });
         let h = style.size * 1.4;
+        // What doesn't fit is replaced by three dots, which match nothing.
+        let end = if marks.is_empty() || self.c.measure(s, style) <= r.w { r.w } else { r.w - self.c.measure("\u{2026}", style) };
         for &(a, b) in marks {
-            let (xa, xb) = (self.c.measure(&s[..a], style), self.c.measure(&s[..b], style));
-            if xa < r.w {
-                self.c.round(Rect::new(r.x + xa - 1.0, r.cy() - h * 0.5, (xb - xa + 2.0).min(r.w - xa), h), 3.0, fill);
+            let (xa, xb) = (self.c.measure(&s[..a], style), self.c.measure(&s[..b], style).min(end));
+            if xb > xa {
+                self.c.round(Rect::new(r.x + xa - 1.0, r.cy() - h * 0.5, xb - xa + 2.0, h), 3.0, fill);
             }
         }
     }
