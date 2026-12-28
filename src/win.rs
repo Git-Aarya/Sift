@@ -112,7 +112,7 @@ pub struct Start {
 fn class() -> PCWSTR {
     static NAME: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
     let name = NAME.get_or_init(|| {
-        let own = std::env::var("SIFT_HOME").map(|h| h.bytes().fold(5381u32, |a, b| a.wrapping_mul(33) ^ b as u32));
+        let own = Config::home().map(|h| h.to_string_lossy().bytes().fold(5381u32, |a, b| a.wrapping_mul(33) ^ b as u32));
         let text = own.map_or("SiftWindow".into(), |n| format!("SiftWindow {n:x}"));
         text.encode_utf16().chain([0]).collect()
     });

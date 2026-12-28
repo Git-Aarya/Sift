@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 use windows::core::{w, Interface, BOOL, HSTRING, PCSTR, PCWSTR, PSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::StructuredStorage::{PropVariantToFileTime, PropVariantToStringAlloc, PropVariantToUInt64};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Variant::PSTF_UTC;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::PropertiesSystem::*;
@@ -21,9 +23,12 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use convert::{Control, How, Said};
+use rename::Detail;
 
 use super::{read, Ask, Classic, Failure, Handler, Out, Outcome, Reading, Tell, Wish, Words};
 use crate::app::source::pack;
+use crate::sys::fmt;
+use crate::sys::list::CLOUD_ONLY;
 
 type Res<T> = windows::core::Result<T>;
 
@@ -92,7 +97,7 @@ pub fn run() {
                     }
                 });
             }
-            Ask::Icon { .. } | Ask::Thumb { .. } | Ask::Facts { .. } => {
+            Ask::Icon { .. } | Ask::Thumb { .. } | Ask::Facts { .. } | Ask::Details { .. } => {
                 let mut q = queue.list.lock().unwrap();
                 q.push_back((id, ask));
                 let waiting = q.len();
@@ -200,6 +205,10 @@ fn paint(q: &Queue, out: &Out) {
         let (id, ask) = next;
         if let Ask::Facts { path } = &ask {
             out.say(id, &Tell::Facts(facts(path)));
+            continue;
+        }
+        if let Ask::Details { paths, want } = &ask {
+            out.say(id, &Tell::Details(paths.iter().map(|p| details(p, want)).collect()));
             continue;
         }
         // One broken file must not cost the others their pictures.
@@ -351,6 +360,54 @@ fn facts(path: &Path) -> Vec<(String, String)> {
     out
 }
 
+/// Details for new names, as plain as possible. A date is local time: "20240503101112".
+fn details(path: &Path, want: &[Detail]) -> Vec<String> {
+    use std::os::windows::fs::MetadataExt;
+    const PHOTO: u128 = 0x14b81da1_0135_4d31_96d9_6cbfc9671a99;
+    const IMAGE: u128 = 0x6444048f_4c8b_11d1_8b70_080036b11a03;
+    const VIDEO: u128 = 0x64440491_4c8b_11d1_8b70_080036b11a03;
+    const MUSIC: u128 = 0x56a3372e_ce9c_11d2_9f0e_006097c686f6;
+    const ABOUT: u128 = 0xf29f85e0_4ff9_1068_ab91_08002b27b3d9;
+    const SOUND: u128 = 0x64440490_4c8b_11d1_8b70_080036b11a03;
+    const ENCODED: PROPERTYKEY = key(0x2e4b640d_5019_46d8_8881_55414cc5caa0, 100);
+    // Reading a file that is only in the cloud would download it.
+    let far = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & CLOUD_ONLY != 0);
+    let flags = if far { GPS_FASTPROPERTIESONLY } else { GPS_DEFAULT };
+    unsafe {
+        let Ok(store) = SHGetPropertyStoreFromParsingName::<_, _, IPropertyStore>(&HSTRING::from(path.as_os_str()), None, flags) else { return vec![String::new(); want.len()] };
+        let number = |k: PROPERTYKEY| store.GetValue(&k).ok().and_then(|v| PropVariantToUInt64(&v).ok()).filter(|&n| n > 0);
+        let text = |k: PROPERTYKEY| {
+            let v = store.GetValue(&k).ok()?;
+            let s = PropVariantToStringAlloc(&v).ok()?;
+            let t = s.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(s.0 as *const _));
+            Some(t.replace("; ", ", ").trim().to_string()).filter(|t| !t.is_empty())
+        };
+        let moment = |k: PROPERTYKEY| {
+            let v = store.GetValue(&k).ok()?;
+            let f = PropVariantToFileTime(&v, PSTF_UTC).ok()?;
+            let t = fmt::local((f.dwHighDateTime as i64) << 32 | f.dwLowDateTime as i64)?;
+            Some(format!("{:04}{:02}{:02}{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond))
+        };
+        let one = |d: &Detail| match d {
+            Detail::Taken => moment(key(PHOTO, 36867)).or_else(|| moment(ENCODED)),
+            Detail::Camera => text(key(PHOTO, 272)),
+            Detail::Width => number(key(IMAGE, 3)).or_else(|| number(key(VIDEO, 3))).map(|n| n.to_string()),
+            Detail::Height => number(key(IMAGE, 4)).or_else(|| number(key(VIDEO, 4))).map(|n| n.to_string()),
+            Detail::Title => text(key(ABOUT, 2)),
+            Detail::Author => text(key(ABOUT, 4)),
+            Detail::Artist => text(key(MUSIC, 2)),
+            Detail::Album => text(key(MUSIC, 4)),
+            Detail::Track => number(key(MUSIC, 7)).map(|n| n.to_string()),
+            Detail::Length => number(key(SOUND, 3)).map(|n| {
+                let s = n / 10_000_000;
+                if s < 3600 { format!("{}.{:02}", s / 60, s % 60) } else { format!("{}.{:02}.{:02}", s / 3600, s / 60 % 60, s % 60) }
+            }),
+        };
+        want.iter().map(|d| one(d).unwrap_or_default()).collect()
+    }
+}
+
 /// Requests that open something.
 fn act(ask: Ask) -> Tell {
     let done = |r: Res<()>, path: PathBuf| {
@@ -417,7 +474,7 @@ fn act(ask: Ask) -> Tell {
 /// Where Windows keeps programs, menus and settings. A home of its own, as tests have, keeps its
 /// hands off all of them.
 fn places() -> Result<integrate::Places, String> {
-    let Some(home) = std::env::var_os("SIFT_HOME").map(PathBuf::from) else { return integrate::Places::real() };
+    let Some(home) = crate::config::Config::home() else { return integrate::Places::real() };
     Ok(integrate::Places {
         programs: home.join("Programs"),
         start_menu: home.join("Start menu"),

@@ -321,6 +321,8 @@ config! {
     workspaces: Vec<Workspace> = Vec::new(),
     scripts: Vec<Script> = Vec::new(),
     commands: Vec<String> = Vec::new(),
+    /// How files were renamed lately, the newest first.
+    renames: Vec<rename::Recipe> = Vec::new(),
     /// How often each folder is opened, for ranking suggestions. Never leaves this PC.
     visits: BTreeMap<String, u32> = BTreeMap::new(),
     /// The same for programs that were started from the search.
@@ -365,17 +367,26 @@ fn lenient<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Option<T> {
 }
 
 impl Config {
-    /// `%APPDATA%\Sift`, or the folder in `SIFT_HOME` for tests and portable use.
+    /// A folder that takes the place of the usual ones: the one in `SIFT_HOME`, for trying things
+    /// out and for portable use. Tests always have one of their own, so none of them can touch
+    /// anybody's settings, whatever it does.
+    pub fn home() -> Option<PathBuf> {
+        if cfg!(test) {
+            return Some(std::env::temp_dir().join(format!("sift-tests-{}", std::process::id())));
+        }
+        std::env::var_os("SIFT_HOME").map(PathBuf::from)
+    }
+    /// `%APPDATA%\Sift`, unless there is a home of its own.
     pub fn dir() -> PathBuf {
-        if let Some(d) = std::env::var_os("SIFT_HOME") {
-            return d.into();
+        if let Some(d) = Self::home() {
+            return d;
         }
         std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Sift")
     }
     /// For what is large and can be made again, and so shouldn't follow anyone to another PC.
     pub fn local_dir() -> PathBuf {
-        if let Some(d) = std::env::var_os("SIFT_HOME") {
-            return d.into();
+        if let Some(d) = Self::home() {
+            return d;
         }
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Sift")
     }
@@ -410,6 +421,7 @@ impl Config {
     /// Pulls numbers back into a usable range.
     fn sane(mut self) -> Self {
         self.commands.truncate(12);
+        self.renames.truncate(crate::app::renaming::RECENT);
         let fix = |v: &mut f32, lo: f32, hi: f32, or: f32| *v = if v.is_finite() { v.clamp(lo, hi) } else { or };
         fix(&mut self.zoom, 0.75, 2.0, 1.0);
         fix(&mut self.corner, 0.0, 16.0, 10.0);
@@ -537,6 +549,15 @@ mod tests {
         assert_eq!(read(r#"{"home": ["pins", "drives"]}"#).home, ["pins", "todo", "drives"]);
         assert!(read(r#"{"home": []}"#).home.is_empty(), "somebody wants it empty");
         assert_eq!(read(r#"{"version": 1, "home": ["pins", "drives"]}"#).home, ["pins", "drives"], "hidden on purpose");
+    }
+
+    /// A test once saved over the settings of the person at this PC.
+    #[test]
+    fn tests_stay_away_from_real_settings() {
+        let temp = std::env::temp_dir();
+        for d in [Config::dir(), Config::local_dir(), Config::file()] {
+            assert!(d.starts_with(&temp), "{}", d.display());
+        }
     }
 
     #[test]
