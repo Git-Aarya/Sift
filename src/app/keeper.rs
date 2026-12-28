@@ -130,6 +130,7 @@ fn settled(p: &Path, e: &Entry) -> bool {
 /// What the rules want to put away right now.
 #[derive(Default)]
 struct Look {
+    rules: Vec<tidy::Rule>,
     pairs: Pairs,
     made: Vec<PathBuf>,
     marks: HashMap<PathBuf, (u64, Ticks)>,
@@ -140,8 +141,9 @@ struct Look {
 
 fn look_over(dir: &Path, rules: Vec<tidy::Rule>, leave: &HashSet<(String, u64, Ticks)>, failed: &HashSet<(String, Ticks)>) -> Look {
     let Ok(seen) = look(dir) else { return Look { gone: true, ..Default::default() } };
-    let plan = work_out(dir, &seen.files, &How::by(rules), &HashSet::new());
-    let mut out = Look::default();
+    let how = How::by(rules);
+    let plan = work_out(dir, &seen.files, &how, &HashSet::new());
+    let mut out = Look { rules: how.rules, ..Default::default() };
     for s in plan.groups.iter().flat_map(|g| &g.steps) {
         let (e, from) = (&seen.entries[s.file], dir.join(&seen.files[s.file].name));
         let key = path_key(&from);
@@ -238,7 +240,10 @@ impl App {
             (f.due, f.wait) = (now + if f.watch.is_some() { EVERY } else { OFTEN }, 2.0);
         }
         // Rules can have changed in the meantime, or somebody is just looking at them.
-        let still_on = self.cfg.tidy.iter().any(|t| t.auto && path_key(&t.path) == path_key(&dir)) && self.tidying.is_none();
+        let still_on = self.cfg.tidy.iter().any(|t| t.auto && t.rules == l.rules && path_key(&t.path) == path_key(&dir)) && self.tidying.is_none();
+        if !still_on && !l.gone {
+            f.due = now + 0.6;
+        }
         if !l.pairs.is_empty() && still_on {
             f.busy = true;
             self.start_putting_away(dir, l);
@@ -360,6 +365,21 @@ mod tests {
     }
 
     // One test for all of it, as only one keeper can work at a time.
+    #[test]
+    fn stale_rules() {
+        let mut s = Stage::new("stale-rules", &["a.jpg"]);
+        age(&s.1.join("a.jpg"), 100);
+        let mut rule = tidy::examples().into_iter().find(|r| r.name == "Images").unwrap();
+        rule.on = true;
+        let old = look_over(&s.1, vec![rule.clone()], &Default::default(), &Default::default());
+        assert_eq!(old.pairs.len(), 1);
+        rule.to = "New".into();
+        s.0.cfg.tidy.push(Tidied { path: s.1.clone(), rules: vec![rule], auto: true });
+        s.0.keeper.folders.push(Folder { dir: s.1.clone(), watch: None, asked: true, busy: true, due: 0.0, wait: 2.0 });
+        s.0.looked_over(s.1.clone(), old);
+        assert!(s.0.jobs.is_empty());
+    }
+
     #[test]
     fn folders_keep_themselves_tidy() {
         let mut s = Stage::new("keeper", &["a.jpg", "b.jpg", "letter.txt"]);
