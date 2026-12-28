@@ -10,7 +10,7 @@ use fileops::Progress;
 
 use super::Outcome;
 use crate::sys::list::{self, CLOUD_ONLY};
-use crate::sys::office;
+use crate::sys::{office, wide};
 
 /// Larger files are nearly always data and not something people wrote.
 const MOST_BYTES: u64 = 64 << 20;
@@ -114,7 +114,7 @@ impl Needle {
             return self.look(convert::words(p, MOST_TEXT, &|| false)?.as_bytes());
         }
         buf.clear();
-        let mut f = File::open(p).ok()?;
+        let mut f = File::open(wide::literal(p)).ok()?;
         if office::is_zipped(&ext) {
             f.read_to_end(buf).ok()?;
             return self.look(office::zipped(buf, MOST_TEXT)?.as_bytes());
@@ -196,14 +196,17 @@ mod tests {
         std::fs::write(d.join("z.dat"), b"\0needle").unwrap();
         std::fs::write(d.join("old.BAK"), "\r\n needle").unwrap();
         std::fs::write(d.join("app.dll"), "needle").unwrap();
+        let dot = d.join("trailing.");
+        std::fs::write(wide::literal(&dot), "found needle here").unwrap();
         let hits = Mutex::new(Vec::new());
         let r = run(&[d.clone()], "", "needle", 100, &AtomicBool::new(false), &|_, _| {}, &|p, l, _| hits.lock().unwrap().push((p.file_name().unwrap().to_string_lossy().into_owned(), l)));
         let mut hits = hits.into_inner().unwrap();
         hits.sort();
-        assert_eq!(hits, [("old.BAK".to_string(), 2), ("x.txt".to_string(), 1), ("y.md".to_string(), 1)]);
-        assert_eq!(r.files, 4);
+        assert_eq!(hits, [("old.BAK".to_string(), 2), ("trailing.".to_string(), 1), ("x.txt".to_string(), 1), ("y.md".to_string(), 1)]);
+        assert_eq!(r.files, 5);
         hits.clear();
         run(&[d.clone()], "ext:md", "needle", 100, &AtomicBool::new(false), &|_, _| {}, &|_, _, _| ());
+        let _ = std::fs::remove_file(wide::literal(&dot));
         std::fs::remove_dir_all(d).unwrap();
     }
 }
