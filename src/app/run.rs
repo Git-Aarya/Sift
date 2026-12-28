@@ -230,7 +230,9 @@ impl App {
             Cmd::Integrate => self.go(Place::Settings(7)),
             Cmd::CopyWindow => self.picture_of_window(),
             Cmd::Quit => self.acts.push(Act::Close),
-            Cmd::Search | Cmd::BulkRename | Cmd::Shelve | Cmd::Tidy | Cmd::CopyTo | Cmd::MoveTo | Cmd::QuickLook | Cmd::TogglePreview => {
+            Cmd::Search => self.open_palette(),
+            Cmd::CopyTo | Cmd::MoveTo => self.send_to(c == Cmd::MoveTo),
+            Cmd::BulkRename | Cmd::Shelve | Cmd::Tidy | Cmd::QuickLook | Cmd::TogglePreview => {
                 self.toast(c.icon(), format!("\u{201c}{}\u{201d} isn't ready yet", c.title().trim_end_matches('\u{2026}')));
             }
         }
