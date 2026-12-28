@@ -79,7 +79,15 @@ fn with_breaks(text: &str) -> String {
     let plain = |i: usize| lines.get(i).is_some_and(|l| l.block == note::Block::Text);
     let mut out = String::with_capacity(text.len() + 16);
     for (i, l) in text.lines().enumerate() {
-        out.push_str(l);
+        // "[ ] Call them" is a to-do too, without the dash that Markdown wants.
+        let start = l.len() - l.trim_start().len();
+        if matches!(lines.get(i).map(|l| &l.block), Some(note::Block::Todo(_))) && l[start..].starts_with('[') {
+            out.push_str(&l[..start]);
+            out.push_str("- ");
+            out.push_str(&l[start..]);
+        } else {
+            out.push_str(l);
+        }
         if plain(i) && plain(i + 1) {
             out.push_str("  ");
         }
@@ -454,6 +462,7 @@ mod tests {
         assert_eq!(with_breaks("# Head\ntext\n- item\nmore"), "# Head\ntext\n- item\nmore\n");
         let code = "```\na\nb\n```";
         assert_eq!(with_breaks(code).trim_end(), code, "code is left alone");
+        assert_eq!(with_breaks("[ ] one\n  [x] two\n[link](x)\n- [ ] three"), "- [ ] one\n  - [x] two\n[link](x)\n- [ ] three\n");
         // Ticks go by line, so there must be as many as before.
         let text = "a\nb\n\n- [ ] c";
         assert_eq!(with_breaks(text).lines().count(), text.lines().count());
