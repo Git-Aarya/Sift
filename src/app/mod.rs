@@ -19,6 +19,7 @@ pub mod remote;
 pub mod run;
 pub mod search;
 pub mod side;
+pub mod thumbs;
 pub mod tools;
 pub mod undo;
 pub mod work;
@@ -138,6 +139,7 @@ pub enum Act {
 pub struct App {
     pub ui: Ui,
     pub icons: Icons,
+    pub thumbs: thumbs::Thumbs,
     pub cfg: Config,
     /// When to write the settings file, a moment after the last change.
     pub save_at: Option<f64>,
@@ -230,6 +232,7 @@ impl App {
         let mut app = Self {
             ui,
             icons: Icons::default(),
+            thumbs: Default::default(),
             keys: Keymap::new(&cfg.keys),
             cfg,
             save_at: None,
@@ -487,11 +490,13 @@ impl App {
         // Hovering can change what is drawn, so go around again when it did.
         for _ in 0..3 {
             self.ui.begin(w, h, scale * self.cfg.zoom, now);
+            self.thumbs.begin();
             self.draw();
             if !self.ui.end() {
                 break;
             }
         }
+        self.fetch_thumbs();
     }
 
     fn draw(&mut self) {
@@ -566,6 +571,7 @@ impl App {
     pub fn trim(&mut self) {
         self.ui.c.trim();
         self.icons.clear();
+        self.thumbs.trim();
         self.seen.clear();
     }
 }
