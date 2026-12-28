@@ -1,0 +1,153 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+# One feature list for every crate, so the large `windows` crate is only compiled once.
+[workspace.dependencies]
+memchr = "2.8.4"
+serde = { version = "1.0.230", features = ["derive"] }
+# Tables keep the order of their columns.
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+schannel = "0.1.31"
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+windows-core = "0.62.2"
+windows-future = "0.3.2"
+connect = { path = "crates/connect" }
+archive = { path = "crates/archive" }
+convert = { path = "crates/convert" }
+gfx = { path = "crates/gfx" }
+fileops = { path = "crates/fileops" }
+index = { path = "crates/index" }
+share = { path = "crates/share" }
+syntax = { path = "crates/syntax" }
+
+[workspace.dependencies.windows]
+version = "0.62.2"
+features = [
+    "Data_Pdf",
+    "Foundation",
+    "Foundation_Collections",
+    "Graphics_Imaging",
+    "Media_Core",
+    "Media_Editing",
+    "Media_MediaProperties",
+    "Media_Playback",
+    "Media_Transcoding",
+    "Storage",
+    "Storage_FileProperties",
+    "Storage_Streams",
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WNet",
+    "Win32_Networking_WinHttp",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_IndexServer",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_RestartManager",
+    "Win32_System_Search",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Pdf",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[package]
+name = "sift"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "A small, fast file explorer for Windows"
+
+[dependencies]
+archive.workspace = true
+connect.workspace = true
+convert.workspace = true
+fileops.workspace = true
+flate2.workspace = true
+gfx.workspace = true
+index.workspace = true
+memchr.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+share.workspace = true
+syntax.workspace = true
+windows.workspace = true
+
+# Quick local builds: optimised enough to feel right, incremental so rebuilds are short.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+# Almost all of it is inlined into the caller, so optimising the crate itself only costs time.
+[profile.dev.package.windows]
+opt-level = 0
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Split up and lightly optimised, for the same reason as in dev builds.
+[profile.release.package.windows]
+opt-level = 1
+codegen-units = 16
