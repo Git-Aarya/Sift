@@ -11,6 +11,9 @@ macro_rules! commands {
         impl Cmd {
             pub const ALL: &'static [Cmd] = &[$(Cmd::$id,)*];
 
+            pub fn by_id(id: &str) -> Option<Cmd> {
+                Self::ALL.iter().copied().find(|c| c.id() == id)
+            }
             pub fn id(self) -> &'static str {
                 match self { $(Cmd::$id => stringify!($id),)* }
             }
@@ -183,6 +186,24 @@ const NAMES: &[(&str, u16)] = &[
     ("Slash", 0xbf),
     ("Backtick", 0xc0),
     ("Backslash", 0xdc),
+    ("Semicolon", 0xba),
+    ("Quote", 0xde),
+    ("OpenBracket", 0xdb),
+    ("CloseBracket", 0xdd),
+    ("Num0", 0x60),
+    ("Num1", 0x61),
+    ("Num2", 0x62),
+    ("Num3", 0x63),
+    ("Num4", 0x64),
+    ("Num5", 0x65),
+    ("Num6", 0x66),
+    ("Num7", 0x67),
+    ("Num8", 0x68),
+    ("Num9", 0x69),
+    ("NumTimes", 0x6a),
+    ("NumMinus", 0x6d),
+    ("NumPoint", 0x6e),
+    ("NumDivide", 0x6f),
 ];
 
 impl Key {
@@ -232,7 +253,7 @@ impl Key {
     /// As shown in menus: symbols in place of words where they are clearer.
     pub fn label(self) -> String {
         let mut s = self.text();
-        for (a, b) in [("Backslash", "\\"), ("Backtick", "`"), ("Comma", ","), ("Period", "."), ("Equals", "="), ("Minus", "-"), ("Slash", "/"), ("Delete", "Del"), ("PageUp", "PgUp"), ("PageDown", "PgDn")] {
+        for (a, b) in [("Backslash", "\\"), ("Backtick", "`"), ("Comma", ","), ("Period", "."), ("Equals", "="), ("Minus", "-"), ("Slash", "/"), ("Delete", "Del"), ("PageUp", "PgUp"), ("PageDown", "PgDn"), ("Semicolon", ";"), ("Quote", "'"), ("OpenBracket", "["), ("CloseBracket", "]")] {
             s = s.replace(a, b);
         }
         s
