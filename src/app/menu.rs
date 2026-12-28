@@ -587,6 +587,11 @@ impl App {
                     out.push(self.item(if self.is_pinned(&p.path(first)) { Cmd::Unpin } else { Cmd::Pin }));
                 }
             }
+            let (synced, kept) = self.synced_choice();
+            if !synced.is_empty() {
+                out.push(self.item(Cmd::KeepHere).on(kept).line());
+                out.push(self.item(Cmd::FreeUp));
+            }
             out.push(Item::sub("More", glyph::MORE, self.more_items()).line());
             out.push(self.item(Cmd::WindowsMenu));
         }

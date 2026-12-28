@@ -153,6 +153,8 @@ impl App {
             Cmd::SplitPdf => self.split_pdf(),
             Cmd::MapDrive => self.map_drive(None),
             Cmd::RotateLeft | Cmd::RotateRight => self.rotate(c == Cmd::RotateLeft),
+            Cmd::KeepHere => self.keep_synced(true),
+            Cmd::FreeUp => self.keep_synced(false),
             Cmd::Wallpaper => self.wallpaper(),
 
             Cmd::SelectAll => self.here_mut().pick_all(),

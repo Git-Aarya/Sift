@@ -1448,6 +1448,8 @@ pub fn needs_files(c: Cmd) -> bool {
             | ToGif
             | RotateLeft
             | RotateRight
+            | KeepHere
+            | FreeUp
             | Wallpaper
             | TagMenu
             | FolderColor

@@ -20,6 +20,7 @@ use crate::helper::{Ask, Outcome};
 use crate::sys::drives::Known;
 use crate::sys::fmt;
 use crate::sys::kind::{self, Kind};
+use crate::sys::list::{Entry, CLOUD_ONLY, PINNED, UNPINNED};
 use crate::sys::locks::{self, User};
 use crate::ui::theme::TAGS;
 use crate::ui::{glyph, Button};
@@ -413,6 +414,42 @@ impl App {
         });
     }
 
+    /// Selected files that a sync program looks after, and whether all of them always stay here.
+    pub fn synced_choice(&self) -> (Vec<PathBuf>, bool) {
+        let p = self.here();
+        if !p.on_disk() || self.world.synced.is_empty() {
+            return Default::default();
+        }
+        let marked = |e: &Entry| e.attrs & (PINNED | UNPINNED | CLOUD_ONLY) != 0;
+        let ours = |c: usize| self.world.synced.iter().any(|s| (s.partly || marked(p.entry(c))) && p.path(c).starts_with(&s.path) && p.path(c) != s.path);
+        let all: Vec<usize> = p.chosen().into_iter().filter(|&c| !p.entry(c).link && ours(c)).collect();
+        let kept = !all.is_empty() && all.iter().all(|&c| p.entry(c).attrs & PINNED != 0);
+        (all.into_iter().map(|c| p.path(c)).collect(), kept)
+    }
+
+    /// Keeps files of OneDrive and the like on this PC for good, or only in the cloud.
+    pub fn keep_synced(&mut self, here: bool) {
+        let (files, kept) = self.synced_choice();
+        if files.is_empty() {
+            return self.toast(glyph::CLOUD, "Select files in OneDrive or another synced folder first");
+        }
+        let dirs: Vec<PathBuf> = files.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
+        let (names, wish) = (things(&files), if here && kept { None } else { Some(here) });
+        let title = if here { format!("Keeping {names} on this PC") } else { format!("Freeing up space from {names}") };
+        let said = match wish {
+            Some(true) => format!("Always on this PC: {names}"),
+            Some(false) => format!("Only in the cloud until opened: {names}"),
+            None => format!("Up to the sync program again: {names}"),
+        };
+        self.start(title, glyph::CLOUD, Ask::Keep { files, here: wish }, move |app, o| {
+            app.say_failures("That didn\u{2019}t work for some files", &o);
+            if o.files > 0 {
+                app.toast(glyph::CLOUD, said);
+            }
+            app.touch(&dirs);
+        });
+    }
+
     pub fn wallpaper(&mut self) {
         let Some(p) = self.chosen_on_disk().into_iter().next() else { return };
         self.shell(Ask::Wallpaper(p), |app, o| {
@@ -667,11 +704,33 @@ impl Place {
 
 #[cfg(test)]
 mod tests {
+    use super::super::stage::Stage;
     use super::*;
+    use crate::cmd::Cmd;
+    use crate::sys::drives::Synced;
 
     #[test]
     fn endings_are_counted_once() {
         let f = |s: &str| PathBuf::from(s);
         assert_eq!(ends(&[f("a.JPG"), f("b.jpg"), f("c.png"), f("d")]), ["", "jpg", "png"]);
+    }
+
+    #[test]
+    fn only_synced_files_can_leave() {
+        let mut s = Stage::new("synced", &["OneDrive\\a.txt", "b.txt"]);
+        let offered = |s: &Stage| s.0.file_items().iter().any(|i| i.label == "Free up space");
+        s.settle();
+        s.0.world.synced = vec![Synced { name: "OneDrive".into(), path: s.1.join("OneDrive"), partly: true }];
+        s.0.here_mut().pick_all();
+        // The folder of the sync program itself stays as it is.
+        assert!(!offered(&s) && s.0.synced_choice().0.is_empty());
+        s.0.go(Place::Folder(s.1.join("OneDrive")));
+        s.settle();
+        s.0.here_mut().pick_all();
+        assert!(offered(&s));
+        // It only looks like one. Windows knows better and says so.
+        s.0.run(Cmd::FreeUp);
+        s.settle();
+        assert!(s.0.toasts.iter().any(|t| t.text().contains("No sync program")), "{:?}", s.0.toasts.iter().map(|t| t.text().to_string()).collect::<Vec<_>>());
     }
 }

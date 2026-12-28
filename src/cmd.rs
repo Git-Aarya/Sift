@@ -92,6 +92,8 @@ commands! {
     SelectSame, "Select same type", g::SELECT_ALL, "", "extension similar";
     Properties, "Properties", g::INFO, "Alt+Enter", "details info attributes";
     WhoUses, "What's using this?", g::LOCK, "", "locked in use process unlock handle";
+    KeepHere, "Always keep on this PC", g::PIN, "", "onedrive offline cloud download pin available";
+    FreeUp, "Free up space", g::CLOUD, "", "onedrive online only cloud remove download";
     Hash, "Checksums", g::HASH, "", "sha256 md5 verify hash";
     Compare, "Compare\u{2026}", g::SPLIT, "Ctrl+Shift+D", "diff differences two files folders side by side";
     Scripts, "Run a script\u{2026}", g::PLAY, "Ctrl+Shift+R", "powershell python batch custom command program automate";
