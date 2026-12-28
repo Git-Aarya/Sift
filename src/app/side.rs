@@ -206,7 +206,30 @@ pub fn draw_mark(ui: &mut Ui, r: Rect) {
     }
 }
 
+/// Whether two rows stand for the same thing, also when it was moved or has another name now.
+fn same(a: &Row, b: &Row) -> bool {
+    a.section == b.section && match (&a.what, &b.what) {
+        (What::Head { .. }, What::Head { .. }) => true,
+        (What::Go(p), What::Go(q)) => p == q,
+        (What::Do(c), What::Do(d)) => c == d,
+        (What::Workspace(_), What::Workspace(_)) => a.title == b.title,
+        _ => false,
+    }
+}
+
 impl App {
+    /// Makes the rows again if something changed. The keyboard stays on its row, also when a
+    /// drive appears above it.
+    pub fn refresh_side(&mut self) {
+        if !std::mem::take(&mut self.side.stale) { return }
+        let rows = make(&self.cfg, self.names());
+        if let Some(old) = self.side.rows.get(self.side.at) {
+            let at = rows.iter().position(|r| same(r, old) && r.title == old.title).or_else(|| rows.iter().position(|r| same(r, old)));
+            self.side.at = at.unwrap_or(self.side.at);
+        }
+        self.side.rows = rows;
+    }
+
     /// Gives the keyboard to the sidebar.
     pub fn focus_side(&mut self) {
         if !self.cfg.sidebar {
@@ -214,6 +237,7 @@ impl App {
             self.changed();
         }
         self.leave_fields();
+        self.refresh_side();
         let here = &self.here().place;
         // On the open place, or where the keyboard was the last time.
         if let Some(at) = self.side.rows.iter().position(|r| r.place() == Some(here)) {
@@ -258,7 +282,7 @@ impl App {
             if let Some(to) = if down { (at + 1..n).find(near) } else { (0..at).rev().find(near) } {
                 let gap = rows[to].own.unwrap_or(from) + down as usize;
                 self.move_in_side(section, from, gap);
-                self.side.at = to;
+                self.refresh_side();
             }
             self.side.see = true;
             return true;
@@ -377,9 +401,7 @@ impl App {
     }
 
     pub fn draw_side(&mut self, mut r: Rect) {
-        if std::mem::take(&mut self.side.stale) {
-            self.side.rows = make(&self.cfg, Names { cfg: &self.cfg, world: &self.world });
-        }
+        self.refresh_side();
         let right = self.cfg.sidebar_right;
         if right {
             // The gap to the files is on the other side.
@@ -597,6 +619,17 @@ mod tests {
             s.0.accept_dialog();
             s.frame();
         };
+        // What appears further up doesn't take the keyboard elsewhere.
+        go(&mut s, "b@x");
+        s.0.cfg.pins.insert(0, Pin { path: s.1.join("Zero"), name: String::new() });
+        s.0.changed();
+        s.frame();
+        assert_eq!(s.0.side.rows[s.0.side.at].title, "b@x");
+        s.0.cfg.pins.remove(0);
+        s.0.changed();
+        s.frame();
+        assert_eq!(s.0.side.rows[s.0.side.at].title, "b@x");
+
         name(&mut s, "One", "First");
         name(&mut s, "c@x", "Work");
         name(&mut s, "Old", "New");

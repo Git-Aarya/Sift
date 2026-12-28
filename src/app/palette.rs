@@ -780,9 +780,7 @@ impl App {
 
     /// Commands and places that match, the best group first.
     fn nearby(&mut self) -> Vec<Row> {
-        if std::mem::take(&mut self.side.stale) {
-            self.side.rows = super::side::make(&self.cfg, self.names());
-        }
+        self.refresh_side();
         let Some(p) = &self.palette else { return Vec::new() };
         let text = p.field.text.trim().to_lowercase();
         let commands = p.only == Only::Commands || text.starts_with('>');
