@@ -1,0 +1,10 @@
+[package]
+name = "archive"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Opening, extracting and creating archives for Sift"
+
+[dependencies]
+flate2.workspace = true
+windows.workspace = true
