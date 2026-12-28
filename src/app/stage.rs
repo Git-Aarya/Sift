@@ -46,7 +46,8 @@ impl Stage {
     }
     /// Lets everything that is going on come to an end.
     pub fn settle(&mut self) {
-        let mut quiet = 0;
+        // A busy computer can take a while, but some jobs only go on when they get an answer.
+        let (mut quiet, mut more) = (0, 400);
         while quiet < 12 {
             self.frame();
             match self.0.work.wait(Duration::from_millis(10)) {
@@ -54,6 +55,7 @@ impl Stage {
                     then(&mut self.0);
                     quiet = 0;
                 }
+                None if more > 0 && (self.0.work.is_busy() || !self.0.jobs.is_empty() && self.0.dialogs.is_empty()) => more -= 1,
                 None => quiet += 1,
             }
         }

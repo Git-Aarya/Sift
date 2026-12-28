@@ -101,6 +101,12 @@ impl Work {
     pub fn next(&self) -> Option<Then> {
         self.rx.try_recv().ok()
     }
+    /// Whether the pool is still working on something.
+    #[cfg(test)]
+    pub fn is_busy(&self) -> bool {
+        let s = self.pool.state.lock().unwrap();
+        !s.queue.is_empty() || s.threads > s.idle
+    }
     /// Waits for something to finish. Only for running without a window.
     pub fn wait(&self, most: Duration) -> Option<Then> {
         self.rx.recv_timeout(most).ok()
