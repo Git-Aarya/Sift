@@ -56,7 +56,8 @@ pub fn columns(p: &Pane, cfg: &Config, width: f32) -> Vec<Col> {
     let width_of = |c: Column| cfg.widths.get(c.title()).copied().unwrap_or(c.width());
     let mut cols = wanted(p, cfg);
     let room = width - 12.0;
-    let least = (width * 0.38).clamp(120.0, 260.0);
+    // The boxes to tick take their place away from the names.
+    let least = (width * 0.38).clamp(150.0, 260.0) + if cfg.checkboxes { 24.0 } else { 0.0 };
     const DROP: [Column; 10] = [Column::Git, Column::Ext, Column::Created, Column::Type, Column::Tags, Column::Note, Column::From, Column::Folder, Column::Modified, Column::Size];
     for d in DROP {
         if room - cols.iter().map(|&c| width_of(c)).sum::<f32>() >= least {
