@@ -184,18 +184,14 @@ impl App {
             ui.focus_ring(id, half.inset(5., 5.), 6.);
             ui.wash(id, half, 0.);
             let mut title = b.cut_top(if parent.as_os_str().is_empty() && c.meta.is_none() { b.h } else { 23. });
-            ui.c.icon(
-                if matches!(c.content, Content::Binary(_)) {
-                    glyph::PREVIEW
-                } else if c.meta.is_some() {
-                    glyph::CODE
-                } else {
-                    glyph::FOLDER
-                },
-                title.cut_left(22.),
-                15.,
-                if c.meta.is_some() { ui.t.link } else { ui.t.folder },
-            );
+            let art = title.cut_left(24.);
+            let art = Rect::new(art.x, art.y, 18., art.h);
+            if c.meta.is_some() {
+                let ext = path.extension().map(|x| x.as_encoded_bytes()).unwrap_or_default();
+                self.icons.file(ui, art, 18., kind::of(ext), ext, 1.);
+            } else {
+                self.icons.folder(ui, art, 18., ui.t.folder, None, 1.);
+            }
             ui.c.text(&name(path), title, ui.f.strong, Align::Left, ui.t.text);
             let folder = parent.to_string_lossy();
             ui.c.text_keep_end(&folder, folder.rfind('\\').map_or(0, |a| folder.len() - a), b.cut_top(19.), ui.f.small, ui.t.text2);
