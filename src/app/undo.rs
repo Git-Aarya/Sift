@@ -220,7 +220,7 @@ impl App {
     /// Looks at the files first.
     fn revert(&mut self, p: Past, redo: bool) {
         if matches!(p.change, Change::Gone(_)) {
-            return self.revert_now(p.what, p.change, p.made, redo);
+            return self.revert_now(p, redo);
         }
         self.work.run(
             move || {
@@ -242,7 +242,14 @@ impl App {
         if left.len() == 0 {
             return;
         }
-        let Some((first, inside)) = s.changed.first() else { return self.revert_now(p.what, left, p.made, redo) };
+        let Some((first, inside)) = s.changed.first() else {
+            let mut p = p;
+            if !s.strange.is_empty() {
+                p.change = left;
+                p.marks = p.marks.into_iter().enumerate().filter(|(i, _)| !s.strange.contains(i)).map(|(_, m)| m).collect();
+            }
+            return self.revert_now(p, redo);
+        };
         let place = files.get(*first).cloned().unwrap_or_default();
         let name = if *inside == place { format!("\u{201c}{}\u{201d}", name_of(&place)) } else { format!("\u{201c}{}\u{201d} in \u{201c}{}\u{201d}", name_of(inside), name_of(&place)) };
         let text = match s.changed.len() {
@@ -254,17 +261,18 @@ impl App {
             app.f_note(&text);
             app.f_gap(4.0);
         });
-        let what = p.what.clone();
+        let subset = Past { what: p.what.clone(), change: left, made: Vec::new(), marks: Vec::new(), ..p };
         if others.len() > 0 {
-            let what = what.clone();
-            d = d.other("Only the others", move |app| app.revert_now(what.clone(), others.clone(), Vec::new(), redo));
+            let others = Past { change: others, what: subset.what.clone(), made: Vec::new(), marks: Vec::new(), ..subset };
+            d = d.other("Only the others", move |app| app.revert_now(others.clone(), redo));
         }
         // Nothing has happened yet, so it is still there to be undone.
         d = d.dismissed(move |app| app.put_back(p.clone(), redo));
-        self.queue_dialog(d.ok("Move to the Recycle Bin", move |app| app.revert_now(what.clone(), left.clone(), Vec::new(), redo)));
+        self.queue_dialog(d.ok("Move to the Recycle Bin", move |app| app.revert_now(subset.clone(), redo)));
     }
 
-    fn revert_now(&mut self, what: String, change: Change, made: Vec<PathBuf>, redo: bool) {
+    fn revert_now(&mut self, p: Past, redo: bool) {
+        let Past { what, change, made, .. } = p;
         let say = if redo { "Doing it again" } else { "Undoing" };
         match change {
             Change::New(paths) => {
@@ -303,8 +311,8 @@ impl App {
                     (Some(back), _) => app.reverted(what, Change::Renamed(back), made, redo),
                     (_, Some((e, pairs))) => {
                         // It can be tried again, for example when the program that has a file open is closed.
-                        let past = app.past(what, Change::Renamed(pairs.into_iter().map(|(a, b)| (b, a)).collect()));
-                        app.put_back(past, redo);
+                        let change = Change::Renamed(pairs.into_iter().map(|(a, b)| (b, a)).collect());
+                        app.put_back(Past { what, change, made, ..p }, redo);
                         app.warn(format!("The names stay as they are. {e}"));
                     }
                     _ => {}
@@ -317,29 +325,28 @@ impl App {
     pub fn follow(&mut self, pairs: &[(PathBuf, PathBuf)]) {
         let moves: Vec<(String, String)> = pairs.iter().map(|(a, b)| (path_key(a), path_key(b))).filter(|(a, b)| a != b).collect();
         let mut any = false;
-        for (from, to) in &moves {
-            // Everything inside a folder moves along with it.
-            let new = |k: &str| match k.strip_prefix(from.as_str()) {
+        self.notes.renamed();
+        // Each of them goes one step only, as names may have traded places.
+        let new = |k: &str| {
+            moves.iter().find_map(|(from, to)| match k.strip_prefix(from.as_str()) {
                 Some("") => Some(to.clone()),
                 Some(rest) if rest.starts_with('\\') => Some(format!("{to}{rest}")),
                 _ => None,
-            };
-            let c = &mut self.cfg;
-            any |= rekey(&mut c.tags, &new) | rekey(&mut c.folder_colors, &new) | rekey(&mut c.views, &new) | rekey(&mut c.notes, &new);
-        }
-        for (from, to) in pairs {
-            for pin in &mut self.cfg.pins {
-                if let Some(rest) = within(&pin.path, from) {
-                    pin.path = if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) };
-                    any = true;
-                }
-            }
-        }
+            })
+        };
+        let c = &mut self.cfg;
+        any |= rekey(&mut c.tags, &new) | rekey(&mut c.folder_colors, &new) | rekey(&mut c.views, &new) | rekey(&mut c.notes, &new);
         let new = |p: &Path| {
             let (from, to) = pairs.iter().find(|(from, _)| within(p, from).is_some())?;
             let rest = within(p, from)?;
             Some(if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) })
         };
+        for pin in &mut self.cfg.pins {
+            if let Some(path) = new(&pin.path) {
+                pin.path = path;
+                any = true;
+            }
+        }
         any |= self.shelf_follows(&new);
         if any {
             self.changed();
@@ -374,17 +381,51 @@ fn within(p: &Path, base: &Path) -> Option<PathBuf> {
 fn rekey<V>(map: &mut std::collections::BTreeMap<String, V>, new: &dyn Fn(&str) -> Option<String>) -> bool {
     let hits: Vec<(String, String)> = map.keys().filter_map(|k| new(k).map(|n| (k.clone(), n))).collect();
     let any = !hits.is_empty();
-    for (old, k) in hits {
-        if let Some(v) = map.remove(&old) {
-            map.insert(k, v);
-        }
-    }
+    let moved: Vec<_> = hits.into_iter().filter_map(|(old, k)| map.remove(&old).map(|v| (k, v))).collect();
+    map.extend(moved);
     any
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swapped_notes() {
+        let mut s = super::super::stage::Stage::new("swap-notes", &["a/x", "b/x"]);
+        let (a, b) = (s.1.join("a"), s.1.join("b"));
+        s.0.set_note(&a.join("x"), "first");
+        s.0.set_note(&b.join("x"), "second");
+        s.0.cfg.pins.push(crate::config::Pin { path: a.join("x"), name: String::new() });
+        let pairs = vec![(a.clone(), b.clone()), (b.clone(), a.clone())];
+        fileops::rename_all(&pairs).unwrap();
+        s.0.did("swapping", Change::Renamed(pairs));
+        assert_eq!(s.0.note_of(&a.join("x")), Some("second"));
+        assert_eq!(s.0.note_of(&b.join("x")), Some("first"));
+        assert_eq!(s.0.cfg.pins.last().unwrap().path, b.join("x"));
+        s.0.undo();
+        s.until(|app| !app.redo.is_empty());
+        assert_eq!(s.0.note_of(&a.join("x")), Some("first"));
+        assert_eq!(s.0.note_of(&b.join("x")), Some("second"));
+    }
+
+    #[test]
+    fn failed_rename_undo() {
+        let mut s = super::super::stage::Stage::new("undo-blocked", &["old"]);
+        let (a, b) = (s.1.join("old"), s.1.join("new"));
+        s.0.set_note(&a, "original");
+        std::fs::rename(&a, &b).unwrap();
+        s.0.did("rename", Change::Renamed(vec![(a.clone(), b.clone())]));
+        s.settle();
+        let marks = s.0.undo[0].marks.clone();
+        std::fs::write(&a, "someone else").unwrap();
+        s.0.set_note(&a, "other");
+        s.0.undo();
+        s.until(|app| !app.undo.is_empty());
+        assert_eq!(s.0.note_of(&a), Some("other"));
+        assert_eq!(s.0.note_of(&b), Some("original"));
+        assert_eq!(s.0.undo[0].marks, marks);
+    }
 
     #[test]
     fn files_are_looked_at_before_undoing() {
