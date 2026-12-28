@@ -220,6 +220,29 @@ pub struct Script {
     pub ask: bool,
 }
 
+/// A folder that is tidied up by rules of its own.
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tidied {
+    pub path: PathBuf,
+    /// The first one that fits a file decides.
+    pub rules: Vec<tidy::Rule>,
+    /// They work by themselves, for as long as Sift runs.
+    pub auto: bool,
+}
+
+/// A file that such rules put somewhere else by themselves.
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PutAway {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    /// What it was like. When the same file is back in its old place, it stays there.
+    pub size: u64,
+    pub modified: i64,
+    pub at: i64,
+}
+
 macro_rules! config {
     ($($(#[$doc:meta])* $name:ident: $ty:ty = $default:expr,)*) => {
         #[derive(Clone, PartialEq, Debug, Serialize)]
@@ -323,6 +346,11 @@ config! {
     commands: Vec<String> = Vec::new(),
     /// How files were renamed lately, the newest first.
     renames: Vec<rename::Recipe> = Vec::new(),
+    /// Folders with rules for tidying them up, and how any other one was sorted last.
+    tidy: Vec<Tidied> = Vec::new(),
+    tidy_by: String = "{kind}".into(),
+    /// What the rules put away by themselves, the newest first.
+    put_away: Vec<PutAway> = Vec::new(),
     /// How often each folder is opened, for ranking suggestions. Never leaves this PC.
     visits: BTreeMap<String, u32> = BTreeMap::new(),
     /// The same for programs that were started from the search.
@@ -422,6 +450,7 @@ impl Config {
     fn sane(mut self) -> Self {
         self.commands.truncate(12);
         self.renames.truncate(crate::app::renaming::RECENT);
+        self.put_away.truncate(crate::app::keeper::KEPT);
         let fix = |v: &mut f32, lo: f32, hi: f32, or: f32| *v = if v.is_finite() { v.clamp(lo, hi) } else { or };
         fix(&mut self.zoom, 0.75, 2.0, 1.0);
         fix(&mut self.corner, 0.0, 16.0, 10.0);
