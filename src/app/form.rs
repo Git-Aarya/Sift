@@ -111,7 +111,7 @@ impl Form {
         self.card_at = 0;
     }
     /// The name of the next control.
-    fn next(&self) -> u16 {
+    pub fn next(&self) -> u16 {
         self.base + self.acts.len() as u16
     }
     /// Sets aside the next `h` pixels.

@@ -291,7 +291,7 @@ impl App {
 
     fn export_settings(&mut self, dir: &Path) {
         // Where someone has been and who they are stays here.
-        let c = Config { scripts: Vec::new(), commands: Vec::new(), recent: Vec::new(), sent: Vec::new(), visits: Default::default(), launches: Default::default(), accounts: Vec::new(), tabs: Vec::new(), window: Default::default(), ..self.cfg.clone() };
+        let c = Config { scripts: Vec::new(), commands: Vec::new(), renames: Vec::new(), recent: Vec::new(), sent: Vec::new(), visits: Default::default(), launches: Default::default(), accounts: Vec::new(), tabs: Vec::new(), window: Default::default(), ..self.cfg.clone() };
         let to = fileops::free_name(&dir.join("Sift settings.json"));
         match c.save(&to) {
             Ok(()) => {
@@ -312,6 +312,7 @@ impl App {
         let new = Config {
             scripts: old.scripts.clone(),
             commands: old.commands.clone(),
+            renames: old.renames.clone(),
             recent: old.recent.clone(),
             sent: old.sent.clone(),
             visits: old.visits.clone(),
@@ -611,6 +612,7 @@ fn kept(old: &Config, new: Config) -> Config {
         workspaces: old.workspaces,
         scripts: old.scripts,
         commands: old.commands,
+        renames: old.renames,
         visits: old.visits,
         launches: old.launches,
         recent: old.recent,

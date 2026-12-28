@@ -555,10 +555,7 @@ impl App {
         }
         if disk {
             out.push(Item::sub("Copy as", glyph::LINK, self.copy_as_items()));
-            out.push(self.item(Cmd::Rename).line());
-            if !one {
-                out.push(self.item(Cmd::BulkRename));
-            }
+            out.push(self.item(if one { Cmd::Rename } else { Cmd::BulkRename }).line());
             out.push(self.item(Cmd::Duplicate));
         }
         if disk || p.caps.delete {
@@ -838,8 +835,8 @@ impl App {
             if matches!(p.place, Place::Archive { .. }) {
                 v.push(Cmd::Extract);
             }
-            if p.caps.rename && chosen.len() == 1 {
-                v.push(Cmd::Rename);
+            if p.caps.rename {
+                v.push(if chosen.len() > 1 { Cmd::BulkRename } else { Cmd::Rename });
             }
             if p.caps.delete {
                 v.push(Cmd::Delete);

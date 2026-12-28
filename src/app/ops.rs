@@ -17,6 +17,9 @@ use crate::sys::kind::Kind;
 use crate::sys::{list, reg};
 use crate::ui::glyph;
 
+/// Files with what they are called now and what they will be called.
+pub type Pairs = Vec<(PathBuf, PathBuf)>;
+
 /// Text files larger than this aren't put on the clipboard whole.
 const MOST_TEXT: u64 = 8 << 20;
 
@@ -489,20 +492,59 @@ impl App {
                     if let Some(id) = pane {
                         app.reload(id);
                     }
-                    if e == fileops::Error::Denied {
-                        app.as_admin("Windows didn't let you change this name.", Classic::Rename, pairs);
-                    } else {
-                        let busy = e == fileops::Error::InUse;
-                        let paths: Vec<PathBuf> = pairs.into_iter().map(|p| p.0).collect();
-                        if busy {
-                            app.toast_with(glyph::LOCK, e.to_string(), "What is it?", move |app| app.who_uses(paths.clone()));
-                        } else {
-                            app.warn(e.to_string());
-                        }
-                    }
+                    app.rename_failed(e, pairs);
                 }
             },
         );
+    }
+
+    /// Renames files in parts, each of them all at once, and then says which parts are done and what
+    /// went wrong. When it takes a while, a card shows how far it is. Stopping it takes back the
+    /// part that it was in.
+    pub fn rename_job(&mut self, title: String, parts: Vec<Pairs>, then: impl FnOnce(&mut App, Vec<Pairs>, Option<(fileops::Error, Pairs)>) + Send + 'static) {
+        let cancel = connect::Cancel::new();
+        let id = self.own_job(title, glyph::RENAME, cancel.clone());
+        self.work.slow(move |tx| {
+            let total: usize = parts.iter().map(Vec::len).sum();
+            let (mut done, mut count, mut wrong) = (Vec::new(), 0, None);
+            let mut told = std::time::Instant::now();
+            for part in parts {
+                let r = fileops::rename_all_with(&part, &mut |n, of| {
+                    if told.elapsed().as_millis() > 60 {
+                        told = std::time::Instant::now();
+                        let p = fileops::Progress { files: (count + part.len() * n / of.max(1)) as u64, total_files: total as u64, ..Default::default() };
+                        tx.send(move |app| app.job_progress(id, p, String::new()));
+                    }
+                    !cancel.is_cancelled()
+                });
+                if let Err((_, e)) = r {
+                    wrong = Some((e, part));
+                    break;
+                }
+                count += part.len();
+                done.push(part);
+            }
+            tx.send(move |app| {
+                app.end_job(id);
+                then(app, done, wrong);
+            });
+        });
+    }
+
+    /// Says why files kept their names, and what can be done about it.
+    pub fn rename_failed(&mut self, e: fileops::Error, pairs: Vec<(PathBuf, PathBuf)>) {
+        match e {
+            fileops::Error::Denied => {
+                let text = if pairs.len() == 1 { "Windows didn\u{2019}t let you change this name." } else { "Windows didn\u{2019}t let you change these names." };
+                self.as_admin(text, Classic::Rename, pairs);
+            }
+            fileops::Error::Stopped => self.toast(glyph::RENAME, "Stopped. The old names are back"),
+            fileops::Error::InUse => {
+                let paths: Vec<PathBuf> = pairs.into_iter().map(|p| p.0).collect();
+                self.toast_with(glyph::LOCK, e.to_string(), "What is it?", move |app| app.who_uses(paths.clone()));
+            }
+            e => self.warn(e.to_string()),
+        }
     }
 
     // Opening

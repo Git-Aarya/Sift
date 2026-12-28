@@ -31,6 +31,7 @@ pub mod place;
 pub mod remote;
 mod repo;
 pub mod run;
+pub mod renaming;
 mod scripts;
 pub mod search;
 pub mod settings;
@@ -252,6 +253,8 @@ pub struct App {
     pub redo: Vec<Past>,
     pub notes: notes::Notes,
     pub shelf: shelf::Shelf,
+    /// The dialog for many new names, while it is open.
+    pub renaming: Option<Box<renaming::Batch>>,
     /// Open connections to accounts, and what their folders looked like.
     clouds: FxMap<String, Arc<dyn Provider>>,
     seen: Vec<(String, Vec<Item>, Caps)>,
@@ -353,6 +356,7 @@ impl App {
             undo: Vec::new(),
             notes: Default::default(),
             shelf: Default::default(),
+            renaming: None,
             redo: Vec::new(),
             clouds: FxMap::default(),
             seen: Vec::new(),
@@ -566,7 +570,8 @@ impl App {
 
     pub fn save(&mut self) {
         self.save_at = None;
-        if self.gone {
+        // Without a window, the settings are only a stand-in.
+        if self.gone || self.headless && std::env::var_os("SIFT_HOME").is_none() {
             return;
         }
         self.remember_tabs();

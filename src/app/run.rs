@@ -243,7 +243,7 @@ impl App {
                 self.cfg.preview = !self.cfg.preview;
                 self.changed();
             }
-            Cmd::BulkRename => self.not_ready(c),
+            Cmd::BulkRename => self.bulk_rename(),
             Cmd::Compare => self.compare_selection(),
             Cmd::Note => self.note_here(),
             Cmd::QuickShare => self.quick_share(false),

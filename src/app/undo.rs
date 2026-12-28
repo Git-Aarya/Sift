@@ -48,7 +48,7 @@ impl Change {
         }
     }
     /// Folders in which something came or went.
-    fn dirs(&self) -> Vec<PathBuf> {
+    pub fn dirs(&self) -> Vec<PathBuf> {
         let all: Vec<&PathBuf> = match self {
             Change::New(v) => v.iter().collect(),
             Change::Gone(v) => v.iter().map(|b| &b.original).collect(),
@@ -271,13 +271,16 @@ impl App {
             }
             Change::Renamed(pairs) => {
                 let back: Vec<(PathBuf, PathBuf)> = pairs.into_iter().map(|(a, b)| (b, a)).collect();
-                self.work.run(
-                    move || fileops::rename_all(&back).map(|_| back).map_err(|e| e.1.to_string()),
-                    move |app, r| match r {
-                        Ok(back) => app.reverted(what, Change::Renamed(back), redo),
-                        Err(e) => app.warn(format!("Couldn't undo the new names. {e}")),
-                    },
-                );
+                self.rename_job(say.into(), vec![back], move |app, mut done, wrong| match (done.pop(), wrong) {
+                    (Some(back), _) => app.reverted(what, Change::Renamed(back), redo),
+                    (_, Some((e, pairs))) => {
+                        // It can be tried again, for example when the program that has a file open is closed.
+                        let past = app.past(what, Change::Renamed(pairs.into_iter().map(|(a, b)| (b, a)).collect()));
+                        app.put_back(past, redo);
+                        app.warn(format!("The names stay as they are. {e}"));
+                    }
+                    _ => {}
+                });
             }
         }
     }

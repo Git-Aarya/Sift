@@ -156,7 +156,7 @@ impl App {
     }
 
     /// Something in an account changed: forget what it looked like and read it again.
-    fn account_changed(&mut self, account: &str) {
+    pub fn account_changed(&mut self, account: &str) {
         let start = format!("{account}|");
         self.seen.retain(|s| !s.0.starts_with(&start));
         let now = self.ui.now;
@@ -168,7 +168,7 @@ impl App {
     }
 
     /// Does something in an account on another thread.
-    fn on_account<T: Send + 'static>(&mut self, account: &str, job: impl FnOnce(&dyn Provider) -> connect::Result<T> + Send + 'static, then: impl FnOnce(&mut App, connect::Result<T>) + Send + 'static) {
+    pub fn on_account<T: Send + 'static>(&mut self, account: &str, job: impl FnOnce(&dyn Provider) -> connect::Result<T> + Send + 'static, then: impl FnOnce(&mut App, connect::Result<T>) + Send + 'static) {
         let source = self.source(account);
         self.work.slow(move |tx| {
             let r = source.open(&tx).and_then(|p| job(&*p));
