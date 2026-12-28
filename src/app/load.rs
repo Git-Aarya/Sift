@@ -873,6 +873,17 @@ mod tests {
     }
 
     #[test]
+    fn replacement_file_does_not_inherit_folder_rename() {
+        let mut s = Stage::new("folder-replaced", &["work/inside"]);
+        s.0.here_mut().pick_only(0);
+        s.0.start_rename();
+        assert!(s.0.rename.is_some());
+        let got = again(&s, &["work"], false);
+        s.0.loaded(Run::current(s.0.here()), got);
+        assert!(s.0.rename.is_none());
+        assert!(s.0.here().chosen().is_empty());
+    }
+    #[test]
     fn reload_tracks_rename() {
         let mut s = Stage::new("rename-reorder", &["b"]);
         let got = again(&s, &["a", "b"], false);

@@ -441,6 +441,7 @@ impl Pane {
     /// Identifies a row across two readings of the same place.
     pub(super) fn key_of(&self, i: usize) -> Vec<u8> {
         let mut k = self.list.name_bytes(i).to_vec();
+        k.push(self.list.entries[i].is_dir() as u8);
         if self.list.dirs.len() > 1 || !matches!(self.place, Place::Folder(_)) && !self.list.dirs.is_empty() {
             k.push(0);
             k.extend_from_slice(self.list.dirs[self.list.entries[i].dir as usize].as_os_str().as_encoded_bytes());
@@ -458,7 +459,12 @@ impl Pane {
             return false;
         }
         let want = std::mem::take(&mut self.want);
-        let mut found: Vec<usize> = want.iter().filter_map(|n| self.list.find(n)).collect();
+        let mut found: Vec<usize> = want.iter().filter_map(|n| {
+            if matches!(self.place, Place::Archive { .. }) {
+                return (0..self.list.len()).find(|&i| self.list.name_bytes(i) == n.as_encoded_bytes());
+            }
+            self.list.find(n)
+        }).collect();
         if found.is_empty() {
             self.want = want;
             return false;
@@ -632,6 +638,14 @@ mod tests {
         Loaded { list, ..Default::default() }
     }
 
+    #[test]
+    fn archive_selection_respects_case() {
+        let cfg = Config::default();
+        let mut p = Pane::new(1, Place::Archive { file: "test.zip".into(), inner: String::new() }, &cfg);
+        p.want = vec!["readme".into()];
+        p.show(listing(&["README", "readme"]), &cfg, false);
+        assert!(p.picked.get(1) && !p.picked.get(0));
+    }
     #[test]
     fn search_identity_includes_parent() {
         let cfg = Config::default();
