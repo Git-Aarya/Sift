@@ -41,7 +41,7 @@ impl App {
         self.touch(&dirs);
         self.want_paths(&made);
         if let (Some(first), false) = (made.first().cloned(), dirs.iter().any(|d| self.is_open(d))) {
-            self.toast_with(glyph::CHECK, format!("Created {}", things(&made)), "Show", move |app| app.reveal(&first));
+            self.toast_with(glyph::CHECK, format!("{} {}", if what.starts_with("restor") { "Restored" } else { "Created" }, things(&made)), "Show", move |app| app.reveal(&first));
         }
         self.did(what, Change::New(made.clone()));
         made

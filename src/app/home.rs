@@ -131,7 +131,8 @@ impl App {
         let hello = match fmt::local(now).map_or(12, |l| l.wHour) {
             5..=11 => "Good morning",
             12..=17 => "Good afternoon",
-            _ => "Good evening",
+            18..=23 => "Good evening",
+            _ => "Hello",
         };
         let mut r = self.form.take(56.0);
         let edit = r.cut_right(34.0);

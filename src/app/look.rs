@@ -359,7 +359,7 @@ impl App {
             return hash_of(&(1u8, dir, p.list.name_bytes(i), id, e.modified, e.known_size().filter(|_| !e.is_dir()), e.attrs));
         }
         if p.picked.count > 1 {
-            return hash_of(&(2u8, p.id, p.list.len(), p.picked.iter().fold(0u64, |h, i| h.rotate_left(7) ^ (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))));
+            return hash_of(&(2u8, p.id, p.list.len(), p.picked.iter().fold(0u64, |h, i| (h.rotate_left(7) ^ i as u64 ^ p.list.entries.get(i).and_then(|e| e.known_size()).unwrap_or(0).rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15))));
         }
         hash_of(&(3u8, p.id, p.place.to_text(), p.list.len(), p.list.entries.iter().all(|e| e.known_size().is_some())))
     }
