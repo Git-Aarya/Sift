@@ -200,7 +200,7 @@ fn merge(base: Option<&Value>, mine: Option<&Value>, theirs: Option<&Value>, raw
 impl Store {
     /// For settings that didn't come from the file.
     pub fn new(path: PathBuf, cfg: &Config) -> Self {
-        Self { path, base: serde_json::to_vec(cfg).unwrap_or_default(), last: 0 }
+        Self { path, base: serde_json::to_vec(&value(cfg)).unwrap_or_default(), last: 0 }
     }
 
     /// Reads the settings. The text is something their owner should know about them.
