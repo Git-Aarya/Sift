@@ -761,6 +761,7 @@ impl App {
             return;
         }
         let Some(Place::Folder(dir)) = trail.get(i as usize).cloned() else { return };
+        let place = self.tabs[self.tab].panes[side as usize].place.clone();
         let next = trail.get(i as usize + 1).and_then(|p| p.folder().map(|f| f.to_path_buf()));
         let (hidden, system) = (self.cfg.show_hidden, self.cfg.show_system);
         self.work.run(
@@ -773,6 +774,10 @@ impl App {
                 order.into_iter().map(|i| i as usize).filter(|&i| l.entries[i].is_dir()).take(300).map(|i| (l.name(i).into_owned(), l.path(i))).collect::<Vec<_>>()
             },
             move |app, dirs| {
+                if app.menu.is_some() || app.palette.is_some() || !app.dialogs.is_empty()
+                    || app.tabs[app.tab].panes.get(side as usize).is_none_or(|p| p.id != id || p.place != place) {
+                    return;
+                }
                 let mut items: Vec<Item> = dirs.into_iter().map(|(n, p)| (Some(&p) == next.as_ref(), n, p)).map(|(on, n, p)| Item::new(n, glyph::FOLDER, move |app| app.go_in(id, Place::Folder(p.clone()))).on(on)).collect();
                 if items.is_empty() {
                     items.push(Item::plain("No folders in here", |_| {}).off(true));
@@ -871,6 +876,18 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_crumb_menu() {
+        let mut s = super::super::stage::Stage::new("crumb-switch", &["child/a"]);
+        let i = (s.0.here().place.trail().len() - 1) as u8;
+        let owner = Wid::CrumbNext(0, i);
+        s.0.ui.hit(owner, Rect::new(10.0, 10.0, 20.0, 20.0));
+        s.0.open_crumbs(0, i, owner);
+        s.0.add_tab(vec![Place::Folder(s.1.clone())], true);
+        s.settle();
+        assert!(s.0.menu.is_none());
+    }
 
     #[test]
     fn paths_for_other_programs() {
