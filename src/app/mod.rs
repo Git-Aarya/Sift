@@ -5,6 +5,7 @@ pub mod accounts;
 pub mod arrange;
 pub mod chrome;
 pub mod columns;
+pub mod copies;
 pub mod desktop;
 pub mod dialog;
 pub mod doc;
@@ -247,6 +248,10 @@ pub struct App {
     /// What to do after a download, and files that were opened from inside something.
     after: FxMap<u32, remote::Then>,
     opened: FxMap<String, Vec<PathBuf>>,
+    /// Copies that somebody worked on and was told about, and whether there was a word about ones
+    /// from earlier.
+    told_copies: FxSet<PathBuf>,
+    told_kept: bool,
     pub index: search::Indexer,
     pub home: home::Home,
     /// What the preview shows.
@@ -338,6 +343,8 @@ impl App {
             passwords: FxMap::default(),
             after: FxMap::default(),
             opened: FxMap::default(),
+            told_copies: FxSet::default(),
+            told_kept: false,
             index,
             home: Default::default(),
             look: Default::default(),
@@ -498,7 +505,7 @@ impl App {
         if self.index.next.is_some_and(|t| t <= now) {
             self.index.next = None;
             self.update_index();
-            self.work.run(|| remote::clean_up(false), |_, ()| {});
+            self.tidy_copies();
         }
         self.drag_tick();
         self.drop_columns();
@@ -663,6 +670,7 @@ impl App {
         if on {
             // Switches may have been thrown in Windows' own settings meanwhile.
             self.desktop.fresh = false;
+            self.check_copies();
         } else {
             self.menu = None;
             self.letters = None;

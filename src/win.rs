@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::input::{Mods, Mouse};
 use crate::app::place::Place;
-use crate::app::{remote, Act, App};
+use crate::app::{copies, Act, App};
 use crate::cmd::{Cmd, Key};
 use crate::config::Config;
 use crate::sys::data::{self, Data};
@@ -224,7 +224,7 @@ pub fn run(s: Start) {
             w.appear();
         }
         w.pump();
-        remote::clean_up(true);
+        copies::clean_up(true);
         let stay = !w.leaving.get() && w.app.try_borrow().is_ok_and(|a| a.cfg.background);
         WIN.with(|c| c.borrow_mut().take());
         drop(w);

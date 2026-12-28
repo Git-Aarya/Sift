@@ -10,6 +10,7 @@ use connect::{Account, Cancel, Caps, Item, Provider, SecretStore, Service};
 use fileops::Progress;
 use gfx::FxMap;
 
+use super::copies::{open_dir, seal};
 use super::dialog::Dialog;
 use super::jobs::{name_of, things};
 use super::load::size_or_unknown;
@@ -138,11 +139,6 @@ impl Source {
 /// Where sign-ins are kept, encrypted for this Windows user.
 pub fn secrets() -> SecretStore {
     SecretStore::new(Config::dir().join("accounts"))
-}
-
-/// Where files go that were opened from inside something. Each window has a folder of its own.
-pub fn open_dir() -> PathBuf {
-    std::env::temp_dir().join("Sift").join("open").join(std::process::id().to_string())
 }
 
 impl App {
@@ -282,13 +278,9 @@ impl App {
         if let Err(e) = std::fs::create_dir_all(&dir) {
             return self.warn(fileops::Error::from(e).to_string());
         }
+        let into = dir.clone();
         let then: Then = Rc::new(move |app, made| {
-            for p in &made {
-                if let Ok(mut m) = std::fs::metadata(p).map(|m| m.permissions()) {
-                    m.set_readonly(true);
-                    let _ = std::fs::set_permissions(p, m);
-                }
-            }
+            seal(&into);
             app.opened.insert(key.clone(), made.clone());
             app.open_paths(made);
         });
@@ -516,19 +508,44 @@ impl Trip {
     /// Returns the name it got.
     fn up(&mut self, p: &dyn Provider, path: &Path, folder: &str) -> Option<String> {
         let name = name_of(path);
-        let r = if path.is_dir() {
+        let mut miss = |text: String| self.failed.push(Failure { path: path.into(), text, denied: false });
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) => {
+                miss(fileops::Error::from(e).to_string());
+                return None;
+            }
+        };
+        // It can lead anywhere, also back to where it is.
+        if meta.file_type().is_symlink() {
+            miss("This leads to another place, so it was left out.".into());
+            return None;
+        }
+        let r = if meta.is_dir() {
+            // Better no folder than an empty one that looks as if everything was there.
+            let inside = match std::fs::read_dir(path) {
+                Ok(d) => d,
+                Err(e) => {
+                    miss(fileops::Error::from(e).to_string());
+                    return None;
+                }
+            };
             p.make_dir(folder, &name, &self.cancel.clone()).map(|made| {
-                for e in std::fs::read_dir(path).into_iter().flatten().flatten() {
+                for e in inside {
                     if self.cancel.is_cancelled() {
                         break;
                     }
-                    self.up(p, &e.path(), &made.id);
+                    match e {
+                        Ok(e) => {
+                            self.up(p, &e.path(), &made.id);
+                        }
+                        Err(e) => self.failed.push(Failure { path: path.into(), text: fileops::Error::from(e).to_string(), denied: false }),
+                    }
                 }
                 made
             })
         } else {
-            let size = std::fs::metadata(path).map(|m| m.len()).ok();
-            self.run(&name, size, |c, step| p.upload(folder, path, c, step))
+            self.run(&name, Some(meta.len()), |c, step| p.upload(folder, path, c, step))
         };
         match r {
             Ok(i) => Some(i.name),
@@ -542,6 +559,7 @@ impl Trip {
 
 fn measure(p: &Path, bytes: &mut u64, files: &mut u64) {
     match std::fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => {}
         Ok(m) if m.is_dir() => std::fs::read_dir(p).into_iter().flatten().flatten().for_each(|e| measure(&e.path(), bytes, files)),
         Ok(m) => {
             *bytes += m.len();
@@ -549,33 +567,6 @@ fn measure(p: &Path, bytes: &mut u64, files: &mut u64) {
         }
         Err(_) => {}
     }
-}
-
-/// Removes files that were opened from inside something, by this window or by ones that are gone.
-/// Whatever is still open in a program stays until the next time.
-pub fn clean_up(own: bool) {
-    let Some(all) = open_dir().parent().map(Path::to_path_buf) else { return };
-    for e in std::fs::read_dir(all).into_iter().flatten().flatten() {
-        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-        if pid == std::process::id() && own || pid != std::process::id() && !crate::sys::locks::is_running(pid) {
-            remove(&e.path());
-        }
-    }
-}
-
-/// Removes something with everything in it, also what is marked as read-only.
-pub fn remove(p: &Path) {
-    let Ok(m) = std::fs::symlink_metadata(p) else { return };
-    if m.is_dir() {
-        std::fs::read_dir(p).into_iter().flatten().flatten().for_each(|e| remove(&e.path()));
-        let _ = std::fs::remove_dir(p);
-        return;
-    }
-    let mut may = m.permissions();
-    #[allow(clippy::permissions_set_readonly_false)]
-    may.set_readonly(false);
-    let _ = std::fs::set_permissions(p, may);
-    let _ = std::fs::remove_file(p);
 }
 
 #[cfg(test)]
@@ -597,18 +588,5 @@ mod tests {
         assert_eq!(names("a"), ["b 5", "y.txt 7"]);
         assert_eq!(names("a/b"), ["x.txt 5"]);
         assert_eq!(rows(&all, Path::new("C:\\z.zip"), "a/b").path(0), PathBuf::from("C:\\z.zip\\a\\b\\x.txt"));
-    }
-
-    #[test]
-    fn read_only_copies_can_be_removed() {
-        let dir = std::env::temp_dir().join(format!("remove-test-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("x")).unwrap();
-        let f = dir.join("x").join("a.txt");
-        std::fs::write(&f, "a").unwrap();
-        let mut may = std::fs::metadata(&f).unwrap().permissions();
-        may.set_readonly(true);
-        std::fs::set_permissions(&f, may).unwrap();
-        remove(&dir);
-        assert!(!dir.exists());
     }
 }

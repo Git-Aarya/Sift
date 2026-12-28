@@ -536,6 +536,11 @@ impl App {
         self.send(Inner::of(self.here()), files, moving);
     }
 
+    /// The same for files that don't have to be on screen.
+    pub fn move_files(&mut self, files: Vec<PathBuf>) {
+        self.send(None, files, true);
+    }
+
     fn send(&mut self, inner: Option<Inner>, files: Vec<PathBuf>, moving: bool) {
         let ch = if moving { glyph::MOVE } else { glyph::COPY };
         let verb = if moving { "Move" } else { "Copy" };

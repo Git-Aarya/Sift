@@ -14,6 +14,7 @@ use gfx::{hash_of, Bitmap, Rect};
 use super::doc::Doc;
 use super::pane::State;
 use super::place::Place;
+use super::copies;
 use super::remote::{self, Inner};
 use super::source::{unpack, Source};
 use super::table::Grid;
@@ -182,7 +183,7 @@ impl Drop for Held {
         super::work::spawn("held", move || {
             // Something may still be reading it.
             for _ in 0..20 {
-                remote::remove(&dir);
+                copies::remove(&dir);
                 if !dir.exists() {
                     return;
                 }
@@ -547,7 +548,7 @@ impl App {
 
     /// Gets a copy of something that isn't on this PC, for as long as it is looked at.
     fn look_fetch(&mut self, run: u32, inner: Inner) {
-        let dir = remote::open_dir().join(format!("look-{run}"));
+        let dir = copies::open_dir().join(format!("look-{run}"));
         let made = std::fs::create_dir_all(&dir);
         let Some(v) = self.look.view(run) else { return };
         if let Err(e) = made {
