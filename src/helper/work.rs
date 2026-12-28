@@ -215,7 +215,7 @@ fn job(l: &Live, ask: Ask) -> Outcome {
         Ask::AddToZip { archive, folder, from } => {
             let ctl = archive::Control { cancel: &l.stop, progress: &|a, b, n| l.report(bytes(a, b), n) };
             match archive::add_to_zip(&archive, &folder, &from, archive::Conflict::KeepBoth, &ctl) {
-                Ok(new) => Outcome { done: new.paths.into_iter().map(|p| (archive.clone(), p.into())).collect(), skipped: new.links as u64, ..Default::default() },
+                Ok(new) => Outcome { done: new.paths.into_iter().map(|p| (archive.clone(), p.into())).collect(), skipped: new.links as u64, failed: half_packed(new.changed), ..Default::default() },
                 Err(e) => archive_error(archive, e),
             }
         }
@@ -355,6 +355,12 @@ fn convert_error(path: PathBuf, e: convert::Error) -> Outcome {
     }
 }
 
+/// Files that are in an archive, but maybe not the way they are now.
+fn half_packed(files: Vec<PathBuf>) -> Vec<Failure> {
+    const TEXT: &str = "This changed while it was being packed. What is in the archive may not be complete.";
+    files.into_iter().map(|path| Failure { path, text: TEXT.into(), denied: false }).collect()
+}
+
 /// The format a name ends in, and the name without it.
 pub fn format_of(name: &str) -> (archive::Format, &str) {
     let low = name.to_ascii_lowercase();
@@ -373,7 +379,14 @@ fn compress(l: &Live, from: Vec<PathBuf>, to: PathBuf, level: u8, password: Opti
     let dest = (1..10_000).map(named).find(|p| std::fs::symlink_metadata(p).is_err()).unwrap_or(to);
     let ctl = archive::Control { cancel: &l.stop, progress: &|a, b, n| l.report(bytes(a, b), n) };
     match archive::create(&dest, &from, format, level, password.as_deref().filter(|p| !p.is_empty()), &ctl) {
-        Ok(links) => Outcome { bytes: std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0), done: vec![(from.first().cloned().unwrap_or_default(), dest)], files: 1, skipped: links as u64, ..Default::default() },
+        Ok(new) => Outcome {
+            bytes: std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0),
+            done: vec![(from.first().cloned().unwrap_or_default(), dest)],
+            files: 1,
+            skipped: new.links as u64,
+            failed: half_packed(new.changed),
+            ..Default::default()
+        },
         Err(e) => archive_error(dest, e),
     }
 }
@@ -432,7 +445,8 @@ fn convert_all(l: &Live, from: Vec<PathBuf>, ext: &str, to: Option<PathBuf>, opt
         match convert::convert(&f, ext, &dir, &options, &tools, &ctl) {
             Ok(made) => {
                 o.files += 1;
-                o.done.extend(made.into_iter().map(|m| (f.clone(), m)));
+                o.skipped += made.links as u64;
+                o.done.extend(made.files.into_iter().map(|m| (f.clone(), m)));
             }
             Err(convert::Error::Cancelled) => o.stopped = true,
             Err(e) => o.failed.push(Failure { path: f, text: e.to_string(), denied: false }),
