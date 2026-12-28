@@ -60,7 +60,7 @@ impl App {
         }
         match self.focus {
             Focus::Rename => self.finish_rename(true),
-            Focus::Path | Focus::Filter | Focus::Form | Focus::Palette => self.focus = Focus::Files,
+            Focus::Path | Focus::Filter | Focus::Form | Focus::Palette | Focus::Side => self.focus = Focus::Files,
             Focus::Files => {}
         }
     }
@@ -241,7 +241,7 @@ impl App {
             return Some(self.ui.focus).filter(|f| matches!(f, Wid::Field(_)));
         }
         match self.focus {
-            Focus::Files | Focus::Form | Focus::Palette => None,
+            Focus::Files | Focus::Form | Focus::Palette | Focus::Side => None,
             Focus::Filter => Some(Wid::SearchBox),
             Focus::Path => Some(Wid::PathField),
             Focus::Rename => Some(Wid::RenameField),
@@ -249,6 +249,7 @@ impl App {
     }
 
     pub fn mouse_down(&mut self, b: Mouse, x: f32, y: f32, clicks: u8, m: Mods) {
+        self.letters = None;
         self.ui.mouse = Some((x, y));
         self.ui.show_focus = false;
         let mut id = self.ui.at(x, y);
@@ -569,7 +570,7 @@ impl App {
         }
     }
 
-    fn click(&mut self, id: Wid, m: Mods) {
+    pub fn click(&mut self, id: Wid, m: Mods) {
         match id {
             Wid::Do(c) => self.run_from(c, id),
             Wid::Overflow => {
@@ -684,6 +685,7 @@ impl App {
 
     /// `dy` is in wheel notches, positive for down. Touchpads send small fractions of one.
     pub fn wheel(&mut self, x: f32, y: f32, dy: f32, m: Mods) {
+        self.letters = None;
         self.ui.mouse = Some((x, y));
         if self.menu.is_some() {
             return self.menu_wheel(dy * 60.0);
@@ -728,6 +730,9 @@ impl App {
 
     /// Returns whether the key was used.
     pub fn key(&mut self, k: Key) -> bool {
+        if self.letters.is_some() && self.letters_key(k) {
+            return true;
+        }
         if self.menu.is_some() {
             self.menu_key(k);
             return true;
@@ -751,6 +756,14 @@ impl App {
         if k == Key::new(0x20) && self.focus == Focus::Files && self.jumping() {
             return false;
         }
+        if self.dialogs.is_empty() && !k.ctrl && !k.alt && k.code == 0x09 && (matches!(self.focus, Focus::Files | Focus::Filter) && !self.here().place.is_page() || self.focus == Focus::Side) {
+            self.next_focus(k.shift);
+            return true;
+        }
+        let side = self.focus == Focus::Side && self.dialogs.is_empty();
+        if side && self.side_key(k) {
+            return true;
+        }
         let files = self.for_files(k);
         self.on_rows |= files;
         if let Some(id) = self.typing_in().filter(|_| !files) {
@@ -761,7 +774,7 @@ impl App {
         if !self.dialogs.is_empty() {
             return self.record(k) || self.dialog_key(k);
         }
-        if (self.focus == Focus::Form || self.here().place.is_page()) && self.form_key(k) {
+        if !side && (self.focus == Focus::Form || self.here().place.is_page()) && self.form_key(k) {
             return true;
         }
         if k.code == 0x1b {
@@ -770,6 +783,10 @@ impl App {
         if let Some(c) = self.keys.find(k) {
             // Plain keys belong to the text while something is being typed.
             if files || self.typing_in().is_none() || k.ctrl || k.alt || (0x70..=0x87).contains(&k.code) {
+                // The selected files aren't what someone in the sidebar is looking at.
+                if side && super::palette::needs_files(c) {
+                    return true;
+                }
                 self.run(c);
                 return true;
             }
@@ -810,7 +827,7 @@ impl App {
     fn escape(&mut self) -> bool {
         match self.focus {
             Focus::Rename => self.finish_rename(false),
-            Focus::Path | Focus::Form | Focus::Palette => self.focus = Focus::Files,
+            Focus::Path | Focus::Form | Focus::Palette | Focus::Side => self.focus = Focus::Files,
             _ if !self.here().filter.text.is_empty() => {
                 let App { tabs, tab, cfg, .. } = self;
                 let p = tabs[*tab].pane_mut();
@@ -1010,6 +1027,9 @@ impl App {
             return;
         }
         let now = self.ui.now;
+        if self.focus == Focus::Side && self.dialogs.is_empty() {
+            return self.side_jump(ch);
+        }
         if let Some(id) = self.typing_in() {
             self.on_rows = false;
             if let Some((f, _)) = self.field_of(id) {
