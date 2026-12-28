@@ -247,7 +247,7 @@ impl App {
             Cmd::Compare => self.compare_selection(),
             Cmd::Note => self.note_here(),
             Cmd::QuickShare => self.quick_share(false),
-            Cmd::Scripts => self.not_ready(c),
+            Cmd::Scripts => self.menu_by_cursor(self.script_items()),
             Cmd::Shelve => self.shelve(),
             Cmd::ShowShelf => self.toggle_shelf(),
             Cmd::ShelfMove | Cmd::ShelfCopy => self.shelf_here(c == Cmd::ShelfMove),
@@ -322,6 +322,8 @@ impl App {
         let area = p.area;
         let r = at.filter(|r| area.touches(r)).map(|r| Rect::new(r.x + 34.0, r.bottom() - 4.0, 0.0, 0.0)).unwrap_or(Rect::new(area.x + 24.0, area.y + 12.0, 0.0, 0.0));
         self.open_menu(items, r, Wid::None);
+        // Whoever got here with the keyboard goes on with it.
+        self.pick_first_item();
     }
 
     // Views

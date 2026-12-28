@@ -18,6 +18,7 @@ pub struct Dialog {
     pub glyph: char,
     pub w: f32,
     body: Do,
+    pub footer: Option<Rc<dyn Fn(&mut App, Rect)>>,
     ok: String,
     pub danger: bool,
     /// Whether the main button can be pressed.
@@ -52,6 +53,7 @@ impl Dialog {
             glyph,
             w: 440.0,
             body: Rc::new(body),
+            footer: None,
             ok: String::new(),
             danger: false,
             ready: Rc::new(|_| true),
@@ -312,6 +314,9 @@ impl App {
             let bw = ui.button_width(&label, false);
             let q = b.cut_left(bw);
             ui.button(Wid::DialogOther, q, &label, None, Button::Quiet, true);
+        }
+        if let Some(draw) = self.dialogs.last().and_then(|d| d.footer.clone()) {
+            draw(self, b);
         }
         self.ui.c.set_fade(old);
     }

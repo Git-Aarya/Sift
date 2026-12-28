@@ -378,6 +378,12 @@ impl App {
     pub fn toast_with(&mut self, ch: char, text: impl Into<String>, label: &str, run: impl Fn(&mut App) + 'static) {
         self.toast_as(ch, text.into(), None, Some((label.into(), Rc::new(run))));
     }
+    pub fn sticky_warning(&mut self, text: String, label: &str, run: impl Fn(&mut App) + 'static) {
+        self.toast_as(glyph::WARNING, text, Some(self.ui.t.warn), Some((label.into(), Rc::new(run))));
+        if let Some(t) = self.toasts.last_mut() {
+            t.until = f64::INFINITY;
+        }
+    }
     pub fn warn(&mut self, text: impl Into<String>) {
         let c = self.ui.t.warn;
         self.toast_as(glyph::WARNING, text.into(), Some(c), None);
@@ -446,7 +452,7 @@ impl App {
             self.toasts.iter_mut().for_each(|t| t.until = t.until.max(now + 1.2));
         }
         self.toasts.retain(|t| t.until > now);
-        if let Some(next) = self.toasts.iter().map(|t| t.until).min_by(f64::total_cmp) {
+        if let Some(next) = self.toasts.iter().map(|t| t.until).filter(|x| x.is_finite()).min_by(f64::total_cmp) {
             self.ui.wake_in(next - now + 0.01);
         }
 

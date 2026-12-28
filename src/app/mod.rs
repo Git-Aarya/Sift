@@ -31,6 +31,7 @@ pub mod place;
 pub mod remote;
 mod repo;
 pub mod run;
+mod scripts;
 pub mod search;
 pub mod settings;
 mod sharing;

@@ -129,6 +129,7 @@ pub struct Programs {
 #[derive(Clone)]
 enum What {
     Run(Cmd),
+    Script(usize),
     Program(PathBuf),
     Go(Place),
     Workspace(usize),
@@ -174,6 +175,7 @@ impl What {
             (What::Folder(a) | What::File(a) | What::Make(a), What::Folder(b) | What::File(b) | What::Make(b)) => a == b,
             (What::Program(a), What::Program(b)) => a == b,
             (What::Run(a), What::Run(b)) => a == b,
+            (What::Script(a), What::Script(b)) => a == b,
             (What::Go(a), What::Go(b)) => a == b,
             (What::Tab(a), What::Tab(b)) | (What::Workspace(a), What::Workspace(b)) => a == b,
             (What::Remote(a, x), What::Remote(b, y)) => a == b && x.id == y.id,
@@ -819,6 +821,9 @@ impl App {
                 r.keys = if usable { self.keys.label(c) } else { "Select a file first".into() };
                 orders.extend(good(r, c.words()));
             }
+            for (i, script) in self.cfg.scripts.iter().enumerate() {
+                orders.extend(good(Row::new(What::Script(i), script.name.clone(), glyph::CODE, "Scripts"), "script"));
+            }
             // Without anything typed this is a list of everything the app can do.
             if !typed.is_empty() {
                 orders.sort_by_key(|r| -r.score);
@@ -975,6 +980,7 @@ impl App {
         match what {
             What::Run(c) if needs_files(c) && self.here().picked.count == 0 => self.toast(c.icon(), "Select a file first"),
             What::Run(c) => self.run(c),
+            What::Script(i) => self.run_saved_script(i),
             What::Program(p) => {
                 if let Some(name) = self.programs.list.iter().find(|q| q.1 == p).map(|q| q.0.clone()) {
                     self.cfg.launched(&name);
