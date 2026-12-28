@@ -53,7 +53,10 @@ impl App {
                 self.focus = Focus::Filter;
                 self.here_mut().filter.select_all();
             }
-            Cmd::NewTab => self.add_tab(vec![Place::Home], true),
+            Cmd::NewTab => {
+                let p = self.start_place();
+                self.add_tab(vec![p], true);
+            }
             Cmd::CloseTab => self.close_tab(self.tab),
             Cmd::ReopenTab => {
                 if let Some(t) = self.closed.pop() {
@@ -207,10 +210,7 @@ impl App {
                 self.cfg.show_ext = !self.cfg.show_ext;
                 self.changed();
             }
-            Cmd::TogglePreview => {
-                self.cfg.preview = !self.cfg.preview;
-                self.changed();
-            }
+
             Cmd::ToggleSidebar => {
                 self.cfg.sidebar = !self.cfg.sidebar;
                 self.changed();
@@ -230,7 +230,9 @@ impl App {
             Cmd::Integrate => self.go(Place::Settings(7)),
             Cmd::CopyWindow => self.picture_of_window(),
             Cmd::Quit => self.acts.push(Act::Close),
-            Cmd::Search | Cmd::BulkRename | Cmd::Shelve | Cmd::Tidy | Cmd::CopyTo | Cmd::MoveTo | Cmd::QuickLook => {}
+            Cmd::Search | Cmd::BulkRename | Cmd::Shelve | Cmd::Tidy | Cmd::CopyTo | Cmd::MoveTo | Cmd::QuickLook | Cmd::TogglePreview => {
+                self.toast(c.icon(), format!("\u{201c}{}\u{201d} isn't ready yet", c.title().trim_end_matches('\u{2026}')));
+            }
         }
     }
 
