@@ -72,6 +72,77 @@ fn row_width(tools: &[Tool], roomy: bool, more: bool) -> f32 {
     tools.iter().map(one).sum::<f32>() + tools.windows(2).map(|w| gap(w[0], w[1])).sum::<f32>() + if more { SLOT } else { 0.0 }
 }
 
+/// A path in the room there is. The end is what tells them apart, so it loses folders at the front.
+fn path_end(path: &str, room: f32, mut measure: impl FnMut(&str) -> f32) -> String {
+    let mut out = path.to_string();
+    let mut rest = path;
+    while measure(&out) > room {
+        let Some((_, next)) = rest.trim_start_matches('\\').split_once('\\').filter(|r| !r.1.is_empty()) else { break };
+        rest = next;
+        out = format!("\u{2026}\\{next}");
+    }
+    out
+}
+
+/// How wide a tab is that only shows its symbol, what the open one needs at least, and what all of
+/// them take when there is room.
+const TAB: (f32, f32, f32) = (38.0, 148.0, 212.0);
+
+/// How the tabs share their room. With many of them the open one stays wide enough to read, and
+/// when not even the narrow ones fit, they scroll.
+#[derive(Clone, Copy, Default)]
+pub struct TabStrip {
+    r: Rect,
+    n: usize,
+    pub on: usize,
+    scroll: f32,
+}
+
+impl TabStrip {
+    /// The width of the open tab, and of the others.
+    fn widths(&self) -> (f32, f32) {
+        let (least, open, most) = TAB;
+        let even = (self.r.w / self.n.max(1) as f32).min(most);
+        if even >= open || self.n < 2 {
+            return (even, even);
+        }
+        let open = open.min(self.r.w);
+        (open, ((self.r.w - open) / (self.n - 1) as f32).max(least))
+    }
+    pub fn x(&self, i: usize) -> f32 {
+        let (open, other) = self.widths();
+        self.r.x + i as f32 * other + if i > self.on { open - other } else { 0.0 } - self.scroll
+    }
+    fn width(&self, i: usize) -> f32 {
+        let (open, other) = self.widths();
+        if i == self.on { open } else { other }
+    }
+    /// Where the last one ends.
+    fn end(&self) -> f32 {
+        self.x(self.n)
+    }
+    /// How far they can scroll.
+    fn most(&self) -> f32 {
+        (self.end() + self.scroll - self.r.right()).max(0.0)
+    }
+    pub fn by(&mut self, d: f32) {
+        self.scroll = (self.scroll + d).clamp(0.0, self.most());
+    }
+    pub fn holds(&self, x: f32, y: f32) -> bool {
+        self.most() > 0.0 && self.r.contains(x, y)
+    }
+    /// Scrolls just far enough to show the open tab, with a part of its neighbours.
+    pub fn reveal(&mut self) {
+        let (a, b) = (self.x(self.on) - 24.0, self.x(self.on) + self.width(self.on) + 24.0);
+        self.by((b - self.r.right()).max(0.0));
+        self.by((a - self.r.x).min(0.0));
+    }
+    /// The place the open tab has when its left edge is at `x`.
+    pub fn place_at(&self, x: f32) -> usize {
+        ((x - self.r.x + self.scroll) / self.widths().1).round().clamp(0.0, self.n.max(1) as f32 - 1.0) as usize
+    }
+}
+
 impl App {
     /// "Back  Alt+Left", for tooltips.
     pub fn tip(&self, c: Cmd) -> String {
@@ -115,30 +186,49 @@ impl App {
     }
 
     fn draw_tabs(&mut self, r: Rect) {
-        let n = self.tabs.len();
-        let tw = ((r.w - 76.0) / n as f32).clamp(38.0, 212.0);
+        let (n, old) = (self.tabs.len(), self.strip);
         // The tab being dragged goes last, so it is drawn on top of the others.
         let dragged = match self.grab {
             Grab::Tab { from, at, moved: true } => Some((from, at)),
             _ => None,
         };
+        // Beside them are the button for a new one and a part to hold the window by.
+        let mut s = TabStrip { r: Rect { w: (r.w - 76.0).max(TAB.0), ..r }, n, on: self.tab, scroll: old.scroll };
+        if dragged.is_none() && (s.r, s.n, s.on) != (old.r, old.n, old.on) {
+            s.reveal();
+        }
+        if let (Some(_), Some((x, _))) = (dragged, self.ui.mouse) {
+            // At an end, the ones that are out of sight come along.
+            let past = if x < s.r.x + 20.0 { -1.0 } else if x > s.r.right() - 20.0 { 1.0 } else { 0.0 };
+            if past != 0.0 && s.most() > 0.0 {
+                s.by(past * 500.0 * self.ui.dt);
+                self.ui.moving = true;
+            }
+        }
+        s.by(0.0);
+        self.strip = s;
+        self.ui.c.push_clip(Rect::new(s.r.x - 1.0, r.y, s.r.w + 1.0, r.h));
         let order = (0..n).filter(|i| dragged.is_none_or(|d| d.0 != *i)).chain(dragged.map(|d| d.0));
         for i in order {
             let App { ui, tabs, cfg, world, tab, .. } = self;
             let names = Names { cfg, world };
             let t = &tabs[i];
             let on = i == *tab;
-            let home = r.x + i as f32 * tw;
+            let (home, tw) = (s.x(i), s.width(i));
             let key = hash_of(&("tab", t.panes[0].id));
+            let tw = ui.ease(hash_of(&("tab width", t.panes[0].id)), tw, tw, 0.05);
             let x = match dragged {
                 Some((d, at)) if d == i => {
-                    let x = (ui.mouse.map_or(home, |m| m.0) - at).clamp(r.x, (r.x + (n - 1) as f32 * tw).max(r.x));
+                    let x = (ui.mouse.map_or(home, |m| m.0) - at).clamp(s.r.x, (s.end().min(s.r.right()) - tw).max(s.r.x));
                     // Keep the resting position in step, so letting go doesn't make it jump.
                     ui.ease(key, x, x, 0.001)
                 }
                 _ => ui.ease(key, home, home, 0.05),
             };
             let b = Rect::new(x, r.y + 6.0, tw - 4.0, 33.0);
+            if !ui.c.visible(b) {
+                continue;
+            }
             let id = Wid::Tab(i as u16);
             let title = t.panes.iter().map(|p| names.title(&p.place)).collect::<Vec<_>>().join("  |  ");
             let tip = t.panes.iter().map(|p| p.place.folder().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| names.title(&p.place))).collect::<Vec<_>>().join("\n");
@@ -175,7 +265,13 @@ impl App {
                 ui.text(&title, inner, ink);
             }
         }
-        let b = Rect::new(r.x + n as f32 * tw + 2.0, r.y + 8.0, 30.0, 30.0);
+        self.ui.c.pop_clip();
+        // A line where they go on out of sight.
+        let edge = self.ui.t.border;
+        for x in [(s.scroll > 0.5).then_some(s.r.x - 2.0), (s.scroll < s.most() - 0.5).then_some(s.r.right())].into_iter().flatten() {
+            self.ui.c.line_v(x, r.y + 12.0, 21.0, edge);
+        }
+        let b = Rect::new(s.end().min(s.r.right()) + 2.0, r.y + 8.0, 30.0, 30.0);
         self.cmd_button(Cmd::NewTab, b, 11.0, true, false);
     }
 
@@ -429,10 +525,11 @@ impl App {
             }
             let mut t = b.inset(10.0, 0.0);
             let icon = t.cut_left(16.0);
-            let (c, ink) = (ui.t.text3, ui.t.text);
+            let (c, ink, f) = (ui.t.text3, ui.t.text, ui.f.body);
             ui.c.icon(glyph::FOLDER, icon, 13.0, c);
             t.cut_left(8.0);
-            ui.text(&h.to_string_lossy(), t, ink);
+            let s = path_end(&h.to_string_lossy(), t.w, |s| ui.c.measure(s, f));
+            ui.text(&s, t, ink);
         }
     }
 
@@ -524,5 +621,90 @@ impl Mode {
             Mode::Grid => glyph::GRID,
             Mode::Columns => glyph::BESIDE,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::input::{Mods, Mouse};
+    use super::super::stage::Stage;
+    use super::*;
+
+    /// The tabs that can be seen, and where.
+    fn seen(s: &Stage) -> Vec<(usize, Rect)> {
+        (0..s.0.tabs.len()).filter_map(|i| Some((i, s.0.ui.rect_of(Wid::Tab(i as u16))?))).collect()
+    }
+    fn ids(s: &Stage) -> Vec<u32> {
+        s.0.tabs.iter().map(|t| t.panes[0].id).collect()
+    }
+    fn open(s: &Stage) -> Rect {
+        seen(s).iter().find(|t| t.0 == s.0.tab).expect("the open tab can be seen").1
+    }
+
+    #[test]
+    fn many_tabs_scroll() {
+        let mut s = Stage::new("many-tabs", &[]);
+        let check = |s: &mut Stage| {
+            s.settle();
+            let (plus, all) = (s.0.ui.rect_of(Wid::Do(Cmd::NewTab)).unwrap(), seen(s));
+            assert!(all.iter().all(|t| t.1.right() <= plus.x) && plus.right() < s.0.ui.rect_of(Wid::Minimize).unwrap().x);
+            assert!(all.windows(2).all(|w| w[0].1.right() <= w[1].1.x));
+            assert!(open(s).w > 130.0 && s.0.ui.rect_of(Wid::TabClose(s.0.tab as u16)).is_some() == (s.0.tabs.len() > 1));
+            all.len()
+        };
+        assert_eq!(check(&mut s), 1);
+        for _ in 0..40 {
+            s.0.run(Cmd::NewTab);
+        }
+        assert!(check(&mut s) < 30);
+        for i in [0, 20, 39, 40, 5] {
+            s.0.show_tab(i);
+            check(&mut s);
+        }
+        // The wheel moves them, and the open one may go out of sight.
+        let first = seen(&s)[0];
+        s.0.wheel(first.1.cx(), first.1.cy(), 100.0, Mods::default());
+        s.settle();
+        assert_eq!(seen(&s).last().unwrap().0, 40);
+        // A click on one opens it without moving it anywhere else.
+        let (before, (i, r)) = (ids(&s), seen(&s)[3]);
+        s.0.mouse_down(Mouse::Left, r.cx(), r.cy(), 1, Mods::default());
+        s.frame();
+        s.0.mouse_move(r.cx() + 1.0, r.cy());
+        s.0.mouse_up(Mouse::Left, r.cx() + 1.0, r.cy(), Mods::default());
+        check(&mut s);
+        assert_eq!((s.0.tab, ids(&s)), (i, before));
+    }
+
+    #[test]
+    fn a_dragged_tab_trades_places() {
+        for n in [3, 30] {
+            let mut s = Stage::new("drag-tab", &[]);
+            (1..n).for_each(|_| s.0.run(Cmd::NewTab));
+            s.0.show_tab(0);
+            s.settle();
+            let (r, step, me) = (open(&s), s.0.strip.widths().1, ids(&s)[0]);
+            s.0.mouse_down(Mouse::Left, r.x + 20.0, r.cy(), 1, Mods::default());
+            for part in [0.3, 0.7, 1.4, 1.8] {
+                s.0.mouse_move(r.x + 20.0 + step * part, r.cy());
+                s.frame();
+                assert_eq!(ids(&s)[(part + 0.5) as usize], me, "{n} tabs, {part}");
+                assert_eq!(ids(&s)[s.0.tab], me);
+            }
+            s.0.mouse_up(Mouse::Left, r.x + 20.0 + step * 1.8, r.cy(), Mods::default());
+            s.settle();
+            assert_eq!((s.0.tab, s.0.tabs.len()), (2, n));
+            assert!((open(&s).x - s.0.strip.x(2)).abs() < 1.0);
+        }
+    }
+
+    #[test]
+    fn paths_lose_their_beginning() {
+        let f = |p: &str, room: usize| path_end(p, room as f32, |s| s.chars().count() as f32);
+        assert_eq!(f("C:\\Users\\me\\Documents", 40), "C:\\Users\\me\\Documents");
+        assert_eq!(f("C:\\Users\\me\\Documents", 16), "\u{2026}\\me\\Documents");
+        assert_eq!(f("C:\\Users\\me\\Documents", 3), "\u{2026}\\Documents");
+        assert_eq!(f("\\\\server\\share\\a b\\", 9), "\u{2026}\\a b\\");
+        assert_eq!(f("C:\\", 1), "C:\\");
     }
 }

@@ -222,6 +222,7 @@ pub struct App {
     pub closed: Vec<Vec<String>>,
     pub side: Side,
     pub grab: Grab,
+    pub strip: chrome::TabStrip,
     /// What is being dragged out of an archive or account.
     pub carried: Option<Inner>,
     /// What is being dragged over the window, from here or from another program.
@@ -362,6 +363,7 @@ impl App {
             closed: Vec::new(),
             side: Side::default(),
             grab: Grab::None,
+            strip: Default::default(),
             carried: None,
             over: None,
             giving: false,

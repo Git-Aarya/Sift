@@ -154,19 +154,16 @@ impl App {
                 }
             }
             Grab::Tab { from, at, moved } => {
-                let Some(r) = self.ui.rect_of(Wid::Tab(from as u16)) else { return };
-                if !moved && (x - r.x - at).abs() < SLOP {
+                if !moved && (x - at - self.strip.x(from)).abs() < SLOP {
                     return;
                 }
                 // Swap with a neighbour once the middle of the dragged tab passes it.
-                let step = r.w + 4.0;
-                let n = self.tabs.len();
-                let first = self.ui.rect_of(Wid::Do(Cmd::NewTab)).map_or(0.0, |b| b.x - 2.0 - n as f32 * step);
-                let to = ((x - at - first) / step).round().clamp(0.0, (n - 1) as f32) as usize;
-                if to != from {
+                let to = self.strip.place_at(x - at);
+                if to != from && to < self.tabs.len() {
                     let t = self.tabs.remove(from);
                     self.tabs.insert(to, t);
                     self.tab = to;
+                    self.strip.on = to;
                     self.ui.down = Wid::Tab(to as u16);
                 }
                 self.grab = Grab::Tab { from: to, at, moved: true };
@@ -347,8 +344,10 @@ impl App {
         match id {
             Wid::Tab(i) => {
                 self.show_tab(i as usize);
-                let at = self.ui.rect_of(id).map_or(0.0, |r| x - r.x);
-                self.grab = Grab::Tab { from: i as usize, at, moved: false };
+                // It may be wider now, and somewhere else.
+                self.strip.on = self.tab;
+                self.strip.reveal();
+                self.grab = Grab::Tab { from: self.tab, at: x - self.strip.x(self.tab), moved: false };
             }
             Wid::Side(i) => {
                 if let Some((section, from)) = self.side.rows.get(i as usize).and_then(|r| Some((r.section, r.own?))) {
@@ -759,6 +758,9 @@ impl App {
         }
         if let Some((s, _)) = self.dialog_scroll() {
             return push(s, 60.0);
+        }
+        if self.strip.holds(x, y) {
+            return self.strip.by(dy * 90.0);
         }
         if self.side.area.contains(x, y) {
             return push(&mut self.side.scroll, 90.0);
