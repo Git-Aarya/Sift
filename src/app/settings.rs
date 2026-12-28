@@ -292,7 +292,7 @@ impl App {
 
     fn export_settings(&mut self, dir: &Path) {
         // Where someone has been and who they are stays here.
-        let c = Config { scripts: Vec::new(), commands: Vec::new(), renames: Vec::new(), tidy: Vec::new(), put_away: Vec::new(), recent: Vec::new(), sent: Vec::new(), visits: Default::default(), launches: Default::default(), accounts: Vec::new(), tabs: Vec::new(), window: Default::default(), ..self.cfg.clone() };
+        let c = Config { scripts: Vec::new(), commands: Vec::new(), renames: Vec::new(), tidy: Vec::new(), put_away: Vec::new(), servers: Vec::new(), recent: Vec::new(), sent: Vec::new(), visits: Default::default(), launches: Default::default(), accounts: Vec::new(), tabs: Vec::new(), window: Default::default(), ..self.cfg.clone() };
         let to = fileops::free_name(&dir.join("Sift settings.json"));
         match c.save(&to) {
             Ok(()) => {
@@ -310,7 +310,18 @@ impl App {
         };
         let c = Config::from_value(&v);
         let old = &self.cfg;
+        // A file from somebody else has none of these, and that is no reason to lose the own ones.
+        fn or<T: Clone + Default + PartialEq>(new: &T, old: &T) -> T {
+            if *new == T::default() { old.clone() } else { new.clone() }
+        }
         let new = Config {
+            tags: or(&c.tags, &old.tags),
+            folder_colors: or(&c.folder_colors, &old.folder_colors),
+            notes: or(&c.notes, &old.notes),
+            searches: or(&c.searches, &old.searches),
+            workspaces: or(&c.workspaces, &old.workspaces),
+            shelf: or(&c.shelf, &old.shelf),
+            servers: old.servers.clone(),
             scripts: old.scripts.clone(),
             commands: old.commands.clone(),
             renames: old.renames.clone(),
@@ -617,6 +628,7 @@ fn kept(old: &Config, new: Config) -> Config {
         folder_colors: old.folder_colors,
         notes: old.notes,
         searches: old.searches,
+        servers: old.servers,
         workspaces: old.workspaces,
         scripts: old.scripts,
         commands: old.commands,
