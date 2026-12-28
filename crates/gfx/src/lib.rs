@@ -21,5 +21,6 @@ pub use geom::{PxRect, Rect};
 pub use hash::{hash_of, FxHasher, FxMap, FxSet};
 pub use image::Bitmap;
 pub use path::{Layer, Paint, Shape};
+pub use raster::over;
 pub use screen::Screen;
 pub use text::{Family, Fonts, Style};
