@@ -243,7 +243,8 @@ fn job(l: &Live, ask: Ask) -> Outcome {
             let parts = if only.is_empty() { convert::Parts::Every(every) } else { convert::Parts::Only(only) };
             let new = to.map(|t| fileops::free_name(&t));
             if let Some(Err(e)) = new.as_ref().map(std::fs::create_dir) {
-                return fail(from, &e.to_string(), e.kind() == io::ErrorKind::PermissionDenied);
+                let e = Error::from(e);
+                return fail(from, &e.to_string(), e == Error::Denied);
             }
             let dir = new.as_deref().or(from.parent()).unwrap_or(&from);
             match convert::split(&from, dir, &parts, &ctl) {
@@ -311,7 +312,7 @@ fn job(l: &Live, ask: Ask) -> Outcome {
             });
             match r {
                 Ok(s) => Outcome { files: s.files, bytes: s.folders, ..Default::default() },
-                Err(e) => fail(PathBuf::new(), &e.to_string(), false),
+                Err(e) => fail(PathBuf::new(), &Error::from(e).to_string(), false),
             }
         }
         _ => Outcome::default(),

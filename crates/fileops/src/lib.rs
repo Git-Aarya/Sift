@@ -167,7 +167,12 @@ fn code(c: u32) -> Error {
 }
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
-        code(e.raw_os_error().unwrap_or(1) as u32)
+        match (e.raw_os_error(), e.kind()) {
+            (Some(c), _) => code(c as u32),
+            (_, io::ErrorKind::NotFound) => Error::NotFound,
+            (_, io::ErrorKind::PermissionDenied) => Error::Denied,
+            _ => Error::Other(format!("Something went wrong ({e}).")),
+        }
     }
 }
 impl From<windows::core::Error> for Error {
