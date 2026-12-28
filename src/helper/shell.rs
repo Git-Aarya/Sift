@@ -82,21 +82,30 @@ pub fn run() {
                 }
             }
             ask => {
+                // Only actions that can show a window need a message loop afterwards.
+                let may_open = matches!(
+                    ask,
+                    Ask::Open { .. } | Ask::OpenWith(_) | Ask::OpenBy { .. } | Ask::Properties(_) | Ask::Classic { .. } | Ask::Menu { .. }
+                );
                 let (out, open) = (out.clone(), open.clone());
                 open.fetch_add(1, Ordering::SeqCst);
                 std::thread::spawn(move || {
                     let _com = Com::new();
                     let tell = act(ask);
                     out.say(id, &tell);
-                    // A dialog this opened lives on this thread.
-                    stay_for_windows();
+                    if may_open {
+                        // A dialog this opened may live on this thread or another shell thread.
+                        stay_for_windows();
+                    }
                     open.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         }
     }
-    // The window is done with us. Dialogs that are still open keep us around, nothing else does.
-    while open.load(Ordering::SeqCst) > 0 && has_windows() {
+    // The window is done with us. What was started gets a while to finish, and dialogs stay for as
+    // long as someone needs them. An extension that hangs doesn't keep us around.
+    let since = std::time::Instant::now();
+    while open.load(Ordering::SeqCst) > 0 && (has_windows() || since.elapsed() < Duration::from_secs(30)) {
         std::thread::sleep(Duration::from_millis(200));
     }
     super::leave()
@@ -505,19 +514,16 @@ unsafe fn open_by(paths: &[PathBuf], id: &str) -> Res<()> {
 
 /// Files as the shell refers to them.
 unsafe fn items(paths: &[PathBuf]) -> Res<IShellItemArray> {
-    let mut ids: Vec<*mut ITEMIDLIST> = Vec::new();
-    let mut bad = None;
+    let mut ids: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
     for p in paths {
         let mut id = std::ptr::null_mut();
-        match SHParseDisplayName(&HSTRING::from(p.as_os_str()), None, &mut id, 0, None) {
-            Ok(()) => ids.push(id),
-            Err(e) => bad = Some(e),
+        if let Err(e) = SHParseDisplayName(&HSTRING::from(p.as_os_str()), None, &mut id, 0, None) {
+            ids.into_iter().for_each(|i| ILFree(Some(i)));
+            return Err(e);
         }
+        ids.push(id);
     }
-    let r = match bad {
-        Some(e) if ids.is_empty() => Err(e),
-        _ => SHCreateShellItemArrayFromIDLists(&ids.iter().map(|i| *i as *const _).collect::<Vec<_>>()),
-    };
+    let r = SHCreateShellItemArrayFromIDLists(&ids.iter().map(|i| *i as *const _).collect::<Vec<_>>());
     ids.into_iter().for_each(|i| ILFree(Some(i)));
     r
 }
@@ -642,6 +648,9 @@ unsafe fn link(target: &Path, at: &Path) -> Res<()> {
     l.cast::<IPersistFile>()?.Save(&HSTRING::from(at.as_os_str()), true)
 }
 unsafe fn resolve(p: &Path) -> Res<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
     let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
     l.cast::<IPersistFile>()?.Load(&HSTRING::from(p.as_os_str()), STGM_READ)?;
     let mut buf = [0u16; 1024];
@@ -650,7 +659,7 @@ unsafe fn resolve(p: &Path) -> Res<PathBuf> {
     if n == 0 {
         return Err(E_FAIL.into());
     }
-    Ok(PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+    Ok(OsString::from_wide(&buf[..n]).into())
 }
 
 /// Whether this process has any window that can be seen.
