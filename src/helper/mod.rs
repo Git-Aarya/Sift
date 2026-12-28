@@ -93,6 +93,8 @@ pub enum Ask {
     Look { path: PathBuf, w: u32, h: u32, page: u32 },
     /// Properties such as length, dimensions and camera.
     Facts { path: PathBuf },
+    /// What new names can be made of, for several files at once.
+    Details { paths: Vec<PathBuf>, want: Vec<rename::Detail> },
     /// What a file says: text, formatted text or tables. `name` is what it is called, as the file
     /// itself may be a copy. With `from`, only what comes after that many bytes.
     Read { path: PathBuf, name: String, how: How, from: Option<u64>, end: bool },
@@ -152,6 +154,8 @@ pub enum Tell {
     /// Pixels follow as the blob. Nothing when there is no picture.
     Picture { w: u32, h: u32, pages: u32 },
     Facts(Vec<(String, String)>),
+    /// One list for each file, with as many texts as details were asked for. Empty is unknown.
+    Details(Vec<Vec<String>>),
     Read(Reading),
     Handlers(Vec<Handler>),
     /// The command someone chose in Windows' own menu that only this app can do.
