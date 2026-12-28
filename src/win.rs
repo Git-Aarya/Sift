@@ -31,6 +31,7 @@ use crate::cmd::{Cmd, Key};
 use crate::config::Config;
 use crate::sys::data::{self, Data};
 use crate::sys::drag::{self, Effect, Held, Taker};
+use crate::sys::errors::{self, careful};
 use crate::sys::reg;
 use crate::ui::{Cursor, Wid};
 
@@ -83,6 +84,10 @@ struct Win {
     /// The program ends with this window, even when it should stay ready otherwise.
     leaving: Cell<bool>,
     quit: Cell<bool>,
+    /// Mistakes in the program that came to light: when the first one was, and how many since then.
+    mistakes: Cell<(f64, u32)>,
+    /// It has been started because of one.
+    again: bool,
 }
 
 const NO_PROGRESS: i32 = -2;
@@ -105,6 +110,8 @@ pub struct Start {
     pub wait: bool,
     /// Ask whether Sift should be removed from this PC.
     pub remove: bool,
+    /// The last window had to give up.
+    pub again: bool,
 }
 
 /// What Windows knows these windows by. With settings of their own they also keep to themselves, so
@@ -217,7 +224,10 @@ pub fn run(s: Start) {
         if !s.wait {
             open_first(&mut app, &s);
         }
-        let Some(w) = create(app, placement(&place), s.wait) else { return };
+        if s.again {
+            app.tell_mistake();
+        }
+        let Some(w) = create(app, placement(&place), &s) else { return };
         target.store(w.hwnd.get().0 as isize, Ordering::Relaxed);
         if s.wait {
             w.give_back();
@@ -239,7 +249,7 @@ pub fn run(s: Start) {
 }
 
 /// Makes the window around an app, without showing it yet.
-unsafe fn create(app: App, (x, y, cx, cy): (i32, i32, i32, i32), wait: bool) -> Option<std::rc::Rc<Win>> {
+unsafe fn create(app: App, (x, y, cx, cy): (i32, i32, i32, i32), s: &Start) -> Option<std::rc::Rc<Win>> {
     let module = GetModuleHandleW(None).unwrap_or_default();
     let info = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -271,12 +281,14 @@ unsafe fn create(app: App, (x, y, cx, cy): (i32, i32, i32, i32), wait: bool) -> 
         taskbar: RefCell::new(None),
         progress: Cell::new(NO_PROGRESS),
         title: RefCell::default(),
-        waiting: Cell::new(wait),
+        waiting: Cell::new(s.wait),
         leaving: Cell::new(false),
         quit: Cell::new(false),
+        mistakes: Cell::new((0.0, 0)),
+        again: s.again,
     });
     WIN.with(|c| *c.borrow_mut() = Some(w.clone()));
-    let hwnd = CreateWindowExW(WS_EX_APPWINDOW, class(), if wait { WAITING } else { w!("Sift") }, WS_OVERLAPPEDWINDOW, x, y, cx, cy, None, None, Some(module.into()), None).ok()?;
+    let hwnd = CreateWindowExW(WS_EX_APPWINDOW, class(), if s.wait { WAITING } else { w!("Sift") }, WS_OVERLAPPEDWINDOW, x, y, cx, cy, None, None, Some(module.into()), None).ok()?;
     w.hwnd.set(hwnd);
     // Creation came before the app could answer, so ask again for the frame without a title bar.
     let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
@@ -397,11 +409,44 @@ impl Win {
 
     /// Runs something on the app, unless this is a message that arrived while it was busy.
     fn with<R>(&self, f: impl FnOnce(&mut App) -> R) -> Option<R> {
-        let r = self.app.try_borrow_mut().ok().map(|mut a| f(&mut a));
-        if r.is_some() {
-            self.dirty.set(true);
+        let mut app = self.app.try_borrow_mut().ok()?;
+        let r = careful(|| f(&mut app));
+        drop(app);
+        self.dirty.set(true);
+        if r.is_none() {
+            self.stumble();
         }
         r
+    }
+
+    /// Goes on after a mistake in the program. When that doesn't help, it starts again.
+    fn stumble(&self) {
+        let (now, last) = (self.now(), self.mistakes.get());
+        let (since, times) = if now - last.0 > 10.0 { (now, 1) } else { (last.0, last.1 + 1) };
+        self.mistakes.set((since, times));
+        self.dirty.set(true);
+        if times > 3 || careful(|| self.app.try_borrow_mut().map(|mut a| a.get_up(times))).is_none() {
+            self.start_again();
+        }
+    }
+
+    fn start_again(&self) {
+        self.quit.set(true);
+        if cfg!(test) {
+            return;
+        }
+        // Once is worth a try. After that it would only go on like this.
+        if self.again && self.now() < 60.0 {
+            let text = format!("Sift can\u{2019}t go on. What went wrong is written down in\n\n{}", errors::file().display());
+            unsafe { MessageBoxW(None, &windows::core::HSTRING::from(text), w!("Sift"), MB_OK | MB_ICONERROR) };
+        } else if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).args(["--new-window", "--again", "app:home"]).spawn();
+        }
+        // Nothing here can be relied on any more, so it doesn't clean up either.
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            let _ = TerminateProcess(GetCurrentProcess(), 1);
+        }
     }
 
     /// Colours of the parts Windows draws.
@@ -449,6 +494,11 @@ impl Win {
     }
 
     fn paint(&self) {
+        if careful(|| self.paint_now()).is_none() {
+            self.stumble();
+        }
+    }
+    fn paint_now(&self) {
         let (Ok(mut app), Ok(mut screen)) = (self.app.try_borrow_mut(), self.screen.try_borrow_mut()) else { return };
         let h = self.hwnd.get();
         let mut r = RECT::default();
@@ -526,13 +576,8 @@ impl Win {
                     DispatchMessageW(&msg);
                 }
                 if self.waiting.get() {
-                    let (events, due) = match self.app.try_borrow_mut() {
-                        Ok(mut a) => {
-                            let due = a.wait_unseen(self.now());
-                            (a.keeper.events().take(60).collect(), due)
-                        }
-                        Err(_) => (Vec::new(), None),
-                    };
+                    let now = self.now();
+                    let (events, due) = self.with(|a| (a.wait_unseen(now), a.keeper.events().take(60).collect())).map_or((Vec::new(), None), |(due, events)| (events, due));
                     if self.sleep(&events, due) == Some(true) {
                         self.with(|a| a.check_watches());
                     }
@@ -1091,8 +1136,17 @@ impl Win {
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if let Some(w) = win() {
         if w.hwnd.get() == h {
-            if let Some(r) = w.message(h, m, wp, lp) {
-                return r;
+            match careful(|| w.message(h, m, wp, lp)) {
+                Some(Some(r)) => return r,
+                Some(None) => {}
+                None => {
+                    w.stumble();
+                    // Whoever wants to close it can, whatever is wrong with it.
+                    if m == WM_CLOSE {
+                        let _ = DestroyWindow(h);
+                    }
+                    return LRESULT(0);
+                }
             }
         }
     }
@@ -1126,7 +1180,7 @@ mod tests {
             let mut app = App::new(Config::default(), || {}, true);
             app.add_tab(vec![Place::Folder(dir.clone())], true);
             let place = WindowPlace { x: 40, y: 40, w: 1200, h: 800, maximized: false };
-            let w = unsafe { create(app, (place.x, place.y, place.w, place.h), false) }.expect("a window");
+            let w = unsafe { create(app, (place.x, place.y, place.w, place.h), &Start::default()) }.expect("a window");
             let me = Self { w, dir };
             me.until(|a| a.here().len() == 3);
             me
@@ -1275,6 +1329,32 @@ mod tests {
             let _ = DestroyWindow(hwnd);
         }
         assert!(h.w.taskbar.borrow().is_none());
+    }
+
+    /// The first time only what is open for a moment goes away, then more and more.
+    #[test]
+    fn mistakes_dont_close_the_window() {
+        let h = Hidden::new("mistakes");
+        let fall = || h.w.with(|_| -> u8 { panic!("on purpose") });
+        h.w.with(|a| a.tell("Title", "Text"));
+        assert_eq!(fall(), None);
+        h.w.paint();
+        let a = || h.w.app.borrow();
+        assert!(!h.w.quit.get() && a().dialogs.len() == 1 && a().toasts.iter().any(|t| t.text().contains("went wrong")));
+        fall();
+        assert!(a().dialogs.is_empty() && a().here().place == Place::Folder(h.dir.clone()));
+        fall();
+        assert_eq!((a().here().place.clone(), a().toasts.len(), h.w.quit.get()), (Place::Home, 1, false));
+        h.w.paint();
+        // The same for work on other threads.
+        h.w.with(|a| {
+            a.toasts.clear();
+            a.work.run(|| -> u8 { panic!("on purpose") }, |_, _| {});
+            a.work.slow(|_| panic!("on purpose"));
+        });
+        h.until(|a| a.toasts.len() == 1);
+        fall();
+        assert!(h.w.quit.get(), "then it starts again");
     }
 
     #[test]
