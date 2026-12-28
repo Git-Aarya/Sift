@@ -63,6 +63,32 @@ pub struct Info {
     pub attrs: u32,
 }
 
+/// How many kinds of files [`Index::contents`] can tell apart.
+pub const KINDS: usize = 32;
+
+/// What part of a folder adds up to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sum {
+    pub size: u64,
+    pub files: u64,
+}
+
+/// What is below a folder.
+#[derive(Debug, Clone, Default)]
+pub struct Contents {
+    /// How much there is of each kind.
+    pub kinds: [Sum; KINDS],
+    /// The parts that were asked about, without those of them that are inside another one, and
+    /// the kind that takes up the most room in each.
+    pub parts: Vec<(Sum, u8)>,
+    /// The same for everything that is in none of them.
+    pub rest: (Sum, u8),
+    /// Bytes of files that are only online and take up no room here. Not in the numbers above.
+    pub online: u64,
+    /// The largest files, largest first.
+    pub largest: Vec<Id>,
+}
+
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
@@ -1750,6 +1776,96 @@ impl Index {
             })
             .collect()
     }
+    /// Adds up everything below a folder in one go. `parts` are things in it, at any depth, whose
+    /// contents should be counted on their own. `kind` gives a number below [`KINDS`] for an
+    /// extension.
+    pub fn contents(
+        &self,
+        folder: Id,
+        parts: &[Id],
+        most: usize,
+        kind: impl Fn(&[u8]) -> u8,
+        c: &AtomicBool,
+    ) -> Contents {
+        let mut out = Contents::default();
+        let Some(d) = self.drives.get(folder.drive as usize) else {
+            return out;
+        };
+        let from = folder.at as usize;
+        let rows = d.end().saturating_sub(from);
+        // The part each row belongs to: 0 is outside the folder, 1 is in none of the parts.
+        // Parents always precede children, so one pass forward is enough.
+        let mut part = vec![0u16; rows];
+        if rows == 0 {
+            return out;
+        }
+        part[0] = 1;
+        let parts = &parts[..parts.len().min(u16::MAX as usize - 2)];
+        for (n, p) in parts.iter().enumerate() {
+            if p.drive == folder.drive && (from + 1..d.end()).contains(&(p.at as usize)) {
+                part[p.at as usize - from] = n as u16 + 2;
+            }
+        }
+        let mut sums = vec![[Sum::default(); KINDS]; parts.len() + 1];
+        let mut heap = std::collections::BinaryHeap::new();
+        for i in from + 1..d.end() {
+            if i % 16384 == 0 && c.load(Ordering::Relaxed) {
+                break;
+            }
+            let parent = d.parent(i);
+            if parent < from || part[parent - from] == 0 || !d.alive(i) {
+                part[i - from] = 0;
+                continue;
+            }
+            if part[i - from] == 0 {
+                part[i - from] = part[parent - from];
+            }
+            let Some(v) = d.values(i) else { continue };
+            if v.attrs & 16 != 0 {
+                continue;
+            }
+            if v.attrs & ONLINE != 0 {
+                out.online += v.size;
+                continue;
+            }
+            let name = d.name(i);
+            let ext = memchr::memrchr(b'.', name).map_or(&[][..], |at| &name[at + 1..]);
+            let k = (kind(ext) as usize).min(KINDS - 1);
+            for sum in [
+                &mut out.kinds[k],
+                &mut sums[part[i - from] as usize - 1][k],
+            ] {
+                sum.size += v.size;
+                sum.files += 1;
+            }
+            let key = std::cmp::Reverse((v.size, i));
+            if heap.len() < most {
+                heap.push(key)
+            } else if heap.peek().is_some_and(|least| *least > key) {
+                heap.pop();
+                heap.push(key)
+            }
+        }
+        let mut all = sums.into_iter().map(|kinds| {
+            let main = (0..KINDS).max_by_key(|&k| kinds[k].size).unwrap_or(0);
+            let sum = kinds.iter().fold(Sum::default(), |a, b| Sum {
+                size: a.size + b.size,
+                files: a.files + b.files,
+            });
+            (sum, main as u8)
+        });
+        out.rest = all.next().unwrap_or_default();
+        out.parts = all.collect();
+        out.largest = heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|std::cmp::Reverse((_, at))| Id {
+                drive: folder.drive,
+                at: at as u32,
+            })
+            .collect();
+        out
+    }
     pub fn search(&self, q: &Query, limit: usize, c: &AtomicBool) -> Found {
         let mut all = vec![];
         let mut total = 0;
@@ -1918,6 +2034,9 @@ impl Index {
         }
     }
 }
+/// Attributes of files that are kept elsewhere until they are opened: OFFLINE, RECALL_ON_OPEN and
+/// RECALL_ON_DATA_ACCESS.
+const ONLINE: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
 /// The most a match can gain apart from how well the name fits.
 const LIFT: i32 = 200;
 /// File times count in steps of 100 ns.
@@ -2062,6 +2181,47 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn adds_up() {
+        let tmp = Temp::new();
+        let root = tmp.0.join("sample");
+        let o = Options {
+            dir: tmp.0.join("cache"),
+            drives: vec![root.clone()],
+            skip: vec![],
+        };
+        let put = |name: &str, size: usize| {
+            let p = root.join(name);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, vec![0; size]).unwrap()
+        };
+        put("all/films/long.mp4", 900);
+        put("all/films/extra/short.mp4", 100);
+        put("all/films/notes.txt", 10);
+        put("all/letters/a.txt", 50);
+        put("all/readme.txt", 5);
+        put("outside.mp4", 5000);
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        let check = |more: u64| {
+            let ix = Index::open(&o.dir);
+            let id = |name: &str| ix.find(&root.join(name)).unwrap();
+            let kind = |ext: &[u8]| if ext == b"mp4" { 7 } else { 2 };
+            let parts = [id("all/films"), id("all/films/extra"), id("all/letters")];
+            let got = ix.contents(id("all"), &parts, 2, kind, &RUN);
+            assert_eq!(got.kinds[7], Sum { size: 1000 + more, files: 2 + u64::from(more > 0) });
+            assert_eq!(got.kinds[2], Sum { size: 65, files: 3 });
+            assert_eq!(got.parts[0], (Sum { size: 910, files: 2 }, 7));
+            assert_eq!(got.parts[1], (Sum { size: 100, files: 1 }, 7));
+            assert_eq!(got.parts[2].0.size, 50 + more);
+            assert_eq!(got.rest, (Sum { size: 5, files: 1 }, 2));
+            assert_eq!(got.largest, [id("all/films/long.mp4"), if more > 0 { id("all/letters/new.mp4") } else { id("all/films/extra/short.mp4") }]);
+        };
+        check(0);
+        // Added later, so it is in the small file beside the index.
+        put("all/letters/new.mp4", 300);
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        check(300);
     }
     #[test]
     fn updates() {
