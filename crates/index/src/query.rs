@@ -1,5 +1,5 @@
 //! What people type in the search box: words, plus filters such as `ext:pdf`, `size:>10mb`,
-//! `date:week` and `kind:image`.
+//! `date:week`, `date:november` and `kind:image`.
 
 use std::path::PathBuf;
 
@@ -30,6 +30,38 @@ pub struct Query {
     /// Text to look for inside files, from `text:invoice` or `text:"two words"`. The index can't
     /// answer this part: the caller reads the files.
     pub text: Option<String>,
+}
+
+/// What a part of a search is about.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum About {
+    /// The name, or the folders it is in.
+    Name,
+    /// The kind of file, its ending, or whether it is a file at all.
+    Kind,
+    Date,
+    Size,
+    /// What is written in it.
+    Text,
+    Hidden,
+}
+
+/// The parts of a search, the way they were typed. What is in quotes stays together.
+pub fn parts(text: &str) -> Vec<&str> {
+    let mut out = vec![];
+    let (mut from, mut quote) = (None, false);
+    for (i, ch) in text.char_indices() {
+        if ch == '"' {
+            quote = !quote
+        }
+        if !ch.is_whitespace() || quote {
+            from = from.or(Some(i))
+        } else if let Some(a) = from.take() {
+            out.push(&text[a..i])
+        }
+    }
+    out.extend(from.map(|a| &text[a..]));
+    out
 }
 
 use windows::Win32::{
@@ -110,6 +142,79 @@ fn utc(t: u64) -> Option<u64> {
     unsafe { TzSpecificLocalTimeToSystemTimeEx(None, &date(t)?, &mut out).ok()? }
     ticks(out)
 }
+const MONTHS: [&str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+];
+const WEEKDAYS: [&str; 7] = [
+    "sunday",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+];
+/// Finds a name by all of it or by its first letters.
+fn named(names: &[&str], s: &str) -> Option<usize> {
+    names.iter().position(|n| s.len() > 2 && n.starts_with(s))
+}
+/// From the first day of a month to the first one after `many` months.
+fn months(year: u16, month: u16, many: u16) -> Option<(u64, u64)> {
+    let start = month.checked_sub(1).filter(|m| *m < 12)?;
+    let first = |n: u16| {
+        ticks(SYSTEMTIME {
+            wYear: year.checked_add((start + n) / 12)?,
+            wMonth: (start + n) % 12 + 1,
+            wDay: 1,
+            ..Default::default()
+        })
+    };
+    Some((first(0)?, first(many)?))
+}
+/// A day, a month or a year, such as "2026-12-24", "2026-12", "dec", "dec 2026" and "2026".
+fn calendar(key: &str, today: &SYSTEMTIME) -> Option<(u64, u64)> {
+    let year = |s: &str| s.parse::<u16>().ok().filter(|_| s.len() == 4);
+    let parts: Vec<_> = key.split(['-', ' ']).collect();
+    match parts[..] {
+        [a] => match year(a) {
+            Some(y) => months(y, 1, 12),
+            // The last one there was.
+            None => {
+                let m = named(&MONTHS, a)? as u16 + 1;
+                months(today.wYear - (m > today.wMonth) as u16, m, 1)
+            }
+        },
+        [a, b] => match (year(a), year(b)) {
+            (Some(y), _) => {
+                let m = named(&MONTHS, b).map(|m| m as u16 + 1).or(b.parse().ok())?;
+                months(y, m, 1)
+            }
+            (_, Some(y)) => months(y, named(&MONTHS, a)? as u16 + 1, 1),
+            _ => None,
+        },
+        [y, m, d] => {
+            let day = ticks(SYSTEMTIME {
+                wYear: year(y)?,
+                wMonth: m.parse().ok()?,
+                wDay: d.parse().ok()?,
+                ..Default::default()
+            })?;
+            Some((day, day + DAY))
+        }
+        _ => None,
+    }
+}
 fn dates(s: &str, now: u64) -> Option<(u64, u64)> {
     if let Some((a, b)) = s.split_once("..") {
         if b.contains("..") {
@@ -136,31 +241,14 @@ fn dates(s: &str, now: u64) -> Option<(u64, u64)> {
         "week" => (today.saturating_sub(6 * DAY), today + DAY),
         "month" => (today.saturating_sub(29 * DAY), today + DAY),
         "year" => (today.saturating_sub(364 * DAY), today + DAY),
-        _ => {
-            let parts: Vec<_> = key.split('-').collect();
-            if parts.len() > 3 || parts[0].len() != 4 {
-                return None;
+        _ => match named(&WEEKDAYS, key) {
+            // The last one there was, which can be today.
+            Some(n) => {
+                let day = today.checked_sub((local.wDayOfWeek as u64 + 7 - n as u64) % 7 * DAY)?;
+                (day, day + DAY)
             }
-            let mut start = SYSTEMTIME {
-                wYear: parts[0].parse().ok()?,
-                wMonth: parts.get(1).unwrap_or(&"1").parse().ok()?,
-                wDay: parts.get(2).unwrap_or(&"1").parse().ok()?,
-                ..Default::default()
-            };
-            let a = ticks(start)?;
-            let b = if parts.len() == 3 {
-                a + DAY
-            } else {
-                if parts.len() == 1 || start.wMonth == 12 {
-                    start.wYear += 1;
-                    start.wMonth = 1
-                } else {
-                    start.wMonth += 1
-                }
-                ticks(start)?
-            };
-            (a, b)
-        }
+            None => calendar(key, &local)?,
+        },
     };
     let lo = utc(a)?;
     let hi = utc(b)?.checked_sub(1)?;
@@ -218,24 +306,11 @@ impl Query {
             kind_of: Some(kind_of),
             ..Default::default()
         };
-        let mut token = String::new();
-        let mut quote = false;
-        let mut tokens = vec![];
-        for ch in text.chars() {
-            if ch == '"' {
-                quote = !quote
-            } else if ch.is_whitespace() && !quote {
-                if !token.is_empty() {
-                    tokens.push(std::mem::take(&mut token))
-                }
-            } else {
-                token.push(ch)
+        for original in parts(text) {
+            let original = original.replace('"', "");
+            if original.is_empty() {
+                continue;
             }
-        }
-        if !token.is_empty() {
-            tokens.push(token)
-        }
-        for original in tokens {
             let word = original.to_lowercase();
             if let Some((key, value)) = word.split_once(':') {
                 match key {
@@ -316,6 +391,22 @@ impl Query {
             }
         }
         query
+    }
+    /// What it is about, for one of the [`parts`] of a search.
+    pub fn about(&self) -> About {
+        if self.text.is_some() {
+            About::Text
+        } else if self.size != ANY {
+            About::Size
+        } else if self.modified != ANY {
+            About::Date
+        } else if self.hidden {
+            About::Hidden
+        } else if !(self.kinds.is_empty() && self.exts.is_empty()) || self.folders.is_some() {
+            About::Kind
+        } else {
+            About::Name
+        }
     }
     pub fn is_empty(&self) -> bool {
         self.words.is_empty() && self.is_plain()
@@ -436,6 +527,33 @@ mod tests {
             ">2024-01-01",
         ] {
             assert_ne!(q(&format!("date:{s}")).modified, ANY)
+        }
+    }
+    #[test]
+    fn names_of_months_and_days() {
+        // It is a Sunday in May 2024, or already Monday in the far east.
+        let range = |s: &str| q(&format!("date:{s}")).modified;
+        assert_eq!(range("may"), range("2024-05"));
+        assert_eq!(range("january"), range("2024-01"));
+        assert_eq!(range("Dec"), range("2023-12"));
+        assert_eq!(range("\"nov 2022\""), range("2022-11"));
+        assert_eq!(range("2022-sept"), range("2022-09"));
+        assert_eq!(range("jan..mar"), range("2024-01..2024-03"));
+        assert_eq!(range("2023"), range("2023-01..2023-12"));
+        let (a, b) = range("wednesday");
+        assert_eq!((b - a + 1, range("week").0 <= a), (DAY, true));
+        for s in ["", "m", "mo", "xyz", "2024-13", "2024-0", "2024-02-30", "24", "1-2-3-4", "may-june", "99999", "0000"] {
+            assert_eq!(range(s), ANY, "{s}")
+        }
+    }
+    #[test]
+    fn taken_apart() {
+        assert_eq!(parts(" a  \"b c\" text:\"d e\"f -g "), ["a", "\"b c\"", "text:\"d e\"f", "-g"]);
+        assert_eq!(parts("a \"b c"), ["a", "\"b c"]);
+        assert!(parts(" \t").is_empty());
+        use About::*;
+        for (s, about) in [("a", Name), ("-a", Name), ("in:b", Name), ("x\\y", Name), ("foo:bar", Name), ("kind:cow", Name), ("kind:image", Kind), ("*.pdf", Kind), ("is:file", Kind), ("size:>1kb", Size), ("date:may", Date), ("text:a", Text), ("is:hidden", Hidden)] {
+            assert_eq!(q(s).about(), about, "{s}")
         }
     }
 }
