@@ -20,7 +20,6 @@ pub const UNKNOWN: u64 = u64::MAX;
 pub const HIDDEN: u32 = 0x2;
 pub const SYSTEM: u32 = 0x4;
 pub const DIRECTORY: u32 = 0x10;
-pub const READONLY: u32 = 0x1;
 pub const REPARSE: u32 = 0x400;
 /// The contents are in the cloud and would be downloaded on opening.
 pub const CLOUD_ONLY: u32 = 0x0040_0000 | 0x0004_0000 | 0x1000;
@@ -148,9 +147,6 @@ impl Listing {
     pub fn find(&self, name: &std::ffi::OsStr) -> Option<usize> {
         let n = name.as_encoded_bytes();
         (0..self.len()).find(|&i| self.name_bytes(i).eq_ignore_ascii_case(n))
-    }
-    pub fn bytes(&self) -> usize {
-        self.entries.capacity() * std::mem::size_of::<Entry>() + self.names.capacity()
     }
     pub fn shrink(&mut self) {
         self.entries.shrink_to_fit();

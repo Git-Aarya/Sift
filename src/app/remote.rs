@@ -530,7 +530,7 @@ impl Trip {
                     return None;
                 }
             };
-            p.make_dir(folder, &name, &self.cancel.clone()).map(|made| {
+            p.make_dir(folder, &name, &self.cancel.clone()).inspect(|made| {
                 for e in inside {
                     if self.cancel.is_cancelled() {
                         break;
@@ -542,7 +542,6 @@ impl Trip {
                         Err(e) => self.failed.push(Failure { path: path.into(), text: fileops::Error::from(e).to_string(), denied: false }),
                     }
                 }
-                made
             })
         } else {
             self.run(&name, Some(meta.len()), |c, step| p.upload(folder, path, c, step))

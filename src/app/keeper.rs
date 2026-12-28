@@ -40,7 +40,7 @@ impl Turn {
     fn take() -> Option<Self> {
         let home = Config::dir().to_string_lossy().to_lowercase().bytes().fold(5381u64, |a, b| a.wrapping_mul(33) ^ b as u64);
         unsafe {
-            let h = CreateMutexW(None, false, Wide::new(&format!("Local\\Sift keeps folders tidy {home:x}")).ptr()).ok()?;
+            let h = CreateMutexW(None, false, Wide::new(format!("Local\\Sift keeps folders tidy {home:x}")).ptr()).ok()?;
             // Whoever had it before may have been stopped in the middle, which leaves it to us.
             if matches!(WaitForSingleObject(h, 0), WAIT_OBJECT_0 | WAIT_ABANDONED) {
                 return Some(Self(h));

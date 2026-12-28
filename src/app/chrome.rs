@@ -163,7 +163,7 @@ impl App {
                 let icon = inner.cut_left(16.0);
                 ui.c.icon(names.glyph(&t.pane().place), icon, 14.0, mark);
                 inner.cut_left(8.0);
-                if (on || near) && (n > 1 || near) {
+                if near || on && n > 1 {
                     let c = Rect::new(b.right() - 27.0, b.cy() - 10.0, 20.0, 20.0);
                     ui.hit(close, c);
                     ui.wash(close, c, 5.0);

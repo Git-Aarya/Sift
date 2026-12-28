@@ -129,7 +129,6 @@ impl App {
             Wid::Side(i) => self.side.rows.get(i as usize).map(|r| r.title.clone()).unwrap_or_default(),
             Wid::PathBlank(_) => "Address".into(),
             Wid::SearchBox => "Search".into(),
-            Wid::NewTab => "Tab".into(),
             _ => tip.unwrap_or_default().into(),
         }
     }

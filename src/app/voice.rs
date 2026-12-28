@@ -407,7 +407,7 @@ mod tests {
         app.spoken_action(find(&menu, "More").id, Do::Expand(true));
         let sub = frame(&mut app, "submenu");
         assert_eq!(find(&sub, "More").expanded, Some(true));
-        app.close_menu();
+        app.menu = None;
         app.open_dialog(Dialog::new("Connect", glyph::LINK, |app| {
             app.f_field("Password", "pass", "");
             app.f_switch("Remember", "", false, |_| {});

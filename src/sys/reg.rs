@@ -17,22 +17,6 @@ pub fn text(root: HKEY, key: &str, name: &str) -> Option<String> {
     (r == ERROR_SUCCESS).then(|| until_null(&buf))
 }
 
-pub fn number(root: HKEY, key: &str, name: &str) -> Option<u32> {
-    let (k, n) = (Wide::new(key), Wide::new(name));
-    let (mut v, mut len) = (0u32, 4u32);
-    let r = unsafe { RegGetValueW(root, k.ptr(), n.ptr(), RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as *mut _), Some(&mut len)) };
-    (r == ERROR_SUCCESS).then_some(v)
-}
-
-pub fn exists(root: HKEY, key: &str) -> bool {
-    let mut h = HKEY::default();
-    let ok = unsafe { RegOpenKeyExW(root, Wide::new(key).ptr(), None, KEY_READ, &mut h) } == ERROR_SUCCESS;
-    if ok {
-        let _ = unsafe { RegCloseKey(h) };
-    }
-    ok
-}
-
 /// Names of the keys directly under `key`.
 pub fn subkeys(root: HKEY, key: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -52,32 +36,6 @@ pub fn subkeys(root: HKEY, key: &str) -> Vec<String> {
         let _ = RegCloseKey(h);
     }
     out
-}
-
-pub fn set_text(key: &str, name: &str, value: &str) -> windows::core::Result<()> {
-    let v = Wide::new(value);
-    let bytes = (v.as_slice().len() as u32 + 1) * 2;
-    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, Wide::new(key).ptr(), Wide::new(name).ptr(), REG_SZ.0, Some(v.ptr().0 as *const _), bytes) }.ok()
-}
-
-pub fn set_number(key: &str, name: &str, value: u32) -> windows::core::Result<()> {
-    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, Wide::new(key).ptr(), Wide::new(name).ptr(), REG_DWORD.0, Some(&value as *const _ as *const _), 4) }.ok()
-}
-
-pub fn delete_value(key: &str, name: &str) {
-    unsafe {
-        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, Wide::new(key).ptr(), Wide::new(name).ptr());
-    }
-}
-
-/// Deletes a key and everything under it. Refuses short paths, where a typo would do real harm.
-pub fn delete_tree(key: &str) {
-    if key.matches('\\').count() < 3 {
-        return;
-    }
-    unsafe {
-        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, Wide::new(key).ptr());
-    }
 }
 
 /// Whether Windows is set to dark mode for apps.

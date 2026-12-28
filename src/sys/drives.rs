@@ -98,7 +98,7 @@ fn from_outside(root: &str) -> bool {
         let Ok(h) = CreateFileW(Wide::new(format!("\\\\.\\{name}")).ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) else { return false };
         let ok = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, Some(&q as *const _ as _), size_of_val(&q) as u32, Some(&mut d as *mut _ as _), size_of_val(&d) as u32, None, None).is_ok();
         let _ = CloseHandle(h);
-        ok && matches!(d.BusType, BusTypeUsb | BusType1394)
+        ok && [BusTypeUsb, BusType1394].contains(&d.BusType)
     }
 }
 

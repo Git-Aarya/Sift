@@ -30,7 +30,7 @@ pub struct Desktop {
 /// Keys the way Windows keeps them in a shortcut file, and back.
 fn from_windows(v: u16) -> Option<Key> {
     let m = v >> 8;
-    (v & 0xff != 0).then(|| Key { code: v & 0xff, shift: m & 1 != 0, ctrl: m & 2 != 0, alt: m & 4 != 0 })
+    (v & 0xff != 0).then_some(Key { code: v & 0xff, shift: m & 1 != 0, ctrl: m & 2 != 0, alt: m & 4 != 0 })
 }
 fn to_windows(k: Key) -> u16 {
     // Arrows and the keys around them have doubles on the number pad and are marked for that.

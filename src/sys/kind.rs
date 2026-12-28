@@ -92,14 +92,6 @@ impl Kind {
         })
     }
 
-    /// Kinds Windows can usually make a picture of.
-    pub fn has_thumbnail(self) -> bool {
-        matches!(self, Kind::Image | Kind::Video | Kind::Pdf | Kind::Document | Kind::Sheet | Kind::Slides | Kind::Audio | Kind::Model | Kind::Ebook | Kind::Font)
-    }
-    /// Files that carry their own icon.
-    pub fn has_own_icon(self) -> bool {
-        matches!(self, Kind::App | Kind::Installer | Kind::Shortcut)
-    }
     /// Pictures, sound and the like, which hold no words to search for.
     pub fn is_media(self) -> bool {
         matches!(self, Kind::Image | Kind::Video | Kind::Audio | Kind::Archive | Kind::App | Kind::Installer | Kind::Font | Kind::Model | Kind::DiskImage | Kind::System)

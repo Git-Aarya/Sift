@@ -680,7 +680,7 @@ impl App {
 
     pub fn in_explorer(&mut self) {
         let p = self.here();
-        let args = match (p.on_disk().then(|| p.chosen_paths()).unwrap_or_default().first(), p.place.folder()) {
+        let args = match (p.chosen_paths().first().filter(|_| p.on_disk()), p.place.folder()) {
             (Some(f), _) => format!("/select,\"{}\"", f.to_string_lossy()),
             (None, Some(d)) => format!("\"{}\"", d.to_string_lossy()),
             _ => String::new(),

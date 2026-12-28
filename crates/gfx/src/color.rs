@@ -120,7 +120,7 @@ impl Color {
         match s.len() {
             3 => {
                 let (r, g, b) = (v >> 8, v >> 4 & 15, v & 15);
-                Some(Color::hex(r * 17 << 16 | g * 17 << 8 | b * 17))
+                Some(Color::hex((r << 16 | g << 8 | b) * 17))
             }
             6 => Some(Color::hex(v)),
             8 => Some(Color(v >> 8 | (v & 255) << 24)),

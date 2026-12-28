@@ -233,7 +233,6 @@ impl App {
             Bar::Preview => self.look.now.as_mut().map(|v| (&mut v.scroll, v.area)),
             Bar::Note(n) => self.notes.scroll(n),
             Bar::Field(name) => self.form.fields.get_mut(name).and_then(|f| f.lines.as_mut().map(|l| (&mut l.scroll, f.area))),
-            _ => None,
         }
     }
 
@@ -1152,7 +1151,7 @@ impl App {
             return;
         }
         // The same letter again moves on to the next match.
-        let same = want.chars().all(|c| Some(c) == want.chars().next());
+        let same = want.chars().all(|c| want.starts_with(c));
         let want = if same { want[..want.chars().next().map_or(0, char::len_utf8)].to_string() } else { want };
         let from = p.cursor.map_or(0, |c| c + (same || want.chars().count() == 1) as usize);
         let hit = (0..n).map(|k| (from + k) % n).find(|&pos| p.list.name(p.row(pos)).to_lowercase().starts_with(&want));

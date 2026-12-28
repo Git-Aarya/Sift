@@ -9,7 +9,7 @@ use super::arrange::Section;
 use super::chrome::MORE_CRUMBS;
 use super::pane::Pane;
 use super::place::Place;
-use super::{App, Focus};
+use super::App;
 use crate::cmd::{Cmd, Key};
 use crate::config::{Column, Group, Mode};
 use crate::sys::kind::Kind;
@@ -865,12 +865,6 @@ impl App {
         v
     }
 
-    pub fn close_menu(&mut self) {
-        self.menu = None;
-        if self.focus == Focus::Path && self.path.field.text.is_empty() {
-            self.focus = Focus::Files;
-        }
-    }
 }
 
 #[cfg(test)]

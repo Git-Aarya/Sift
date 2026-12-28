@@ -20,11 +20,9 @@ pub enum Wid {
 
     Tab(u16),
     TabClose(u16),
-    NewTab,
 
     Side(u16),
     SideFold(u16),
-    SideAction(u16),
     SideBlank,
     SideEdge,
 
@@ -52,7 +50,6 @@ pub enum Wid {
     StripBlank(u8, u8),
     /// The right edge of a column.
     StripEdge(u8, u8),
-    FilterField(u8),
     FilterClear(u8),
     PaneEdge,
     /// A button on a page that stands in for a file list.
@@ -113,7 +110,6 @@ pub enum Bar {
     Strip(u8, u8),
     Preview,
     Palette,
-    Page,
     Menu(u8),
     Dialog,
     /// A field with several lines.

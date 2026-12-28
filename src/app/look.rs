@@ -256,7 +256,7 @@ fn on_squares(px: &mut [u32], w: usize, side: usize, dark: bool) {
     let (a, b) = if dark { (0xff50535bu32, 0xff5c5f68u32) } else { (0xffffffff, 0xffe6e8ec) };
     for (y, row) in px.chunks_exact_mut(w.max(1)).enumerate() {
         for (x, p) in row.iter_mut().enumerate().filter(|(_, p)| **p >> 24 < 255) {
-            let back = if (x / side + y / side) % 2 == 0 { a } else { b };
+            let back = if (x / side + y / side).is_multiple_of(2) { a } else { b };
             *p = gfx::over(back, *p);
         }
     }

@@ -78,9 +78,8 @@ pub struct Form {
     lines: Option<(u32, Rc<dyn Fn(&mut App, u32, Press)>)>,
     /// Text being typed, by the name of its field.
     pub fields: FxMap<&'static str, Field>,
-    /// What to do after a field changed, and when Enter is pressed in it.
+    /// What to do after a field changed.
     edits: Vec<(&'static str, Do)>,
-    enters: Vec<(&'static str, Do)>,
     /// Where the next row goes. Only its position and width count.
     pub at: Rect,
     /// Rows sit on a card, as in the settings. Dialogs are cards already.
@@ -129,7 +128,6 @@ impl Form {
         self.checks.clear();
         self.lines = None;
         self.edits.clear();
-        self.enters.clear();
         self.card = None;
         self.card_at = 0;
     }
@@ -381,11 +379,6 @@ impl App {
     pub fn on_edit(&mut self, name: &'static str, f: impl Fn(&mut App) + 'static) {
         self.form.edits.push((name, Rc::new(f)));
     }
-    /// What Enter does in a field, in place of the dialog's main button.
-    pub fn on_enter(&mut self, name: &'static str, f: impl Fn(&mut App) + 'static) {
-        self.form.enters.push((name, Rc::new(f)));
-    }
-
     pub fn f_switch(&mut self, label: &str, note: &str, on: bool, f: impl Fn(&mut App) + 'static) {
         if self.f_skip(&[label, note]) {
             return;
@@ -1011,10 +1004,7 @@ impl App {
                 self.ui.focus = Wid::Line(to);
                 self.stepped();
             }
-            (Wid::Field(name), 0x0d) if mine => match self.form.enters.iter().find(|e| e.0 == name).map(|e| e.1.clone()) {
-                Some(f) => f(self),
-                None => return false,
-            },
+            (Wid::Field(_), 0x0d) if mine => return false,
             (Wid::Act(i), 0x0d) if mine && (self.form.checks.contains(&id) || self.takes_enter() && self.form.groups.iter().any(|g| g.contains(&i))) => return false,
             (Wid::Act(_), 0x0d | 0x20) if mine => self.form_click(id),
             (Wid::Act(i), 0x25..=0x28) if (sideways || !page) && self.form.groups.iter().any(|g| g.contains(&i)) => {

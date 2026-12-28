@@ -139,7 +139,6 @@ pub struct Pane {
     /// Row numbers in the order they are shown.
     pub order: Vec<u32>,
     pub groups: Vec<Section>,
-    pub folded: FxSet<String>,
     pub flow: Flow,
     /// The list on screen, and the part of it that scrolls.
     pub area: Rect,
@@ -197,7 +196,6 @@ impl Pane {
             own_view: false,
             order: Vec::new(),
             groups: Vec::new(),
-            folded: FxSet::default(),
             flow: Flow::default(),
             area: Rect::default(),
             scroll: Scroll::default(),

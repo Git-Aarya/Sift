@@ -447,7 +447,7 @@ pub fn rename_all_with(
                 (tmp, to)
             };
             let done = history.len();
-            let go_on = done % 32 != 0 || step(done, total);
+            let go_on = !done.is_multiple_of(32) || step(done, total);
             let tried = if go_on { rename(a, b, false) } else { Err(Error::Stopped) };
             if let Err(e) = tried {
                 for (a, b) in history.into_iter().rev() {

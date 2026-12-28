@@ -467,17 +467,6 @@ impl Ui {
         }
     }
 
-    /// A small rounded label.
-    pub fn chip(&mut self, s: &str, x: f32, cy: f32, fill: Color, ink: Color) -> f32 {
-        let f = self.f.tiny;
-        let w = self.c.measure(s, f) + 12.0;
-        let h = 18.0;
-        let r = Rect::new(x, cy - h * 0.5, w, h);
-        self.c.round(r, h * 0.5, fill);
-        self.c.text(s, r, f, Align::Center, ink);
-        w
-    }
-
     /// A floating panel: shadow, fill and a thin edge.
     pub fn panel(&mut self, r: Rect, radius: f32) {
         let (sh, fill, edge) = (self.t.shadow, self.t.raised, self.t.border);

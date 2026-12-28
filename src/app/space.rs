@@ -579,7 +579,7 @@ impl App {
                 match i {
                     Some(i) => self.space_block(&b.kids[i], k, whole, level + 1),
                     None => {
-                        let c = self.ui.t.surface.mix(color, if dark { 0.34 } else { 0.34 });
+                        let c = self.ui.t.surface.mix(color, 0.34);
                         self.ui.c.round(k, 4.0f32.min(k.w * 0.3).min(k.h * 0.3), c);
                     }
                 }

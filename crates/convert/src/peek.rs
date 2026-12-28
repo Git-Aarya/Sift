@@ -385,7 +385,7 @@ mod tests {
         std::fs::write(&p, "0123456789\n".repeat(200_000)).unwrap();
         let end = peek(&p, "grow.log", How::Auto, None, true, &c).unwrap();
         assert_eq!(end.to, end.size);
-        assert!(end.from > 0 && end.from % 11 == 0);
+        assert!(end.from > 0 && end.from.is_multiple_of(11));
         std::fs::remove_file(p).unwrap();
     }
 

@@ -229,7 +229,7 @@ fn blocks(lines: &[Line], links: &Links, depth: u32) -> Vec<Block> {
                     if l.trim().is_empty() {
                         // A gap only belongs to the item when more of it follows.
                         let more = lines[i..].iter().find(|l| !l.1.trim().is_empty());
-                        if !more.is_some_and(|m| indent(m.1) >= text) {
+                        if more.is_none_or(|m| indent(m.1) < text) {
                             break;
                         }
                         inner.push((n, ""));
