@@ -142,6 +142,7 @@ impl App {
             Wid::Side(i) => self.side.rows.get(i as usize).and_then(|r| r.place()).map(|p| self.target_of(p)).unwrap_or_default(),
             Wid::Crumb(s, i) => panes.get(s as usize).and_then(|p| p.place.trail().get(i as usize).cloned()).map(|p| self.target_of(&p)).unwrap_or_default(),
             Wid::Tab(i) => self.tabs.get(i as usize).map(|t| self.target_of(&t.pane().place)).unwrap_or_default(),
+            Wid::Act(_) => self.place_of(id).map(|p| self.target_of(p)).unwrap_or_default(),
             _ => Target::Nowhere,
         };
         let id = match id {
@@ -267,7 +268,7 @@ impl App {
         let wait = match wid {
             Wid::Tab(i) if i as usize != self.tab => 0.6,
             Wid::Row(..) | Wid::Crumb(..) => 1.0,
-            Wid::Side(_) => 1.2,
+            Wid::Side(_) | Wid::Act(_) => 1.2,
             _ => return,
         };
         if waited < wait {
