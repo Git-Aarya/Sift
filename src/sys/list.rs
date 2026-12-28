@@ -1,0 +1,312 @@
+//! Reading folders, and the compact table every view in the app is built on.
+
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::*;
+use windows::Win32::Storage::FileSystem::*;
+
+use super::fmt::Ticks;
+use super::kind::{self, Kind};
+use super::wide::{os, push_name, Wide};
+
+/// Size not known, as for a folder that hasn't been measured.
+pub const UNKNOWN: u64 = u64::MAX;
+
+pub const HIDDEN: u32 = 0x2;
+pub const SYSTEM: u32 = 0x4;
+pub const DIRECTORY: u32 = 0x10;
+pub const READONLY: u32 = 0x1;
+pub const REPARSE: u32 = 0x400;
+/// The contents are in the cloud and would be downloaded on opening.
+pub const CLOUD_ONLY: u32 = 0x0040_0000 | 0x0004_0000 | 0x1000;
+/// "Always keep on this device".
+pub const PINNED: u32 = 0x0008_0000;
+
+/// One row. 48 bytes, so a folder with 100,000 files takes about 5 MB plus its names.
+#[derive(Clone, Copy, Debug)]
+pub struct Entry {
+    pub size: u64,
+    pub modified: Ticks,
+    pub created: Ticks,
+    pub attrs: u32,
+    /// Which of [`Listing::dirs`] this is in.
+    pub dir: u32,
+    name_at: u32,
+    name_len: u16,
+    ext_len: u8,
+    pub kind: Kind,
+    /// A symbolic link or junction, as opposed to a cloud placeholder.
+    pub link: bool,
+}
+
+impl Entry {
+    pub fn is_dir(&self) -> bool {
+        self.attrs & DIRECTORY != 0
+    }
+    pub fn is_hidden(&self) -> bool {
+        self.attrs & HIDDEN != 0
+    }
+    pub fn known_size(&self) -> Option<u64> {
+        (self.size != UNKNOWN).then_some(self.size)
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct Listing {
+    pub entries: Vec<Entry>,
+    /// One folder for a normal listing. Several for search results, tags and the like.
+    pub dirs: Vec<PathBuf>,
+    names: Vec<u8>,
+    /// For cloud and mail listings: one item per entry, in the same order.
+    pub remote: Vec<connect::Item>,
+}
+
+/// What to fill in for a new row.
+#[derive(Clone, Copy, Default)]
+pub struct Meta {
+    pub size: u64,
+    pub modified: Ticks,
+    pub created: Ticks,
+    pub attrs: u32,
+    pub dir: u32,
+    pub link: bool,
+}
+
+impl Listing {
+    pub fn of(dir: PathBuf) -> Self {
+        Self { dirs: vec![dir], ..Default::default() }
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn push(&mut self, name: &str, m: Meta) {
+        let at = self.names.len();
+        self.names.extend_from_slice(name.as_bytes());
+        self.add(at, m);
+    }
+    pub fn push_wide(&mut self, name: &[u16], m: Meta) {
+        let at = self.names.len();
+        push_name(&mut self.names, name);
+        self.add(at, m);
+    }
+    pub fn push_os(&mut self, name: &std::ffi::OsStr, m: Meta) {
+        let at = self.names.len();
+        self.names.extend_from_slice(name.as_encoded_bytes());
+        self.add(at, m);
+    }
+    fn add(&mut self, at: usize, m: Meta) {
+        let name = &self.names[at..];
+        let dir = m.attrs & DIRECTORY != 0;
+        let ext = if dir { &[][..] } else { extension(name) };
+        let kind = if dir { Kind::Folder } else { kind::of(ext) };
+        let (ext_len, name_len) = (ext.len() as u8, name.len().min(u16::MAX as usize) as u16);
+        self.entries.push(Entry { size: if dir && m.size == 0 { UNKNOWN } else { m.size }, modified: m.modified, created: m.created, attrs: m.attrs, dir: m.dir, name_at: at as u32, name_len, ext_len, kind, link: m.link });
+    }
+
+    pub fn name_bytes(&self, i: usize) -> &[u8] {
+        let e = &self.entries[i];
+        &self.names[e.name_at as usize..][..e.name_len as usize]
+    }
+    pub fn name(&self, i: usize) -> Cow<'_, str> {
+        String::from_utf8_lossy(self.name_bytes(i))
+    }
+    /// The extension without its dot. Empty for folders and names such as `.gitignore`.
+    pub fn ext(&self, i: usize) -> &[u8] {
+        let n = self.name_bytes(i);
+        &n[n.len() - self.entries[i].ext_len as usize..]
+    }
+    pub fn path(&self, i: usize) -> PathBuf {
+        match self.dirs.get(self.entries[i].dir as usize) {
+            Some(d) => d.join(os(self.name_bytes(i))),
+            None => PathBuf::from(os(self.name_bytes(i))),
+        }
+    }
+    pub fn find(&self, name: &std::ffi::OsStr) -> Option<usize> {
+        let n = name.as_encoded_bytes();
+        (0..self.len()).find(|&i| self.name_bytes(i).eq_ignore_ascii_case(n))
+    }
+    pub fn bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<Entry>() + self.names.capacity()
+    }
+    pub fn shrink(&mut self) {
+        self.entries.shrink_to_fit();
+        self.names.shrink_to_fit();
+    }
+}
+
+/// The part after the last dot, unless that dot starts the name or the rest is too long to be one.
+pub fn extension(name: &[u8]) -> &[u8] {
+    match name.iter().rposition(|&c| c == b'.') {
+        Some(0) | None => &[],
+        Some(i) => {
+            let e = &name[i + 1..];
+            if e.len() > 16 || e.contains(&b' ') {
+                &[]
+            } else {
+                e
+            }
+        }
+    }
+}
+
+/// Why a folder couldn't be shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    NotFound,
+    Denied,
+    /// A network place or a drive that isn't there right now.
+    Offline,
+    NotAFolder,
+    Other(String),
+}
+
+impl Trouble {
+    pub fn from_code(code: WIN32_ERROR) -> Self {
+        match code {
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_INVALID_NAME => Trouble::NotFound,
+            ERROR_ACCESS_DENIED | ERROR_LOGON_FAILURE => Trouble::Denied,
+            ERROR_BAD_NETPATH | ERROR_BAD_NET_NAME | ERROR_NETNAME_DELETED | ERROR_NOT_READY | ERROR_NETWORK_UNREACHABLE | ERROR_HOST_UNREACHABLE | ERROR_SEM_TIMEOUT | ERROR_UNEXP_NET_ERR | ERROR_REM_NOT_LIST | ERROR_CONNECTION_UNAVAIL => Trouble::Offline,
+            ERROR_DIRECTORY => Trouble::NotAFolder,
+            c => Trouble::Other(windows::core::Error::from(c).message()),
+        }
+    }
+    pub fn text(&self) -> (&str, &str) {
+        match self {
+            Trouble::NotFound => ("This folder isn't here any more", "It may have been moved, renamed or deleted."),
+            Trouble::Denied => ("You don't have access to this folder", "Windows only lets some accounts open it."),
+            Trouble::Offline => ("This place isn't available", "Check the connection or plug the drive back in, then try again."),
+            Trouble::NotAFolder => ("This isn't a folder", ""),
+            Trouble::Other(m) => ("This folder couldn't be opened", m),
+        }
+    }
+}
+
+fn last() -> WIN32_ERROR {
+    unsafe { GetLastError() }
+}
+
+struct Handle(HANDLE);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Reads a folder. Slow ones (network drives, mostly) report what they have so far through
+/// `partial`, which returns false to stop early.
+pub fn read(dir: &Path, partial: &mut dyn FnMut(&Listing) -> bool) -> Result<Listing, Trouble> {
+    let path = Wide::path(dir);
+    let mut out = Listing::of(dir.to_path_buf());
+    let h = unsafe { CreateFileW(path.ptr(), FILE_LIST_DIRECTORY.0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, None) }.map_err(|_| Trouble::from_code(last()))?;
+    let h = Handle(h);
+    // u64s, because the records in it must be aligned to 8 bytes.
+    let mut buf = vec![0u64; 8192];
+    let bytes = (buf.len() * 8) as u32;
+    let start = Instant::now();
+    let mut next_report = Duration::from_millis(200);
+    let mut class = FileFullDirectoryRestartInfo;
+    loop {
+        if unsafe { GetFileInformationByHandleEx(h.0, class, buf.as_mut_ptr() as *mut _, bytes) }.is_err() {
+            match last() {
+                ERROR_NO_MORE_FILES => break,
+                // An empty drive root has no "." entry and says it found nothing.
+                ERROR_FILE_NOT_FOUND if class == FileFullDirectoryRestartInfo => break,
+                c if out.is_empty() => return Err(Trouble::from_code(c)),
+                // Part of a listing is worth more than an error page.
+                _ => break,
+            }
+        }
+        class = FileFullDirectoryInfo;
+        let mut at = 0usize;
+        loop {
+            // Windows filled the buffer with a chain of these, each at an aligned offset.
+            let e = unsafe { &*((buf.as_ptr() as *const u8).add(at) as *const FILE_FULL_DIR_INFO) };
+            let name = unsafe { std::slice::from_raw_parts(e.FileName.as_ptr(), e.FileNameLength as usize / 2) };
+            if name != [46] && name != [46, 46] {
+                out.push_wide(name, Meta { size: e.EndOfFile as u64, modified: e.LastWriteTime, created: e.CreationTime, attrs: e.FileAttributes, dir: 0, link: is_link(e.FileAttributes, e.EaSize) });
+            }
+            if e.NextEntryOffset == 0 {
+                break;
+            }
+            at += e.NextEntryOffset as usize;
+        }
+        if start.elapsed() > next_report {
+            next_report = start.elapsed() + Duration::from_millis(500);
+            if !partial(&out) {
+                break;
+            }
+        }
+    }
+    out.shrink();
+    Ok(out)
+}
+
+/// For reparse points, Windows puts the tag where the size of extended attributes would go.
+fn is_link(attrs: u32, tag: u32) -> bool {
+    const SYMLINK: u32 = 0xA000_000C;
+    const MOUNT_POINT: u32 = 0xA000_0003;
+    attrs & REPARSE != 0 && matches!(tag, SYMLINK | MOUNT_POINT)
+}
+
+/// Details of a single path.
+pub fn stat(path: &Path) -> Result<Meta, Trouble> {
+    let mut d = WIN32_FILE_ATTRIBUTE_DATA::default();
+    unsafe { GetFileAttributesExW(Wide::path(path).ptr(), GetFileExInfoStandard, &mut d as *mut _ as *mut _) }.map_err(|_| Trouble::from_code(last()))?;
+    let t = |f: FILETIME| (f.dwHighDateTime as i64) << 32 | f.dwLowDateTime as i64;
+    Ok(Meta { size: (d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64, modified: t(d.ftLastWriteTime), created: t(d.ftCreationTime), attrs: d.dwFileAttributes, dir: 0, link: false })
+}
+
+/// Lists files given by full path, such as recent files or search results. Missing ones are left out.
+pub fn from_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Listing {
+    let mut out = Listing::default();
+    let mut seen: std::collections::HashMap<PathBuf, u32> = Default::default();
+    for p in paths {
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { continue };
+        let Ok(mut m) = stat(p) else { continue };
+        m.dir = *seen.entry(dir.to_path_buf()).or_insert_with(|| {
+            out.dirs.push(dir.to_path_buf());
+            out.dirs.len() as u32 - 1
+        });
+        out.push_os(name, m);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_folder() {
+        let dir = std::env::temp_dir().join(format!("list-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub folder")).unwrap();
+        for i in 0..1500 {
+            std::fs::write(dir.join(format!("file {i}.txt")), vec![b'x'; i % 7]).unwrap();
+        }
+        std::fs::write(dir.join("naïve 日本.PNG"), b"12345").unwrap();
+        let l = read(&dir, &mut |_| true).unwrap();
+        assert_eq!(l.len(), 1502);
+        let i = l.find("NAÏVE 日本.PNG".as_ref()).or_else(|| l.find("naïve 日本.PNG".as_ref())).unwrap();
+        assert_eq!((l.entries[i].size, l.entries[i].kind, l.ext(i)), (5, Kind::Image, &b"PNG"[..]));
+        assert_eq!(l.path(i), dir.join("naïve 日本.PNG"));
+        let d = l.find("sub folder".as_ref()).unwrap();
+        assert!(l.entries[d].is_dir() && l.entries[d].known_size().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(read(&dir, &mut |_| true).err(), Some(Trouble::NotFound));
+    }
+
+    #[test]
+    fn extensions() {
+        for (n, e) in [("a.txt", "txt"), (".gitignore", ""), ("a.tar.gz", "gz"), ("none", ""), ("Dr. No and friends", ""), ("x.", "")] {
+            assert_eq!(extension(n.as_bytes()), e.as_bytes(), "{n}");
+        }
+    }
+}
