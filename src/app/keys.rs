@@ -97,7 +97,7 @@ impl App {
 
     pub fn settings_keyboard(&mut self) {
         if self.form.seek.is_empty() {
-            self.f_note("Click a command to change its shortcut. Everything can be done without a mouse: Tab moves between controls, the arrow keys move within lists, and Alt on its own shows a letter on everything that can be pressed.");
+            self.f_note("Click a command to change its shortcut. Everything can be done without a mouse: Tab moves between controls, the arrow keys move within lists, and Alt on its own shows a letter on everything that can be pressed. In the sidebar and in lists, Alt+Up and Alt+Down move a row.");
             self.f_gap(4.0);
         }
         for (title, _, list) in groups() {
