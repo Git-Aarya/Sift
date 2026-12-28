@@ -301,8 +301,6 @@ config! {
     zoom: f32 = 1.0,
     density: Density = Density::Cozy,
     corner: f32 = 10.0,
-    /// Lets the desktop colours show through the window's edges (Mica).
-    glass: bool = false,
     animations: bool = true,
     /// Uses the icons Windows would show instead of Sift's own.
     system_icons: bool = false,
