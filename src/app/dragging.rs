@@ -1,7 +1,7 @@
 //! What happens when something is dragged over the window, whether it comes from here or from
 //! another program.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use gfx::Rect;
 
@@ -46,10 +46,28 @@ pub struct Over {
     since: f64,
     /// The second mouse button asks what to do instead of just doing it.
     right: bool,
+    /// Whether the target is on the drive the files are on.
+    same: bool,
+}
+
+/// Whether going there takes no copying. The drive is only asked when the letter is the same, as
+/// a folder can lead to another drive.
+fn is_near(paths: &[PathBuf], to: &Path) -> bool {
+    let drive = |p: &Path| match p.components().next() {
+        Some(Component::Prefix(x)) => Some(x.as_os_str().to_ascii_lowercase()),
+        _ => None,
+    };
+    let local = matches!(to.components().next(), Some(Component::Prefix(x)) if matches!(x.kind(), Prefix::Disk(_)));
+    let mut last = None;
+    paths.iter().all(|p| {
+        let new = last != p.parent();
+        last = p.parent();
+        drive(p) == drive(to) && (!new || !local || fileops::same_drive(p, to))
+    })
 }
 
 /// What to do with files at the end of a drag.
-fn effect(paths: &[PathBuf], inner: bool, to: &Target, held: Held) -> Effect {
+fn effect(paths: &[PathBuf], inner: bool, to: &Target, near: bool, held: Held) -> Effect {
     match to {
         Target::Nowhere => Effect::None,
         Target::Bin if inner || paths.is_empty() => Effect::None,
@@ -67,17 +85,13 @@ fn effect(paths: &[PathBuf], inner: bool, to: &Target, held: Held) -> Effect {
                 return Effect::None;
             }
             let home = paths.iter().all(|p| p.parent().is_some_and(|d| path_key(d) == key));
-            let drive = |p: &Path| match p.components().next() {
-                Some(Component::Prefix(x)) => Some(x.as_os_str().to_ascii_lowercase()),
-                _ => None,
-            };
             if held.alt || held.ctrl && held.shift {
                 Effect::Link
             } else if held.ctrl {
                 Effect::Copy
             } else if home {
                 Effect::None
-            } else if held.shift || paths.iter().all(|p| drive(p) == drive(to)) {
+            } else if held.shift || near {
                 Effect::Move
             } else {
                 Effect::Copy
@@ -164,9 +178,11 @@ impl App {
         self.menu = None;
         // A dialog wants an answer first.
         let (wid, target) = if self.dialogs.is_empty() { self.target_at(x, y, paths) } else { Default::default() };
-        let e = effect(paths, self.carried.is_some(), &target, held);
+        let known = self.over.as_ref().filter(|o| o.target == target).map(|o| o.same);
+        let same = known.unwrap_or_else(|| matches!(&target, Target::Folder(to) if is_near(paths, to)));
+        let e = effect(paths, self.carried.is_some(), &target, same, held);
         let since = self.over.as_ref().filter(|o| o.wid == wid).map_or(self.ui.now, |o| o.since);
-        self.over = Some(Over { paths: paths.to_vec(), target, effect: e, wid, since, right: held.right });
+        self.over = Some(Over { paths: paths.to_vec(), target, effect: e, wid, since, right: held.right, same });
         e
     }
 
@@ -368,7 +384,7 @@ mod tests {
         let p = |s: &str| vec![PathBuf::from(s)];
         let to = |s: &str| Target::Folder(s.into());
         let plain = Held::default();
-        let e = |from: &str, dest: &str, h: Held| effect(&p(from), false, &to(dest), h);
+        let e = |from: &str, dest: &str, h: Held| effect(&p(from), false, &to(dest), from[..1] == dest[..1], h);
         assert_eq!(e("C:\\a\\x.txt", "C:\\b", plain), Effect::Move);
         assert_eq!(e("C:\\a\\x.txt", "D:\\b", plain), Effect::Copy);
         assert_eq!(e("C:\\a\\x.txt", "D:\\b", Held { shift: true, ..plain }), Effect::Move);
@@ -378,8 +394,13 @@ mod tests {
         assert_eq!(e("C:\\a\\x.txt", "C:\\A", Held { ctrl: true, ..plain }), Effect::Copy, "a second copy");
         assert_eq!(e("C:\\a", "C:\\a\\b", plain), Effect::None, "not into itself");
         assert_eq!(e("C:\\a", "C:\\ab", plain), Effect::Move);
-        assert_eq!(effect(&[], false, &to("C:\\a"), plain), Effect::Copy, "text and pictures become files");
-        assert_eq!(effect(&p("C:\\z.zip"), false, &Target::Zip { file: "C:\\z.zip".into(), inner: String::new() }, plain), Effect::None);
-        assert_eq!(effect(&p("C:\\x"), false, &Target::Bin, plain), Effect::Move);
+        assert_eq!(e("C:\\a\\x.txt", "C:\\b", plain), Effect::Move);
+        assert_eq!(effect(&p("C:\\a\\x.txt"), false, &to("C:\\stick"), false, plain), Effect::Copy, "a folder that leads to another drive");
+        assert_eq!(effect(&[], false, &to("C:\\a"), false, plain), Effect::Copy, "text and pictures become files");
+        assert_eq!(effect(&p("C:\\z.zip"), false, &Target::Zip { file: "C:\\z.zip".into(), inner: String::new() }, false, plain), Effect::None);
+        assert_eq!(effect(&p("C:\\x"), false, &Target::Bin, false, plain), Effect::Move);
+        let here = std::env::temp_dir();
+        assert!(is_near(&[here.join("a.txt"), here.join("b.txt")], &here));
+        assert!(!is_near(&p("C:\\a.txt"), Path::new("D:\\")));
     }
 }
