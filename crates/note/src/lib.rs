@@ -385,13 +385,28 @@ pub fn toggle(text: &str, line: usize) -> Option<String> {
 pub fn todos(text: &str) -> (usize, usize) {
     let mut count = [0; 2];
     for (_, line, code) in source(text) {
-        if !code {
-            if let Block::Todo(done) = prefix(line).block {
-                count[done as usize] += 1
-            }
+        let p = prefix(line);
+        if let (false, Block::Todo(done), false) = (code, p.block, p.body.trim().is_empty()) {
+            count[done as usize] += 1
         }
     }
     (count[0], count[1])
+}
+/// The text without marks of a list at its end that nobody wrote anything after. Enter makes one
+/// more than people need.
+pub fn without_empty_end(mut text: &str) -> &str {
+    while let Some((at, line, false)) = source(text).filter(|l| !l.1.trim().is_empty()).last() {
+        let p = prefix(line);
+        let mark = matches!(
+            p.block,
+            Block::Todo(_) | Block::Bullet | Block::Number(_) | Block::Quote
+        );
+        if !mark || !p.body.trim().is_empty() {
+            break;
+        }
+        text = &text[..at];
+    }
+    text.trim_end()
 }
 fn plain(line: Line) -> String {
     line.spans.into_iter().map(|p| p.text).collect()
@@ -401,6 +416,7 @@ pub fn open_todos(text: &str) -> Vec<(usize, String)> {
         .into_iter()
         .filter(|l| l.block == Block::Todo(false))
         .map(|l| (l.at, plain(l)))
+        .filter(|l| !l.1.trim().is_empty())
         .collect()
 }
 pub fn first_words(text: &str, most: usize) -> String {
@@ -519,12 +535,31 @@ mod tests {
             open_todos(s),
             [(2, "next".to_string()), (3, "item".to_string())]
         );
+        // A box without words is nothing to do.
+        assert_eq!(todos("- [ ] a\n- [ ] \n- [x]\n- [ ] b"), (2, 0));
+        assert_eq!(open_todos("- [ ] a\n- [ ]\n- [ ] b").len(), 2);
         assert_eq!(toggle(s, 1).unwrap(), s.replace("[X]", "[ ]"));
         assert_eq!(toggle(s, 2).unwrap(), s.replacen("[ ]", "[x]", 1));
         assert!(toggle(s, 6).is_none());
         assert_eq!(first_words("\n---\n# **Hello** world example", 9), "Hello…");
         assert_eq!(first_words("雪雪雪", 2), "雪…");
         assert_eq!(first_words("abc", 0), "");
+    }
+    #[test]
+    fn empty_marks_at_the_end() {
+        for (text, left) in [
+            ("- [ ] a\n- [ ] b\n- [ ] ", "- [ ] a\n- [ ] b"),
+            ("- a\n  - \n\n- ", "- a"),
+            ("3. a\r\n4. ", "3. a"),
+            ("- [ ] ", ""),
+            ("It was in\n2026.", "It was in\n2026."),
+            ("a\n-", "a\n-"),
+            ("- [ ] a\n- [ ] \n- [ ] c  \n", "- [ ] a\n- [ ] \n- [ ] c"),
+            ("\x60\x60\x60\n- ", "\x60\x60\x60\n-"),
+            ("", ""),
+        ] {
+            assert_eq!(without_empty_end(text), left, "{text:?}");
+        }
     }
     #[test]
     fn list_enter() {
