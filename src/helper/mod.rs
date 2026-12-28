@@ -331,6 +331,10 @@ impl App {
 
     /// Says something about a request that is already running.
     pub fn tell_helper(&mut self, role: Role, id: u32, ask: &Ask) -> bool {
+        #[cfg(test)]
+        if !crate::app::random::may(ask) {
+            return false;
+        }
         let now = self.ui.now;
         let h = &mut self.helpers.all[role as usize];
         h.since = now;

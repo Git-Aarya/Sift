@@ -35,6 +35,8 @@ mod repo;
 pub mod run;
 pub mod keeper;
 #[cfg(test)]
+pub mod random;
+#[cfg(test)]
 pub mod stage;
 pub mod renaming;
 pub mod tidying;
