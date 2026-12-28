@@ -24,6 +24,8 @@ pub struct Job {
     pub now: String,
     pub p: Progress,
     pub paused: bool,
+    /// Nobody asked for it, so it doesn't ask anything either.
+    pub quiet: bool,
     since: f64,
     /// Bytes per second, evened out, and when and where that was last measured.
     rate: f64,
@@ -155,7 +157,7 @@ impl App {
 
     fn push_job(&mut self, id: u32, title: String, ch: char, ctl: Ctl) {
         let now = self.ui.now;
-        self.jobs.push(Job { id, title, glyph: ch, now: String::new(), p: Progress::default(), paused: false, since: now, rate: 0.0, seen: (now, 0), ctl, classic: None });
+        self.jobs.push(Job { id, title, glyph: ch, now: String::new(), p: Progress::default(), paused: false, quiet: false, since: now, rate: 0.0, seen: (now, 0), ctl, classic: None });
         self.ui.wake_in(SHOW_AFTER + 0.02);
     }
 
@@ -228,6 +230,9 @@ impl App {
 
     /// Two files want the same name.
     fn ask_clash(&mut self, id: u32, c: Clash) {
+        if self.job(id).is_some_and(|j| j.quiet) {
+            return self.tell_job(id, Ask::Answer { answer: Answer::KeepBoth, all: true });
+        }
         let all = Rc::new(Cell::new(false));
         let name = c.dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let place = c.dest.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| c.dest.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
@@ -272,6 +277,9 @@ impl App {
 
     /// Something went wrong with one file.
     fn ask_trouble(&mut self, id: u32, path: PathBuf, text: String, denied: bool) {
+        if self.job(id).is_some_and(|j| j.quiet) {
+            return self.tell_job(id, Ask::Retry { retry: Retry::Skip, all: true });
+        }
         let all = Rc::new(Cell::new(false));
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
         let many = self.job(id).is_some_and(|j| j.p.counting || j.p.total_files != 1);
