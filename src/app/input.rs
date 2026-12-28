@@ -216,7 +216,7 @@ impl App {
     fn scroll_of(&mut self, bar: Bar) -> Option<(&mut Scroll, Rect)> {
         match bar {
             Bar::Side => Some((&mut self.side.scroll, self.side.area)),
-            Bar::Pane(s) => self.side_pane(s).map(|p| (&mut p.scroll, p.area)),
+            Bar::Pane(s) => self.side_pane(s).map(|p| (&mut p.scroll, p.compare.as_ref().map_or(p.area, |c| c.body))),
             Bar::Strip(s, n) => {
                 let t = &mut self.tabs[self.tab];
                 let id = t.panes.get(s as usize)?.id;
@@ -313,6 +313,10 @@ impl App {
         // Text stays marked while a menu or a button does something with it.
         if !matches!(id, Wid::Look(_) | Wid::Menu(..) | Wid::Solid | Wid::Bar(Bar::Preview)) {
             self.look_unmark();
+        }
+        if b == Mouse::Left && self.dialogs.is_empty() && self.palette.is_none() && self.compare_press(id, clicks, m) {
+            self.ui.down = Wid::None;
+            return;
         }
         if b == Mouse::Right {
             match id {
@@ -752,6 +756,10 @@ impl App {
         }
         for p in self.tabs[self.tab].lists_mut() {
             if p.area.contains(x, y) {
+                if let Some(c) = p.compare.as_mut().filter(|_| m.shift) {
+                    c.sideways(dy * 75.0);
+                    return;
+                }
                 let step = if p.view.mode == Mode::Grid { p.flow.step.1.min(170.0) } else { 105.0 };
                 push(&mut p.scroll, step);
                 return;
@@ -804,6 +812,9 @@ impl App {
         }
         if !self.dialogs.is_empty() {
             return self.record(k) || self.dialog_key(k);
+        }
+        if matches!(self.focus, Focus::Files | Focus::Form) && self.compare_key(k) {
+            return true;
         }
         if !side && (self.focus == Focus::Form || self.here().place.is_page()) && self.form_key(k) {
             return true;
@@ -1087,6 +1098,7 @@ impl App {
                 self.typed(ch);
                 return;
             }
+            Place::Compare { .. } => return,
             Place::Home | Place::Space(_) => {
                 self.open_palette();
                 self.typed(ch);

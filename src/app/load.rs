@@ -156,6 +156,7 @@ impl App {
         let known = p.view.mode == Mode::Columns && p.place != place && p.swap_column(&mut t.strips, spare, &place, cfg);
         p.place = place;
         p.space = None;
+        p.compare = None;
         p.filter.set("");
         p.query = Default::default();
         p.want.clear();
@@ -210,6 +211,7 @@ impl App {
         if place.is_page() {
             match place {
                 Place::Home => self.read_home(),
+                Place::Compare { left, right } => self.load_compare(run, [left, right], cancel),
                 Place::Space(dir) => self.load_space(run, dir, cancel),
                 _ => {}
             }

@@ -612,6 +612,11 @@ impl App {
         let chosen = p.chosen();
         let all = |f: &dyn Fn(&crate::sys::list::Entry) -> bool| chosen.iter().all(|&c| f(p.entry(c)));
         let mut out = vec![self.item(Cmd::FolderFrom), self.item(Cmd::Shelve)];
+        if p.on_disk() && matches!(chosen.len(), 1 | 2) {
+            let mut item = self.item(Cmd::Compare);
+            item.label = if self.compare_pair_ready() { "Compare" } else { "Compare with\u{2026}" }.into();
+            out.push(item);
+        }
         if self.tabs[self.tab].panes.len() > 1 {
             out.push(self.item(Cmd::CopyOther));
             out.push(self.item(Cmd::MoveOther));

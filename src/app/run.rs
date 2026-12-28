@@ -244,7 +244,7 @@ impl App {
                 self.changed();
             }
             Cmd::BulkRename => self.not_ready(c),
-            Cmd::Compare => self.not_ready(c),
+            Cmd::Compare => self.compare_selection(),
             Cmd::Note => self.note_here(),
             Cmd::QuickShare => self.not_ready(c),
             Cmd::Scripts => self.not_ready(c),

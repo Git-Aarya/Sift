@@ -129,6 +129,7 @@ pub struct Pane {
     pub caps: Caps,
     pub note: String,
     /// What the folder is made of, on a page that shows that.
+    pub compare: Option<Box<super::compare::Compare>>,
     pub space: Option<std::rc::Rc<super::space::Space>>,
     pub view: View,
     /// This folder has view settings of its own.
@@ -186,6 +187,7 @@ impl Pane {
             bin: Vec::new(),
             caps: Caps::default(),
             note: String::new(),
+            compare: None,
             space: None,
             view: View::default(),
             own_view: false,

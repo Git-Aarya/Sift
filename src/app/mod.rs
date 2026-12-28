@@ -35,6 +35,7 @@ pub mod settings;
 pub mod shelf;
 pub mod side;
 pub mod source;
+pub mod compare;
 pub mod space;
 pub mod table;
 pub mod thumbs;
@@ -690,6 +691,7 @@ impl App {
             self.desktop.fresh = false;
             self.check_copies();
             self.look_at_shelf();
+            self.check_comparisons();
         } else {
             self.menu = None;
             self.letters = None;

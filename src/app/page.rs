@@ -20,6 +20,7 @@ impl App {
         let place = self.tabs[self.tab].panes[side as usize].place.clone();
         match place {
             Place::Settings(n) => self.draw_settings(side, r, n),
+            Place::Compare { .. } => self.draw_compare(side, r),
             Place::Space(p) => self.draw_space(side, r, &p),
             _ => {
                 self.scrolled(side, r, 1120.0, |app| app.draw_home());
