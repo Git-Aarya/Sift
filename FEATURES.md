@@ -1,50 +1,40 @@
-# Sift: what it will do
+# What Sift does
 
-Status on 28 December 2026.
-
-- [x] A ticked box works in the window today.
-- [ ] An empty box is planned or being built.
-
-★ marks my own additions. Tell me if there's one you don't want, or something that's missing.
-
-Many empty boxes are closer than they look: the parts that copy and delete files, handle archives, search the drives and talk to cloud accounts are already written and tested. They still have to be connected to the window. The cloud part has only been tested against stand-in servers on this PC so far, never with a real account.
+Everything here is built. ★ marks ideas that weren't asked for. The [last part](#not-tried-for-real-yet) lists what hasn't been tried outside of tests yet.
 
 ## Speed and memory
 
-- [x] Opens in about 0.12 seconds
-- [x] Uses about 4 MB of memory with a folder of 4,900 files open, and no processor time while idle
-- [x] No graphics driver, browser engine or background service needed
-- [x] Heavy work (copying, converting, previews) runs in separate small processes that close when they're done, so their memory is given back and a crash can't take the window down
-- [x] Search across the whole drive in a few hundredths of a second (the search engine took 9–40 ms with 1.5 million files here)
+- Opens in about 0.15 seconds
+- Uses 4 to 5 MB of memory with a folder open, and no processor time while idle
+- One program file of about 10 MB. No graphics driver, browser engine or background service
+- Copying, converting and previews run in small processes of their own. They close when they're done, so their memory is given back and a crash can't take the window down
+- Finds a name among 1.5 million files in 9 to 40 milliseconds
 
-These numbers were measured on this PC. They will go up a little as more features are added.
+These numbers come from one laptop with Windows 11.
 
 ## Getting around
 
-- [x] Tabs: open, close, reopen, duplicate, drag to reorder
-- [x] Two folders side by side in one tab (dual pane)
-- [x] Columns view: each folder opens in the next column, as in macOS Finder (Miller columns)
-- [x] Clickable address bar that you can also type in, with suggestions
-- [x] Back, forward and up, returning to where you had scrolled
-- [x] Sidebar with pinned folders, drives, synced cloud folders and Linux (WSL) folders ★
-- [x] Folders update by themselves when files change
-- [x] Tabs and window position come back the next time you open it
-- [x] Home page with pinned folders, drives and recent files
-- [ ] Workspaces: save a set of tabs under a name and open them all again
-- [ ] Network folders and shared computers
-- [x] Recycle Bin inside the app, with restore
+- Tabs: open, close, reopen, duplicate, drag into another order
+- Two folders side by side in one tab, or each folder in a column beside the last one, as in the Finder
+- An address bar you can click or type in, with suggestions. It also takes network addresses, paths into archives and GitHub links
+- Back, forward and up, returning to where you had scrolled
+- A sidebar with pinned folders, drives, accounts, tags, smart folders, Linux (WSL) folders and network computers. Drag or Alt+arrow to put your own entries in order, F2 to rename them
+- Workspaces: a set of tabs under a name, opened again with one click
+- A start page with pinned folders, open to-dos, recent files, drives and accounts, in the order you like
+- Folders update by themselves. Tabs and the window come back next time
+- The Recycle Bin inside the app, with restore
 
 ## Keyboard
 
-Everything will work without a mouse. These are the defaults, and every one can be changed.
+Everything works without a mouse. These are the defaults, and all of them can be changed in the settings.
 
 | Keys | What they do |
 |---|---|
 | Tap Alt | Shows a letter on everything you can click; type it to "click" |
 | Tab, Ctrl+0 | Move between the files and the sidebar |
-| Ctrl+K | Search files, folders, settings and commands |
+| Ctrl+K | Search files, folders, programs, settings and commands |
 | Ctrl+L | Type an address |
-| Ctrl+F | Search in this folder |
+| Ctrl+F, Ctrl+Shift+F | Search in this folder, search with filters |
 | Space | Quick Look |
 | Ctrl+T, Ctrl+W, Ctrl+Shift+T | New tab, close tab, reopen tab |
 | Ctrl+\\, Ctrl+. | Split the view, switch sides |
@@ -64,54 +54,47 @@ Everything will work without a mouse. These are the defaults, and every one can 
 | Ctrl+Shift+K, Ctrl+, | Next theme, settings |
 | F1 | List of all shortcuts |
 
-- [x] Shortcuts for moving around, tabs, views and selecting
-- [ ] Shortcuts for everything else
-- [x] Letters on everything when you tap Alt
-- [ ] A page for changing shortcuts
+Screen readers get names, roles and changes for everything on screen ★
 
 ## Viewing files
 
-- [x] Details, tiles and grid, remembered for each folder, and columns
-- [x] Sort and group by name, date, type or size
-- [x] Choose and resize columns
-- [x] Start typing to filter the folder
-- [x] Thumbnails for pictures, videos and documents
-- [x] Quick Look with Space: pictures, PDFs, Word and Excel files, code with colours, archives, fonts and more
-- [x] Preview pane with details such as size, camera and length, at the right or below
-- [x] Log files keep scrolling in the preview while a program writes to them
-- [ ] Folder sizes shown next to each folder
-- [ ] Git status next to files in a repository ★
+- Details, tiles, grid and columns, remembered for each folder. Folders full of pictures become a grid by themselves
+- Sort and group by name, date, type or size. Choose, order and resize the columns
+- Start typing to filter the folder, or to jump to a name
+- Thumbnails for pictures, videos and documents
+- Quick Look with Space: pictures, PDFs, Word and Excel files, code with colours, Markdown, tables, archives, fonts, sound and more
+- A preview pane at the right or below, with details such as size, camera and length
+- Log files keep scrolling in the preview while a program writes to them
+- Folder sizes next to each folder
+- Git status next to files, and the branch at the bottom ★
 
 ## Working with files
 
-- [x] Copy, move, rename, delete, drag and drop, and new files and folders
-- [x] "Move to…" and "Copy to…" on the right-click menu: a box with search, your last folders on top, and you can make a new folder right there
-- [x] Undo and redo for all of these
-- [ ] Copying shows speed and time left, and can be paused ★
-- [x] When a file already exists: compare both, then replace, skip or keep both
-- [ ] Asks for administrator rights only when a file needs them ★
-- [ ] Rename many at once: patterns (regex), numbering, dates and photo details, with a live preview
-- [ ] Paste a screenshot, picture or text and it becomes a file
-- [ ] The shelf: collect files from several folders, then move, copy or zip them together
-- [ ] Run your own scripts (PowerShell, Python or others) on the selected files
-- [ ] Open a terminal in the current folder
-- [ ] Windows' own right-click menu, including entries added by other programs
-- [ ] Copy a path in several styles: quoted, forward slashes, Linux ★
-- [ ] "What's using this?" shows the program that locks a file and offers to close it
-- [ ] Checksums (MD5, SHA-1, SHA-256, SHA-512), with a box to paste the expected one
-- [ ] Compare two text files or two folders side by side, and copy missing files across
-- [ ] Quick Share: send files to a phone over Wi-Fi by scanning a QR code, with a private link that expires
+- Copy, move, rename, delete, drag and drop, new files and folders, all with undo and redo
+- "Move to…" and "Copy to…": a box with search, your last folders on top, and new folders made right there
+- Copying shows speed and time left, and can be paused. When a file exists already, both are shown to compare: replace, skip or keep both
+- Default apps: choose what opens all photos, videos, music, documents and so on, and another program for single formats
+- Rename many at once: patterns (regex), numbers, dates and photo details, with a live preview
+- Paste a screenshot, picture or text and it becomes a file
+- The shelf: collect files from several folders, then move, copy or zip them together
+- Your own scripts (PowerShell, Python or anything else) on the selected files, and a terminal in the current folder
+- Windows' own right-click menu, with the entries of other programs
+- Copy a path in several styles: quoted, with forward slashes, for Linux ★
+- "What's using this?" names the program that locks a file and offers to close it
+- Checksums (MD5, SHA-1, SHA-256, SHA-512), with a box for the expected one
+- Compare two text files or two folders side by side, and copy missing files across
+- Quick Share: send files to a phone over Wi-Fi with a QR code and a private link that expires
+- Eject drives, connect network drives, keep OneDrive files on this PC or free their space ★
 
 ## Archives
 
-- [ ] Create ZIP, 7z, TAR, TAR.GZ, TAR.XZ and TAR.ZST
-- [ ] Extract those, plus RAR, ISO and CAB
-- [ ] Open an archive like a folder: look inside, preview files, take out only what you need, add files to a ZIP
-- [x] ZIP files with a password
+- Create ZIP, 7z, TAR, TAR.GZ, TAR.XZ and TAR.ZST, with a password for ZIP
+- Extract those, and RAR, ISO, CAB and a few more
+- Open an archive like a folder: look inside, preview files, take out what you need. In a ZIP you can also add, rename and delete files and make folders
 
 ## Converting
 
-Right-click a file and choose "Convert to". Only types that will really work on this PC are offered.
+Right-click a file and choose "Convert to". Only types that really work on this PC are offered.
 
 | From | To |
 |---|---|
@@ -127,72 +110,76 @@ Right-click a file and choose "Convert to". Only types that will really work on 
 | Archives | ZIP, 7z, TAR and its compressed forms |
 | Subtitles, fonts, contacts, calendars, Jupyter notebooks | SRT and VTT, TTF/OTF and WOFF, CSV, Python and others |
 
-\* Needs FFmpeg, a free program that isn't installed on this PC yet. HEIC, AVIF and RAW need Microsoft's free extensions.
+\* Needs FFmpeg, a free program. HEIC, AVIF and RAW need Microsoft's free extensions, and most Office types need Microsoft Office or LibreOffice.
 
-- [ ] All conversions in the table, for one file or many at once
-- [ ] Options for quality, size and removing location data from photos
-- [ ] Combine pictures and PDFs into one PDF, or split a PDF into pages ★
-- [ ] Make an animated GIF from pictures ★
-- [ ] Rotate pictures, without quality loss for JPG ★
+- One file or many at once, with options for quality and size
+- Smaller copies of pictures and videos, and copies without the place and camera in them ★
+- Pictures and PDFs into one PDF, or a PDF into its pages ★
+- An animated GIF from pictures, and rotating pictures, without quality loss for JPG ★
 
 ## Search
 
-- [ ] One box (Ctrl+K) for files, folders, commands, settings, and cloud and mail attachments
-- [ ] Filters such as `kind:image`, `ext:pdf`, `size:>10mb`, `date:week`, `in:work`, `-draft`
-- [ ] Search inside files with `text:invoice`, including PDF and Office documents
-- [ ] Smart folders: save a search in the sidebar and it stays up to date
+- One box (Ctrl+K) for files, folders, programs, commands, settings, notes, and what is in your accounts
+- Filters such as `kind:image`, `ext:pdf`, `size:>10mb`, `date:week`, `modified:march`, `in:work`, `-draft`, also as buttons on the page with the results
+- Search inside files with `text:invoice`, including PDF and Office documents
+- Smart folders: save a search in the sidebar and it stays up to date
 
 ## Organising
 
-- [x] Colour tags on files and folders
-- [x] Coloured folder icons ★
-- [x] Pin folders to the sidebar
-- [ ] Click a tag to see everything that has it
-- [ ] Notes and to-do lists attached to a folder
-- [ ] Tidy up a folder by type or date, with a preview first
-- [ ] Automatic rules for folders like Downloads, off until you turn them on, with undo
-- [x] Find duplicate files by comparing their contents
-- [ ] A map of what's taking up space
+- Colour tags with names of your own on files and folders. Click a tag to see everything that has it
+- Coloured folder icons, notes and to-do lists on folders ★
+- Tidy up a folder by type, date or your own rules, with a preview first and undo
+- Automatic rules for folders like Downloads, off until you turn them on
+- Find duplicate files by comparing their contents
+- A map of what's taking up space
 
 ## Cloud, mail and code
 
-- [ ] Google Drive and OneDrive in the sidebar: browse, search, open, upload, download
-- [ ] Gmail and Outlook: attachments listed as files and searchable. Only a list, nothing is saved unless you download it
-- [ ] Other mail providers ★
-- [ ] GitHub: all your repositories and their code, live and not saved to disk
-- [x] Open any public GitHub repository by pasting its link ★
-- [ ] Dropbox, Box, S3 and many others through rclone, a free program ★
+- Google Drive and OneDrive in the sidebar: browse, search, open, upload, download
+- Gmail and Outlook: attachments listed as files and searchable. Only a list; nothing is saved unless you download it
+- As many accounts of each service as you like, with names of your own
+- Other mail providers over IMAP ★
+- GitHub: all your repositories and their code, live and not saved to disk. Any public repository opens by its link ★
+- Dropbox, Box, S3 and many others through rclone, a free program ★
 
 ## Look and layout
 
-- [x] 11 themes: Studio (your site's colours), Studio Light, Graphite, Daylight, Midnight, Evergreen, Ember, Orchid, Paper, Lavender, Contrast
-- [ ] Theme picker and editor: make your own colours, or follow Windows' light and dark mode
-- [ ] Choose text size, font, spacing, corner roundness and animations
-- [ ] Rearrange the toolbar, sidebar, columns and preview, or hide what you don't use
-- [ ] Settings page and a short welcome the first time you open it
+- 11 themes, light and dark, or following Windows, and an editor for your own colours
+- Text size, font, spacing, corner roundness and animations
+- Toolbar, sidebar, columns, preview, status bar and start page: put them in order, or hide what you don't use
+- A settings page with search, a short welcome, and a copy of all settings for another PC
 
 ## Windows
 
-- [x] Snap layouts, high-resolution screens and full screen
-- [ ] Win+E and folder links open Sift. You choose this, and one click puts Explorer back
-- [ ] "Open in Sift" in Windows' right-click menu
-- [ ] Optional: start with Windows, stay in the tray, open with your own hotkey
-- [ ] Simple install and uninstall, no administrator rights needed
+- Win+E, folder links and "Open in Sift" in the right-click menu. You choose each of them, and one click puts Explorer back
+- Starts with Windows if you like, waits in the background so windows open at once, and opens with a hotkey of your own
+- Pinned folders in the menu of the taskbar button ★
+- Installs and uninstalls from its own settings, without administrator rights
+- Snap layouts, high-resolution screens and full screen
 
 ## Safety and privacy
 
-- [ ] Sign-in happens in your browser with OAuth, so Sift never sees your Google or Microsoft password
-- [ ] Sign-ins are stored encrypted for your Windows account, read-only unless you allow changes, and revoked where the service allows it when you disconnect
-- [ ] Other mail providers use an app password, since many of them don't offer OAuth
-- [x] Deleting goes to the Recycle Bin unless you ask for a permanent delete
-- [x] No tracking and no ads
+- Signing in happens in your browser with OAuth, so Sift never sees your Google or Microsoft password
+- Sign-ins are stored encrypted for your Windows account and only allow reading until you allow changes. Google is told to end them when you disconnect; the others have a page for that, which Sift opens
+- Other mail providers use an app password, since many of them don't offer OAuth
+- Deleting goes to the Recycle Bin unless you ask for a permanent delete
+- No tracking and no ads. Sift only talks to the services you connect
 
 ## Changed or left out
 
-- **Force-unlocking files:** forcing a file away from a running program can damage it. Sift shows which program it is and offers to close it.
-- **Merging text files line by line:** left out, because code editors do this better. Comparing files stays in.
-- **BLAKE3 checksums:** left out, because download pages rarely list them.
+- **Force-unlocking files:** taking a file away from a running program can damage it. Sift names the program and offers to close it.
+- **Merging text files line by line:** code editors do this better. Comparing files stays in.
+- **BLAKE3 checksums:** download pages rarely list them.
 
-## What I'll need from you
+## Not tried for real yet
 
-To sign in to Google, Microsoft or GitHub, Sift has to be registered once with each of them, and only you can do that. It's free, and Settings will guide you through it. For GitHub, you can use the Git sign-in already on this PC instead.
+These parts are built and pass their tests, but nobody has used them outside of tests:
+
+- Signing in to Google, Microsoft, other mail providers and rclone. GitHub was only tried without signing in
+- Quick Share with a phone
+- Folders on another computer, and signing in to one
+- Asking for administrator rights when a file needs them
+- RAR and ISO files made by other programs, and the types that need FFmpeg
+- Listening to it with a screen reader
+
+Google, Microsoft and GitHub each want an app to be registered once before anybody can sign in, which only the owner of an account can do. It's free, and Settings > Accounts leads through every step. For GitHub, the sign-in that Git already has on the PC works as well.
