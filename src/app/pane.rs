@@ -118,6 +118,8 @@ pub struct Pane {
     pub bin: Vec<Binned>,
     pub caps: Caps,
     pub note: String,
+    /// What the folder is made of, on a page that shows that.
+    pub space: Option<std::rc::Rc<super::space::Space>>,
     pub view: View,
     /// This folder has view settings of its own.
     pub own_view: bool,
@@ -164,6 +166,7 @@ impl Pane {
             bin: Vec::new(),
             caps: Caps::default(),
             note: String::new(),
+            space: None,
             view: View::default(),
             own_view: false,
             order: Vec::new(),
