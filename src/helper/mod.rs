@@ -204,16 +204,23 @@ pub fn write<T: Serialize>(w: &mut impl Write, id: u32, msg: &T, blob: &[u8]) ->
     w.flush()
 }
 
+const MAX_JSON: u32 = 64 << 20;
+const MAX_BLOB: u32 = 512 << 20;
+
 pub fn read<T: DeserializeOwned>(r: &mut impl Read) -> io::Result<(u32, T, Vec<u8>)> {
     let mut head = [0u8; 12];
     r.read_exact(&mut head)?;
     let n = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().unwrap());
+    let (json_len, blob_len) = (n(4), n(8));
+    if json_len > MAX_JSON || blob_len > MAX_BLOB {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "helper message too large"));
+    }
     let part = |r: &mut dyn Read, len: u32| {
         let mut v = vec![0u8; len as usize];
         r.read_exact(&mut v).map(|_| v)
     };
-    let json = part(r, n(4))?;
-    let blob = part(r, n(8))?;
+    let json = part(r, json_len)?;
+    let blob = part(r, blob_len)?;
     Ok((n(0), serde_json::from_slice(&json)?, blob))
 }
 
@@ -264,7 +271,14 @@ impl App {
         if h.live.is_none() && about {
             return false;
         }
+        let fail_others = |h: &Helper, tx: &crate::app::work::Tx| {
+            // Queue Tell::Gone for older requests whose dead helper will be ignored once `run` advances.
+            for old in h.waiting.keys().copied().filter(|&k| k != id) {
+                tx.send(move |app| app.heard(role, None, old, Tell::Gone, Vec::new()));
+            }
+        };
         if h.live.is_none() {
+            fail_others(h, &self.work.tx);
             h.run += 1;
             h.live = start(role, h.run, &self.work.tx);
         }
@@ -277,6 +291,7 @@ impl App {
         if about {
             return false;
         }
+        fail_others(h, &self.work.tx);
         h.run += 1;
         h.live = start(role, h.run, &self.work.tx);
         h.live.as_mut().is_some_and(|l| write(&mut l.input, id, ask, &[]).is_ok())
@@ -396,8 +411,43 @@ pub struct Out(std::sync::Mutex<std::fs::File>);
 impl Out {
     fn new() -> Self {
         use std::os::windows::io::AsHandle;
+        use windows::Win32::Foundation::{CloseHandle, SetHandleInformation, HANDLE_FLAGS, HANDLE_FLAG_INHERIT};
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+
         // Not `stdout()` itself, which would look for line breaks in the pixels.
         let h = io::stdout().as_handle().try_clone_to_owned().expect("a helper is started with pipes");
+        unsafe {
+            // Keep child processes from inheriting our framing pipes, and point stdout at NUL so
+            // stray output from loaded shell extensions or codecs can't corrupt frames.
+            for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE] {
+                if let Ok(orig) = GetStdHandle(which) {
+                    if !orig.is_invalid() {
+                        let _ = SetHandleInformation(orig, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+                    }
+                }
+            }
+            let old_out = GetStdHandle(STD_OUTPUT_HANDLE).ok();
+            if let Ok(nul) = CreateFileW(
+                windows::core::w!("NUL"),
+                FILE_GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            ) {
+                if SetStdHandle(STD_OUTPUT_HANDLE, nul).is_ok() {
+                    if let Some(orig) = old_out.filter(|o| !o.is_invalid() && *o != nul) {
+                        let _ = CloseHandle(orig);
+                    }
+                } else {
+                    let _ = CloseHandle(nul);
+                }
+            }
+        }
         Self(std::sync::Mutex::new(h.into()))
     }
     pub fn say(&self, id: u32, tell: &Tell) {
@@ -424,5 +474,22 @@ mod tests {
         let (id, _, blob) = read::<Tell>(&mut r).unwrap();
         assert_eq!((id, blob.len()), (8, 8));
         assert!(read::<Tell>(&mut r).is_err(), "nothing left");
+    }
+
+    #[test]
+    fn oversized_frames_are_refused() {
+        let mut head = Vec::new();
+        for n in [1u32, MAX_JSON + 1, 0] {
+            head.extend_from_slice(&n.to_le_bytes());
+        }
+        let err = read::<Tell>(&mut &head[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        head.clear();
+        for n in [1u32, 2, MAX_BLOB + 1] {
+            head.extend_from_slice(&n.to_le_bytes());
+        }
+        let err = read::<Tell>(&mut &head[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
