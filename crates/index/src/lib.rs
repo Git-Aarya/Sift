@@ -510,24 +510,32 @@ impl Builder {
         self.names.0.write_all(&[0])?;
         self.used += name.len() + 1;
         let prior = self.hints.get(parent as usize).copied().unwrap_or(0);
+        // Where programs keep their own things. The start menu is in there too, and is what people
+        // mean when they type the name of a program.
         let hidden = index != 0
+            && !(dir && name.eq_ignore_ascii_case(b"start menu"))
             && (prior & 128 != 0
                 || row.attrs & 6 != 0
                 || dir
-                    && [
-                        b"appdata".as_slice(),
-                        b"windows",
-                        b"program files",
-                        b"program files (x86)",
-                        b"node_modules",
-                        b".git",
-                        b"target",
-                        b"__pycache__",
-                        b".venv",
-                        b"programdata",
-                    ]
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case(name)));
+                    && (name.starts_with(b".")
+                        || [
+                            b"appdata".as_slice(),
+                            b"windows",
+                            b"program files",
+                            b"program files (x86)",
+                            b"programdata",
+                            b"node_modules",
+                            b"site-packages",
+                            b"target",
+                            b"__pycache__",
+                            b"venv",
+                            b"build",
+                            b"dist",
+                            b"obj",
+                            b"onedrivetemp",
+                        ]
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(name))));
         self.hints
             .push(((prior & 127) + 1).min(127) | (u8::from(hidden) << 7));
         if self.used + self.parents.len() * WIDTH > u32::MAX as usize - HEADER - WIDTH {
@@ -1210,6 +1218,7 @@ impl Index {
     pub fn search(&self, q: &Query, limit: usize, c: &AtomicBool) -> Found {
         let mut all = vec![];
         let mut total = 0;
+        let today = (timestamp() + 11_644_473_600) / 86_400;
         let word = q
             .words
             .iter()
@@ -1244,7 +1253,7 @@ impl Index {
                                 // hit cannot improve it. It still contributes to the exact total.
                                 if heap.len() >= limit
                                     && heap.peek().is_some_and(
-                                        |std::cmp::Reverse((score, _, _))| *score > 20020,
+                                        |std::cmp::Reverse((score, _, _))| *score > 20000 + LIFT,
                                     )
                                     && !name[0].eq_ignore_ascii_case(&q.words[0].as_bytes()[0])
                                 {
@@ -1281,7 +1290,7 @@ impl Index {
                             let score = if q.words.is_empty() {
                                 0
                             } else {
-                                rank(d, i, q, name, dot)
+                                rank(d, i, q, name, dot, today)
                             };
                             let key = std::cmp::Reverse((score, time, std::cmp::Reverse(i)));
                             if heap.len() < limit {
@@ -1359,7 +1368,13 @@ impl Index {
         }
     }
 }
-fn rank(d: &Drive, i: usize, q: &Query, name: &[u8], dot: Option<usize>) -> i32 {
+/// The most a match can gain apart from how well the name fits.
+const LIFT: i32 = 200;
+/// File times count in steps of 100 ns.
+const DAY: u64 = 864_000_000_000;
+/// How likely it is that this is the one that is meant. How well the name fits comes first, but
+/// something in a program's own folders only counts when hardly anything else fits.
+fn rank(d: &Drive, i: usize, q: &Query, name: &[u8], dot: Option<usize>, today: i64) -> i32 {
     let mut score: i32 = 0;
     for word in &q.words {
         let needle = word.as_bytes();
@@ -1394,8 +1409,17 @@ fn rank(d: &Drive, i: usize, q: &Query, name: &[u8], dot: Option<usize>) -> i32 
     let penalty = d.array::<u8>(40)[i];
     let buried = penalty & 128 != 0;
     score -= i32::from(penalty & 127) * 6;
-    score - (name.len().min(256) as i32) * 10 + i32::from(d.attrs()[i] & 16 != 0) * 20
-        - i32::from(buried) * 13000
+    // What was changed lately is looked for more often.
+    let fresh = match today - (d.times()[i] / DAY) as i64 {
+        ..=7 => 180,
+        8..=30 => 120,
+        31..=180 => 60,
+        _ => 0,
+    };
+    score - (name.len().min(256) as i32) * 10
+        + i32::from(d.attrs()[i] & 16 != 0) * 20
+        + fresh
+        - i32::from(buried) * 35000 * q.words.len().max(1) as i32
 }
 // Fold ASCII case in parallel. NUL separators and the full comparison in
 // Query::matches reject candidates spanning names or differing in punctuation.
@@ -1563,6 +1587,39 @@ mod tests {
             .search(&q(""), 1, &AtomicBool::new(true))
             .hits
             .is_empty());
+    }
+    #[test]
+    fn own_files_come_first() {
+        let t = Temp::new();
+        let root = t.0.join("disk");
+        for (dir, name) in [
+            (".gradle/dists/report", "report.txt"),
+            ("AppData/Local/Tool", "report.pdf"),
+            ("Work/node_modules/report", "index.js"),
+            ("Documents", "Report 2024.docx"),
+            ("Documents/Old", "Yearly report.docx"),
+            ("Documents", "Notepad tips.txt"),
+            ("Windows/System32", "notepad.exe"),
+            ("ProgramData/Microsoft/Windows/Start Menu/Programs", "Notepad.lnk"),
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join(name), [1]).unwrap()
+        }
+        let o = Options {
+            dir: t.0.join("idx"),
+            drives: vec![root],
+            skip: vec![],
+        };
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        let index = Index::open(&o.dir);
+        let find = |text: &str, n: usize| {
+            let found = index.search(&q(text), n, &RUN);
+            let path = |h: &Hit| index.info(h.id).unwrap().path;
+            found.hits.iter().map(|h| path(h).file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(find("report", 2), ["Report 2024.docx", "Yearly report.docx"]);
+        assert_eq!(find("report", 10).len(), 6);
+        assert_eq!(find("notepad", 3), ["Notepad.lnk", "Notepad tips.txt", "notepad.exe"]);
     }
     #[test]
     fn corrupt() {
