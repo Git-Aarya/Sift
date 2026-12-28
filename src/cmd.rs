@@ -45,6 +45,7 @@ commands! {
     EditPath, "Edit the address", g::RENAME, "Ctrl+L Alt+D F4", "path location bar";
     Search, "Search everything", g::SEARCH, "Ctrl+K Ctrl+P", "find files commands universal";
     FindHere, "Search in this folder", g::FILTER, "Ctrl+F F3", "find filter subfolders";
+    Filters, "Search with filters", g::FILTER, "Ctrl+Shift+F", "advanced narrow refine kind date size type where flat subfolders everything below";
     NewTab, "New tab", g::ADD, "Ctrl+T", "";
     CloseTab, "Close tab", g::CLOSE, "Ctrl+W Ctrl+F4", "";
     ReopenTab, "Reopen closed tab", g::UNDO, "Ctrl+Shift+T", "restore";

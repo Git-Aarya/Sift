@@ -61,6 +61,7 @@ impl App {
                     self.here_mut().filter.select_all();
                 }
             },
+            Cmd::Filters => self.open_filters(),
             Cmd::NewTab => {
                 let p = self.start_place();
                 self.add_tab(vec![p], true);
@@ -499,6 +500,7 @@ impl App {
     fn edit_path(&mut self) {
         let text = match &self.here().place {
             Place::Folder(p) => p.to_string_lossy().into_owned(),
+            Place::Search { text, .. } => text.clone(),
             _ => String::new(),
         };
         self.path.field = Field::new(text);
@@ -557,6 +559,12 @@ impl App {
         }
         let here = self.here().place.folder().map(Path::to_path_buf);
         let Some(place) = Place::typed(&text, here.as_deref()) else {
+            // Something else to search for, unless it is an address on the web.
+            let within = if let Place::Search { within, .. } = &self.here().place { Some(within.clone()) } else { None };
+            if let Some(within) = within.filter(|_| !text.contains("://")) {
+                let place = Place::Search { text, within };
+                return if k.alt { self.add_tab(vec![place], true) } else { self.go(place) };
+            }
             return self.run_program(&text, here);
         };
         let Place::Folder(p) = &place else {

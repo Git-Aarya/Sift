@@ -633,8 +633,11 @@ impl App {
             Wid::Crumb(side, super::chrome::MORE_CRUMBS) => self.open_crumbs(side, super::chrome::MORE_CRUMBS, id),
             Wid::Crumb(side, i) => {
                 self.activate(side);
-                if let Some(p) = self.here().place.trail().get(i as usize).cloned() {
-                    self.go(p);
+                match self.here().place.trail().get(i as usize).cloned() {
+                    // There is only one, and it is what was typed.
+                    Some(Place::Search { .. }) => self.run(Cmd::EditPath),
+                    Some(p) => self.go(p),
+                    None => {}
                 }
             }
             Wid::CrumbNext(side, i) => self.open_crumbs(side, i, id),
