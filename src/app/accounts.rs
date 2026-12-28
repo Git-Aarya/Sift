@@ -25,6 +25,8 @@ pub struct SignIn {
     page: String,
     /// What to type there, for GitHub.
     code: String,
+    /// The account that has to sign in again, if it isn't about a new one.
+    who: Option<String>,
 }
 
 /// Who a program has to be registered with before people can sign in through it.
@@ -72,6 +74,15 @@ impl Maker {
     }
 }
 
+/// Where someone sees what they allowed, and can take it back.
+fn access_page(a: &Account) -> Option<&'static str> {
+    match a.service {
+        Service::GitHub if a.host == "git" => None,
+        Service::GitHub if a.client_id.is_empty() => Some("https://github.com/settings/personal-access-tokens"),
+        s => connect::manage_access_url(s),
+    }
+}
+
 /// Where to get a password that is only for one program.
 fn app_password_page(host: &str) -> Option<&'static str> {
     let at = |s: &str| host.contains(s);
@@ -104,7 +115,8 @@ impl App {
                 self.account_row(a);
             }
         }
-        self.f_head("Connect");
+        self.f_head(if list.is_empty() { "Connect" } else { "Connect more" });
+        self.f_note("As many of each as you like, for example one for work and one of your own.");
         const KINDS: [(Service, &str, &str, &str); 7] = [
             (Service::GoogleDrive, "Google Drive", "Browse, search and copy files both ways", "cloud"),
             (Service::OneDrive, "OneDrive", "Also what isn\u{2019}t synced to this PC", "cloud microsoft"),
@@ -115,7 +127,9 @@ impl App {
             (Service::Rclone, "Dropbox, Box and many others", "With rclone, a free program that speaks to all of them", "cloud rclone pcloud s3"),
         ];
         for (s, name, note, words) in KINDS {
-            self.service_row(service_glyph(s), name, note, words, vec![("Connect", Button::Plain, Rc::new(move |app: &mut App| app.connect(s)))]);
+            let n = list.iter().filter(|a| a.service == s).count();
+            let (note, label) = if n == 0 { (note.to_string(), "Connect") } else { (format!("{n} connected. {note}"), "Add another") };
+            self.service_row(service_glyph(s), name, &note, words, vec![(label, Button::Plain, Rc::new(move |app: &mut App| app.connect(s)))]);
         }
         self.f_head("Registration");
         if self.form.seek.is_empty() {
@@ -156,8 +170,10 @@ impl App {
     }
 
     fn account_row(&mut self, a: &Account) {
-        let (b, c) = (a.clone(), a.clone());
+        let (b, c, d) = (a.clone(), a.clone(), a.clone());
         let how = match (a.service, a.host.as_str()) {
+            // Its address has to be somewhere too.
+            _ if !a.name.is_empty() => format!("{}, {}", service_name(a.service), a.label),
             (Service::GitHub, "git") => "GitHub, with the sign-in Git has".to_string(),
             (Service::Imap, host) => format!("Mail, over {}", host.split(':').next().unwrap_or(host)),
             (s, _) if s.is_mail() || s == Service::GitHub => format!("{}, only looking", service_name(s)),
@@ -165,18 +181,28 @@ impl App {
         };
         self.service_row(
             service_glyph(a.service),
-            &a.label,
+            a.title(),
             &how,
             "account",
             vec![
                 ("Open", Button::Plain, Rc::new(move |app: &mut App| app.go(Place::Cloud { account: b.id.clone(), trail: Vec::new() }))),
+                ("Rename", Button::Quiet, Rc::new(move |app: &mut App| app.name_account(&d))),
                 ("Disconnect", Button::Quiet, Rc::new(move |app: &mut App| app.disconnect(&c))),
             ],
         );
-        if matches!(a.service, Service::GoogleDrive | Service::OneDrive | Service::Rclone) {
+        if can_change(a) {
             let d = a.clone();
             self.f_switch("Allow changes", "Uploading, renaming and deleting there", a.write, move |app| app.allow_changes(&d));
         }
+    }
+
+    /// Asks for a name for an account, which helps when there are several of one service.
+    fn name_account(&mut self, a: &Account) {
+        let id = a.id.clone();
+        self.prompt("Rename the account", service_glyph(a.service), "Name", a.title(), "Rename", move |app, s| {
+            app.cfg.accounts.iter_mut().filter(|a| a.id == id).for_each(|a| a.name = if s == a.label { String::new() } else { s.clone() });
+            app.changed();
+        });
     }
 
     /// Whether files can be put there and changed. The service has to agree to more, and to less it
@@ -190,14 +216,27 @@ impl App {
             self.clouds.remove(&id);
             self.changed();
         } else {
-            self.browser_sign_in(a.service, true);
+            self.browser_sign_in(a.service, true, Some(&a.label));
         }
+    }
+
+    /// Another account that would lose its connection too if the service was told to end this one:
+    /// Google ends everything at once that an address allowed.
+    fn tied_to(&self, a: &Account) -> Option<Service> {
+        let google = |a: &Account| Maker::of(a.service) == Some(Maker::Google);
+        self.cfg.accounts.iter().find(|b| google(a) && google(b) && b.id != a.id && b.client_id == a.client_id && b.label.eq_ignore_ascii_case(&a.label)).map(|b| b.service)
     }
 
     fn disconnect(&mut self, a: &Account) {
         let a = a.clone();
-        let text = format!("Sift forgets this sign-in{}. Nothing in the account changes.", if a.host == "git" || a.service == Service::Rclone { "" } else { " and tells the service to end it" });
-        self.confirm(&format!("Disconnect {}?", a.label), &text, "Disconnect", move |app| {
+        let tied = self.tied_to(&a);
+        let text = match (Maker::of(a.service), tied) {
+            _ if a.host == "git" || a.service == Service::Rclone => "It goes from the sidebar. Nothing in the account changes.".to_string(),
+            (Some(Maker::Google), None) => "Sift forgets this sign-in and tells Google to end it. Nothing in the account changes.".into(),
+            (_, Some(other)) => format!("Sift forgets this sign-in. {} of the same address stays connected. Nothing in the account changes.", service_name(other)),
+            _ => "Sift forgets this sign-in. Nothing in the account changes.".into(),
+        };
+        self.confirm(&format!("Disconnect {}?", a.title()), &text, "Disconnect", move |app| {
             app.cfg.accounts.retain(|b| b.id != a.id);
             app.clouds.remove(&a.id);
             app.seen.clear();
@@ -209,10 +248,13 @@ impl App {
             }
             let b = a.clone();
             app.work.slow(move |tx| {
-                let got = connect::sign_out(&b, &secrets(), &Cancel::new());
-                tx.send(move |app| match (got, connect::manage_access_url(b.service)) {
-                    (Err(_), Some(url)) if b.service != Service::Imap => app.toast_with(glyph::CLOUD, format!("Disconnected here. {} couldn\u{2019}t be told, so please remove Sift there as well.", service_name(b.service)), "Open that page", move |app| app.open_page(url)),
-                    _ => app.toast(glyph::CLOUD, format!("Disconnected {}", b.label)),
+                let google = Maker::of(b.service) == Some(Maker::Google);
+                let told = if tied.is_some() { secrets().remove(&b.id) } else { connect::sign_out(&b, &secrets(), &Cancel::new()) };
+                tx.send(move |app| match access_page(&b) {
+                    // Only Google can be told from here.
+                    Some(url) if !google => app.toast_with(glyph::CLOUD, format!("Disconnected {}. What you allowed can be taken back at {} as well.", b.title(), Maker::of(b.service).map_or("", Maker::name)), "Open that page", move |app| app.open_page(url)),
+                    Some(url) if told.is_err() => app.toast_with(glyph::CLOUD, "Disconnected here. Google couldn\u{2019}t be told, so please remove Sift there as well.", "Open that page", move |app| app.open_page(url)),
+                    _ => app.toast(glyph::CLOUD, format!("Disconnected {}", b.title())),
                 });
             });
         });
@@ -224,7 +266,7 @@ impl App {
             Service::GitHub => self.connect_github(),
             Service::Imap => self.connect_mailbox(""),
             Service::Rclone => self.connect_rclone(),
-            _ if Maker::of(s).is_some_and(|m| !self.app_id(m).client_id.is_empty()) => self.browser_sign_in(s, false),
+            _ if Maker::of(s).is_some_and(|m| !self.app_id(m).client_id.is_empty()) => self.browser_sign_in(s, false, None),
             _ => self.first_time(s),
         }
     }
@@ -304,7 +346,7 @@ impl App {
             app.changed();
             match then {
                 Some(Service::GitHub) if !empty => app.github_browser(),
-                Some(s) if !empty => app.browser_sign_in(s, false),
+                Some(s) if !empty => app.browser_sign_in(s, false, None),
                 _ => {}
             }
         });
@@ -316,7 +358,7 @@ impl App {
     /// Runs a sign-in on another thread, with a dialog that waits for it.
     fn sign_in(&mut self, title: String, ch: char, wait: &'static str, run: impl FnOnce(&Cancel, &Tx, u32) -> connect::Result<(Account, Secret)> + Send + 'static) {
         let (id, cancel) = (self.id(), Cancel::new());
-        self.signing = Some(SignIn { id, cancel: cancel.clone(), page: String::new(), code: String::new() });
+        self.signing = Some(SignIn { id, cancel: cancel.clone(), page: String::new(), code: String::new(), who: None });
         let d = Dialog::new(title, ch, move |app| app.draw_waiting(wait)).dismissed(|app| {
             if let Some(s) = app.signing.take() {
                 s.cancel.cancel();
@@ -371,7 +413,7 @@ impl App {
             // Whoever started this has changed their mind.
             return;
         }
-        self.signing = None;
+        let who = self.signing.take().and_then(|s| s.who);
         self.close_dialog();
         let (mut a, secret) = match got {
             Ok(v) => v,
@@ -381,8 +423,17 @@ impl App {
         // The same account again takes the place of the old one, so tabs and workspaces that show
         // it still do.
         let old = self.cfg.accounts.iter().position(|b| b.service == a.service && b.label.eq_ignore_ascii_case(&a.label) && (a.service == Service::GitHub || b.host == a.host));
-        if let Some(i) = old {
-            a.id = self.cfg.accounts[i].id.clone();
+        let mut said = format!("Connected {}", a.label);
+        if let Some(b) = old.map(|i| &self.cfg.accounts[i]) {
+            (a.id, a.name) = (b.id.clone(), b.name.clone());
+            said = if who.is_some() {
+                format!("{} is signed in again", a.title())
+            } else {
+                format!("{} was connected already. For another account, choose that one on the page.", a.title())
+            };
+        }
+        if let Some(who) = who.filter(|w| !w.eq_ignore_ascii_case(&a.label)) {
+            said = format!("That was {}, which is connected now too. {who} still has to sign in.", a.label);
         }
         if a.host != "git" && a.service != Service::Rclone {
             if let Err(e) = secrets().save(&a.id, &secret) {
@@ -392,13 +443,12 @@ impl App {
         self.clouds.remove(&a.id);
         self.seen.clear();
         let place = Place::Cloud { account: a.id.clone(), trail: Vec::new() };
-        let label = a.label.clone();
         match old {
             Some(i) => self.cfg.accounts[i] = a,
             None => self.cfg.accounts.push(a),
         }
         self.changed();
-        self.toast(glyph::CHECK, format!("Connected {label}"));
+        self.toast(glyph::CHECK, said);
         if self.here().place != place {
             self.go(place);
         } else {
@@ -407,16 +457,20 @@ impl App {
         }
     }
 
-    /// Signs in on the service's own page.
-    fn browser_sign_in(&mut self, s: Service, write: bool) {
+    /// Signs in on the service's own page: with one certain account, or with any.
+    fn browser_sign_in(&mut self, s: Service, write: bool, who: Option<&str>) {
         let Some(app_id) = Maker::of(s).map(|m| self.app_id(m).clone()) else { return };
         let wait = match Maker::of(s) {
-            Some(Maker::Google) => "Sign in on the page that opened in your browser, then come back. Sift never sees your password.\nGoogle warns about programs it hasn\u{2019}t checked. This one is registered by you, so choose \u{201c}Advanced\u{201d} there and go on.",
-            _ => "Sign in on the page that opened in your browser, then come back. Sift never sees your password.",
+            Some(Maker::Google) => "Choose the account on the page that opened in your browser and sign in, then come back. Sift never sees your password.\nGoogle warns about programs it hasn\u{2019}t checked. This one is registered by you, so choose \u{201c}Advanced\u{201d} there and go on.",
+            _ => "Choose the account on the page that opened in your browser and sign in, then come back. Sift never sees your password.",
         };
+        let hint = who.unwrap_or_default().to_string();
         self.sign_in(format!("Connect {}", service_name(s)), service_glyph(s), wait, move |cancel, tx, id| {
-            connect::oauth::sign_in(s, &app_id, write, &|url| App::show_page(tx, id, url, ""), cancel)
+            connect::oauth::sign_in(s, &app_id, write, &hint, &|url| App::show_page(tx, id, url, ""), cancel)
         });
+        if let Some(s) = &mut self.signing {
+            s.who = who.map(String::from);
+        }
     }
 
     fn connect_github(&mut self) {
@@ -463,7 +517,7 @@ impl App {
 
     fn github_browser(&mut self) {
         let client = self.cfg.github_app.client_id.clone();
-        self.sign_in("Connect GitHub".into(), glyph::CODE, "Type this code on the page that opened in your browser.", move |cancel, tx, id| {
+        self.sign_in("Connect GitHub".into(), glyph::CODE, "Type this code on the page that opened in your browser. The account you are signed in with there is the one that gets connected.", move |cancel, tx, id| {
             connect::github::sign_in_with_browser(&client, true, &|c| App::show_page(tx, id, &c.verify_url, &c.user_code), cancel)
         });
     }
@@ -534,7 +588,7 @@ impl App {
                             app.f_option(glyph::CLOUD, &r.name, &r.kind, false, move |app| {
                                 app.close_dialog();
                                 let (id, a) = (app.id(), a.clone());
-                                app.signing = Some(SignIn { id, cancel: Cancel::new(), page: String::new(), code: String::new() });
+                                app.signing = Some(SignIn { id, cancel: Cancel::new(), page: String::new(), code: String::new(), who: None });
                                 app.open_dialog(Dialog::new("", ' ', |_| {}));
                                 app.signed_in(id, Ok((a, Secret::default())));
                             });
@@ -582,31 +636,96 @@ impl App {
     pub fn reconnect(&mut self) {
         let Place::Cloud { account, .. } = &self.here().place else { return self.run(Cmd::Accounts) };
         match self.cfg.accounts.iter().find(|a| a.id == *account).cloned() {
-            Some(a) if matches!(a.service, Service::Imap) => {
+            Some(a) => self.sign_in_again(&a),
+            None => self.run(Cmd::Accounts),
+        }
+    }
+
+    fn sign_in_again(&mut self, a: &Account) {
+        match a.service {
+            Service::Imap => {
                 self.connect_mailbox(&a.host);
                 self.form.set("address", &a.label);
             }
-            Some(a) if a.write => self.browser_sign_in(a.service, true),
-            Some(a) => self.connect(a.service),
-            None => self.run(Cmd::Accounts),
+            s if s != Service::GitHub && Maker::of(s).is_some_and(|m| !self.app_id(m).client_id.is_empty()) => self.browser_sign_in(s, a.write, Some(&a.label)),
+            s => self.connect(s),
         }
     }
 
     /// The menu of an account in the sidebar.
     pub fn account_items(&self, id: &str) -> Vec<Item> {
         let Some(a) = self.cfg.accounts.iter().find(|a| a.id == id).cloned() else { return Vec::new() };
+        let (b, c, s) = (a.clone(), a.clone(), a.service);
         let mut out = Vec::new();
-        if let Some(url) = connect::manage_access_url(a.service) {
+        if can_change(&a) {
+            out.push(Item::new("Allow changes", glyph::RENAME, move |app| app.allow_changes(&b)).on(a.write));
+        }
+        if let Some(url) = access_page(&a) {
             out.push(Item::new("See what Sift may do there", glyph::SHIELD, move |app| app.open_page(url)));
         }
-        out.push(Item { danger: true, ..Item::new("Disconnect\u{2026}", glyph::SIGN_OUT, move |app| app.disconnect(&a)) });
+        out.push(Item::new("Sign in again\u{2026}", glyph::REFRESH, move |app| app.sign_in_again(&c)));
+        out.push(Item::new("Connect another account\u{2026}", glyph::ADD, move |app| app.connect(s)));
+        out.push(Item { danger: true, ..Item::new("Disconnect\u{2026}", glyph::SIGN_OUT, move |app| app.disconnect(&a)) }.line());
         out
     }
 }
 
+/// Whether files there can be changed from here, if that is allowed.
+fn can_change(a: &Account) -> bool {
+    matches!(a.service, Service::GoogleDrive | Service::OneDrive | Service::Rclone)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::stage::Stage;
     use super::*;
+
+    fn account(id: &str, service: Service, label: &str) -> Account {
+        let host = if service == Service::Imap { "127.0.0.1:9" } else { "" };
+        Account { id: id.into(), service, label: label.into(), name: String::new(), client_id: "app".into(), host: host.into(), write: false }
+    }
+
+    #[test]
+    fn a_service_can_have_several_accounts() {
+        let mut s = Stage::new("accounts", &[]);
+        // As if someone had just signed in, and what the notice says then.
+        let arrive = |s: &mut Stage, who: Option<&str>, label: &str| {
+            let id = s.0.id();
+            s.0.signing = Some(SignIn { id, cancel: Cancel::new(), page: String::new(), code: String::new(), who: who.map(String::from) });
+            s.0.signed_in(id, Ok((account(&format!("test-{id}"), Service::Imap, label), Secret::default())));
+            s.0.toasts.last().unwrap().text().to_string()
+        };
+        let all = |s: &Stage| s.0.cfg.accounts.iter().map(|a| (a.id.clone(), a.title().to_string())).collect::<Vec<_>>();
+        assert_eq!(arrive(&mut s, None, "work@example.com"), "Connected work@example.com");
+        assert_eq!(arrive(&mut s, None, "me@example.com"), "Connected me@example.com");
+        let two = all(&s);
+        assert_eq!(two.iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), ["work@example.com", "me@example.com"]);
+
+        // The same one again stays what it is, with the name it was given.
+        let work = s.0.cfg.accounts[0].clone();
+        s.0.name_account(&work);
+        s.0.form.set("text", "Work");
+        s.0.accept_dialog();
+        assert!(arrive(&mut s, None, "Work@example.com").starts_with("Work was connected already"));
+        assert_eq!(arrive(&mut s, Some("work@example.com"), "work@example.com"), "Work is signed in again");
+        assert_eq!(all(&s), [(two[0].0.clone(), "Work".to_string()), two[1].clone()]);
+
+        // Someone who chose another account than the one that had to sign in has one more now.
+        assert!(arrive(&mut s, Some("me@example.com"), "third@example.com").contains("me@example.com still has to sign in"));
+        assert_eq!(all(&s).len(), 3);
+        assert_eq!(s.0.names().account(&two[0].0), "Work");
+    }
+
+    #[test]
+    fn disconnecting_leaves_the_others_alone() {
+        let mut s = Stage::new("tied-accounts", &[]);
+        let list = [account("a", Service::Gmail, "me@example.com"), account("b", Service::GoogleDrive, "Me@example.com"), account("c", Service::Gmail, "work@example.com"), account("d", Service::Outlook, "me@example.com")];
+        s.0.cfg.accounts = list.to_vec();
+        // Google would end both sign-ins of one address.
+        assert_eq!(list.each_ref().map(|a| s.0.tied_to(a)), [Some(Service::GoogleDrive), Some(Service::Gmail), None, None]);
+        s.0.cfg.accounts[1].client_id = "another app".into();
+        assert_eq!(s.0.tied_to(&list[0]), None);
+    }
 
     #[test]
     fn every_step_leads_somewhere_safe() {
