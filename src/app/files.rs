@@ -33,6 +33,8 @@ fn wanted(p: &Pane, cfg: &Config) -> Vec<Column> {
     match &p.place {
         Place::Folder(_) => cfg.columns.clone(),
         Place::Bin => vec![Column::Folder, Column::Modified, Column::Size],
+        // Found by what is in the files: show the line.
+        Place::Search { .. } if !p.list.remote.is_empty() => vec![Column::Note, Column::Folder, Column::Modified],
         Place::Archive { .. } => vec![Column::Modified, Column::Type, Column::Size],
         Place::Cloud { account, trail } => {
             let service = cfg.accounts.iter().find(|a| a.id == *account).map(|a| a.service);
@@ -84,7 +86,7 @@ fn cell(c: Column, p: &Pane, i: usize, cfg: &Config, today: Ticks) -> Cow<'stati
         Column::Folder => p.list.dirs.get(e.dir as usize).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default().into(),
         Column::From => p.list.remote.get(i).map(|r| r.who.clone()).unwrap_or_default().into(),
         Column::Note => p.list.remote.get(i).map(|r| r.note.clone()).unwrap_or_default().into(),
-        Column::Name | Column::Tags | Column::Git => "".into(),
+        Column::Name | Column::Tags | Column::Git | Column::Rank => "".into(),
     }
 }
 
@@ -401,7 +403,7 @@ impl App {
     }
 
     fn draw_list(&mut self, side: u8, mut r: Rect) {
-        let App { ui, icons, tabs, tab, cfg, world, cut, rename, focus, grab, .. } = self;
+        let App { ui, icons, tabs, tab, cfg, world, cut, rename, focus, grab, index, .. } = self;
         let t = &mut tabs[*tab];
         let active = t.active == side as usize;
         let p = &mut t.panes[side as usize];
@@ -410,7 +412,7 @@ impl App {
         let cols = if details { columns(p, cfg, r.w - 12.0) } else { Vec::new() };
         if details {
             let head = r.cut_top(33.0);
-            draw_head(ui, side, p, cfg, head, &cols);
+            draw_head(ui, side, p, head, &cols);
         }
         p.area = r;
         if let State::Failed { title, text, fix } = &p.state {
@@ -437,7 +439,13 @@ impl App {
                 if ui.now - p.since > 0.6 {
                     let c = ui.t.text3;
                     let f = ui.f.body;
-                    ui.c.text("Loading\u{2026}", r, f, Align::Center, c);
+                    let say = match &p.place {
+                        Place::Search { .. } if index.seen > 0 => super::search::progress(index.seen),
+                        Place::Search { .. } | Place::Twins(_) if !p.note.is_empty() => p.note.clone(),
+                        Place::Search { .. } => "Searching\u{2026}".into(),
+                        _ => "Loading\u{2026}".into(),
+                    };
+                    ui.c.text(&say, r, f, Align::Center, c);
                 }
                 return;
             }
@@ -508,7 +516,9 @@ impl App {
     fn draw_actions(&mut self, r: Rect) {
         let p = self.here();
         let n = p.picked.count;
-        let show = self.cfg.action_bar && n > 0 && r.w > 380.0 && self.rename.is_none() && self.grab == Grab::None;
+        // It makes room for a menu, unless that is one of its own, and for things being dragged.
+        let menu = self.menu.as_ref().is_some_and(|m| !matches!(m.owner, Wid::Do(_)));
+        let show = self.cfg.action_bar && n > 0 && r.w > 380.0 && self.rename.is_none() && self.grab == Grab::None && self.over.is_none() && !menu;
         let key = hash_of(&("actions", p.id));
         // A double click selects too, so wait a little before showing up.
         let waited = self.ui.now - self.picked_at > 0.28;
@@ -551,7 +561,7 @@ pub fn marquee(a: (f32, f32), b: (f32, f32)) -> Rect {
     Rect::new(a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs())
 }
 
-fn draw_head(ui: &mut Ui, side: u8, p: &Pane, cfg: &Config, r: Rect, cols: &[Col]) {
+fn draw_head(ui: &mut Ui, side: u8, p: &Pane, r: Rect, cols: &[Col]) {
     let c = ui.t.border;
     ui.c.line_h(r.x, r.bottom() - 1.0, r.w, c);
     let x0 = r.x + 6.0;
@@ -567,6 +577,8 @@ fn draw_head(ui: &mut Ui, side: u8, p: &Pane, cfg: &Config, r: Rect, cols: &[Col
         let title = match (c.id, &p.place) {
             (Column::Folder, Place::Bin) => "Original location",
             (Column::Modified, Place::Bin) => "Deleted",
+            (Column::Modified, Place::Recent) => "Opened",
+            (Column::Note, Place::Search { .. }) => "Matching line",
             (Column::Note, Place::Cloud { .. }) if cols.iter().any(|c| c.id == Column::From) => "Subject",
             (Column::Modified, Place::Cloud { .. }) if cols.iter().any(|c| c.id == Column::From) => "Received",
             (id, _) => id.title(),
@@ -575,7 +587,8 @@ fn draw_head(ui: &mut Ui, side: u8, p: &Pane, cfg: &Config, r: Rect, cols: &[Col
         let small = ui.f.small;
         let right = c.id == Column::Size;
         if right {
-            t.w -= 2.0;
+            // In line with the numbers below.
+            t.w = b.right() - 2.0 - t.x;
         }
         let w = ui.c.measure(title, small);
         ui.c.text(title, t, small, if right { Align::Right } else { Align::Left }, ink);
@@ -596,7 +609,6 @@ fn draw_head(ui: &mut Ui, side: u8, p: &Pane, cfg: &Config, r: Rect, cols: &[Col
             ui.c.line_v(b.x - 1.0, r.y + 9.0, r.h - 18.0, c);
         }
     }
-    let _ = cfg;
 }
 
 fn draw_empty(ui: &mut Ui, side: u8, p: &Pane, r: Rect) {
