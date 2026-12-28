@@ -4,6 +4,7 @@ use gfx::Rect;
 
 use super::chrome::slider_at;
 use super::files::marquee;
+use super::form::Press;
 use super::place::Place;
 use super::remote::Inner;
 use super::side::{pin_gap, What};
@@ -176,7 +177,11 @@ impl App {
                 }
             }
             Grab::Slide(i) => self.slide_to(i, x, y),
-            Grab::Order { list, row } => self.drag_row(list, row, y),
+            Grab::Order { list, row, at, moved } => {
+                if moved || (y - at).abs() > SLOP {
+                    self.drag_row(list, row, at, y);
+                }
+            }
             Grab::Text(id) => {
                 if let Some((f, c)) = self.field_of(id) {
                     f.caret = f.index_at(c, x, y);
@@ -391,7 +396,7 @@ impl App {
                     }
                 }
             }
-            Wid::Act(_) | Wid::DialogOk | Wid::DialogCancel | Wid::DialogOther => {
+            Wid::Act(_) | Wid::Line(_) | Wid::DialogOk | Wid::DialogCancel | Wid::DialogOther => {
                 self.focus = Focus::Form;
                 self.ui.focus = id;
             }
@@ -401,7 +406,7 @@ impl App {
                 self.grab = Grab::Slide(i);
                 self.slide_to(i, x, y);
             }
-            Wid::Grip(list, row) => self.grip(list, row),
+            Wid::Grip(list, row) => self.grip(list, row, y),
             Wid::SearchBox | Wid::PathField | Wid::RenameField | Wid::PaletteField | Wid::Field(_) => {
                 match id {
                     Wid::SearchBox => {
@@ -501,6 +506,7 @@ impl App {
                     return;
                 }
                 Grab::Carry => return self.drop_carried(),
+                Grab::Order { list, row, moved: false, .. } => return self.open_row(list, row),
                 Grab::Tab { moved: true, .. } | Grab::Marquee { .. } | Grab::Bar { .. } | Grab::SideEdge | Grab::PreviewEdge | Grab::PaneEdge | Grab::StripEdge { .. } | Grab::Column { .. } | Grab::Text(_) | Grab::Slide(_) | Grab::Order { .. } | Grab::Look { .. } | Grab::Zoom => return,
                 _ => {}
             }
@@ -685,6 +691,8 @@ impl App {
                 Some(p) => self.add_tab(vec![p], true),
                 None => self.form_click(id),
             },
+            Wid::Line(i) => self.form_line(i, Press::Open),
+            Wid::LineCheck(i) => self.form_line(i, Press::Tick),
             Wid::DialogOk => self.accept_dialog(),
             Wid::DialogCancel => self.dismiss_dialog(),
             Wid::DialogOther => self.dialog_other(),
