@@ -513,8 +513,10 @@ impl App {
 
     /// Looks for folders that continue what has been typed.
     pub fn path_changed(&mut self) {
-        self.path.at = None;
         let text = self.path.field.text.clone();
+        self.path.at = None;
+        self.path.hints.retain(|h| goes_on(&h.to_string_lossy(), &text));
+        let pane = self.here().id;
         let here = self.here().place.folder().map(Path::to_path_buf);
         // Someone who knows where they are going also gets the places they go to most.
         let low = text.to_lowercase();
@@ -544,7 +546,7 @@ impl App {
                 out
             },
             move |app, hints| {
-                if app.focus == Focus::Path && app.path.field.text == typed {
+                if app.focus == Focus::Path && app.here().id == pane && app.path.field.text == typed {
                     app.path.hints = hints;
                 }
             },
@@ -573,9 +575,12 @@ impl App {
         // A file gets selected in its folder. Something that isn't there may be a program to run.
         let (p, tab) = (p.clone(), k.alt);
         let q = p.clone();
+        let pane = self.here().id;
+        let origin = self.here().place.clone();
         self.work.run(
             move || std::fs::metadata(&q).map(|m| m.is_dir()).ok(),
             move |app, found| match found {
+                _ if app.here().id != pane || app.here().place != origin || app.path.field.text.trim() != text || app.focus != Focus::Files => {}
                 Some(true) if tab => app.add_tab(vec![Place::Folder(p)], true),
                 Some(true) => app.go(Place::Folder(p)),
                 Some(false) => app.reveal(&p),
@@ -815,8 +820,57 @@ impl App {
     }
 }
 
+/// Whether a folder can be what someone is still typing.
+fn goes_on(folder: &str, typed: &str) -> bool {
+    let (f, t) = (folder.trim_end_matches('\\').to_lowercase(), typed.trim().to_lowercase().replace('/', "\\"));
+    let (above, name) = f.rsplit_once('\\').unwrap_or(("", &f));
+    let (dir, start) = t.rsplit_once('\\').unwrap_or(("", &t));
+    !t.is_empty() && name.starts_with(start) && (dir.is_empty() || above.strip_suffix(dir).is_some_and(|s| s.is_empty() || s.ends_with('\\')))
+}
+
 impl super::side::Row {
     fn what_is_bin(&self) -> bool {
         matches!(self.what, What::Go(Place::Bin))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_that_go_on() {
+        for typed in ["c:\\us", "C:/Users", "users", "US", "\\us"] {
+            assert!(goes_on("C:\\Users", typed), "{typed}");
+        }
+        for typed in ["", "c:\\users\\", "d:\\us", "sers", "c:\\users\\me", "x\\us"] {
+            assert!(!goes_on("C:\\Users", typed), "{typed}");
+        }
+        assert!(goes_on("C:\\work\\site\\src", "site\\s"));
+        assert!(!goes_on("C:\\work\\mysite\\src", "site\\s"));
+        assert!(goes_on("\\\\nas\\Films", "\\\\nas\\f"));
+    }
+
+    #[test]
+    fn tab_ignores_old_hint() {
+        let mut s = super::super::stage::Stage::new("hint-change", &[]);
+        let a = &mut s.0;
+        a.edit_path();
+        a.path.hints.push(s.1.join("old"));
+        let new = s.1.join("new").to_string_lossy().into_owned();
+        a.path.field.set(&new);
+        a.path_changed();
+        a.key(Key::new(0x09));
+        assert_eq!(a.path.field.text, new);
+    }
+
+    #[test]
+    fn late_address_after_tab_switch() {
+        let mut s = super::super::stage::Stage::new("late-address", &["sub/a"]);
+        s.0.path.field.set(&s.1.join("sub").to_string_lossy());
+        s.0.path_enter(Key::new(0x0d));
+        s.0.add_tab(vec![Place::Folder(s.1.clone())], true);
+        s.settle();
+        assert_eq!(s.0.here().place.folder(), Some(s.1.as_path()));
     }
 }
