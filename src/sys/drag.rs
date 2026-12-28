@@ -273,7 +273,11 @@ pub fn accept(h: HWND, to: impl Taker + 'static) -> Result<()> {
     unsafe {
         OleInitialize(None)?;
         let t: IDropTarget = Target { to: Box::new(to), now: RefCell::default() }.into();
-        RegisterDragDrop(h, &t)
+        let r = RegisterDragDrop(h, &t);
+        if r.is_err() {
+            OleUninitialize();
+        }
+        r
     }
 }
 pub fn release(h: HWND) {
