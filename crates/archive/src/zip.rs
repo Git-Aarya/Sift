@@ -1,7 +1,12 @@
+//! ZIP files: the list at the end of them, unpacking one file of it, and writing new ones.
+
 use super::*;
 use crypto::{Aes, Legacy};
-use flate2::{Compression, Crc};
+use flate2::Crc;
 use std::io::{BufReader, BufWriter};
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime, TzSpecificLocalTimeToSystemTime};
 const MAX: u64 = u32::MAX as u64;
 fn num<const N: usize>(data: &[u8], pos: usize) -> Result<[u8; N]> {
     data.get(pos..)
@@ -27,159 +32,146 @@ fn w32(b: &mut Vec<u8>, v: u32) {
 fn w64(b: &mut Vec<u8>, v: u64) {
     b.extend(v.to_le_bytes())
 }
-pub(super) fn name(data: &[u8], utf8: bool) -> Result<String> {
-    if utf8 {
-        return String::from_utf8(data.into()).map_err(|_| bad());
+/// The text of a name. Macs write UTF-8 without saying so, and old programs the code page of
+/// wherever they ran, which nobody can know. Explorer takes the one of this PC then.
+pub(super) fn name(data: &[u8], utf8: bool) -> String {
+    if let Ok(s) = std::str::from_utf8(data) {
+        return s.into();
     }
-    use windows::Win32::Globalization::*;
     let mut out = vec![0; data.len()];
-    let n = unsafe { MultiByteToWideChar(0, MB_ERR_INVALID_CHARS, data, Some(&mut out)) };
-    if n <= 0 {
-        return Err(bad());
-    }
-    String::from_utf16(&out[..n as usize]).map_err(|_| bad())
+    let n = if utf8 { 0 } else { unsafe { MultiByteToWideChar(CP_OEMCP, Default::default(), data, Some(&mut out)) } };
+    if n > 0 { String::from_utf16_lossy(&out[..n as usize]) } else { String::from_utf8_lossy(data).into() }
 }
+/// Seconds from 1601, where Windows starts to count, to 1970.
+const SINCE_1601: i64 = 11_644_473_600;
+/// The time as the clock on the wall shows it, in steps of two seconds. That is what ZIP files have.
 fn dos(ts: i64) -> u32 {
-    let mut days = ts.div_euclid(86400) - 3652;
-    let mut year = 1980;
-    if days < 0 {
-        return 0x00210000;
+    let t = ts.saturating_add(SINCE_1601).saturating_mul(10_000_000);
+    let t = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
+    let (mut utc, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    let known = unsafe { FileTimeToSystemTime(&t, &mut utc).is_ok() && SystemTimeToTzSpecificLocalTime(None, &utc, &mut here).is_ok() };
+    if ts <= 0 || !known || !(1980..2108).contains(&here.wYear) {
+        return NO_DATE;
     }
-    while year < 2107 {
-        let n = if year % 4 == 0 && year != 2100 {
-            366
-        } else {
-            365
-        };
-        if days < n {
-            break;
-        }
-        year += 1;
-        days -= n
-    }
-    let mut month = 1;
-    for count in [
-        31,
-        if year % 4 == 0 && year != 2100 {
-            29
-        } else {
-            28
-        },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-    ] {
-        if days < count {
-            break;
-        }
-        days -= count;
-        month += 1
-    }
-    let sec = ts.rem_euclid(86400) as u32;
-    ((year - 1980) << 25)
-        | (month << 21)
-        | ((days.min(30) as u32 + 1) << 16)
-        | ((sec / 3600) << 11)
-        | ((sec / 60 % 60) << 5)
-        | (sec % 60 / 2)
+    (here.wYear as u32 - 1980) << 25 | (here.wMonth as u32) << 21 | (here.wDay as u32) << 16 | (here.wHour as u32) << 11 | (here.wMinute as u32) << 5 | here.wSecond as u32 / 2
 }
+/// The first moment there is. Programs that don't know a time, or don't want to tell, write this.
+const NO_DATE: u32 = 0x0021_0000;
 fn unix(d: u32) -> i64 {
-    let year = (d >> 25) as i64 + 1980;
-    let month = ((d >> 21) & 15) as i64;
-    let day = ((d >> 16) & 31) as i64;
-    if !(1..=12).contains(&month) || day == 0 {
+    let part = |shift: u32, bits: u32| (d >> shift & ((1 << bits) - 1)) as u16;
+    let here = SYSTEMTIME { wYear: part(25, 7) + 1980, wMonth: part(21, 4), wDay: part(16, 5), wHour: part(11, 5), wMinute: part(5, 6), wSecond: part(0, 5) * 2, ..Default::default() };
+    let (mut utc, mut t) = (SYSTEMTIME::default(), FILETIME::default());
+    if d <= NO_DATE || unsafe { TzSpecificLocalTimeToSystemTime(None, &here, &mut utc).and_then(|_| SystemTimeToFileTime(&utc, &mut t)) }.is_err() {
         return 0;
     }
-    let y = year - i64::from(month <= 2);
-    let days =
-        365 * y + y / 4 - y / 100 + y / 400 + (153 * ((month + 9) % 12) + 2) / 5 + day - 719469;
-    days * 86400
-        + ((d >> 11) & 31) as i64 * 3600
-        + ((d >> 5) & 63) as i64 * 60
-        + (d & 31) as i64 * 2
+    ticks((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64)
+}
+fn ticks(t: u64) -> i64 {
+    ((t / 10_000_000) as i64 - SINCE_1601).max(0)
 }
 pub struct Record {
     pub entry: Entry,
+    /// Leads somewhere else. That only makes sense where the archive was made.
+    pub link: bool,
     flags: u16,
     method: u16,
+    /// Where it starts in the file, and where everything has to have ended.
     offset: u64,
+    limit: u64,
     crc: u32,
     stamp: u32,
     aes: Option<(u16, usize)>,
     raw: Vec<u8>,
-    central: u64,
 }
 impl Record {
     pub fn supported(&self) -> bool {
-        matches!(self.method, 0 | 8) && self.flags & 0x40 == 0
+        matches!(self.method, 0 | 8 | 9) && self.flags & 0x40 == 0
     }
 }
-fn directory(f: &mut File) -> Result<(u64, u64, u64)> {
+/// The list of everything in the file.
+struct Directory {
+    count: u64,
+    start: u64,
+    len: u64,
+    /// How much is in front of the archive that isn't part of it, like the program that unpacks it.
+    /// Nothing in the archive counts it.
+    shift: u64,
+}
+fn directory(f: &mut File) -> Result<Directory> {
     let size = f.metadata()?.len();
     let n = size.min(65557);
-    f.seek(SeekFrom::Start(size - n))?;
     let mut tail = vec![0; n as usize];
+    f.rewind()?;
+    let mut sig = [0; 2];
+    let zip = f.read_exact(&mut sig).is_ok() && &sig == b"PK";
+    f.seek(SeekFrom::Start(size - n))?;
     f.read_exact(&mut tail)?;
-    let pos = tail
-        .windows(4)
-        .enumerate()
-        .rev()
-        .find_map(|(i, b)| {
-            (b == b"PK\x05\x06" && i + 22 + u16at(&tail, i + 20).ok()? as usize == tail.len())
-                .then_some(i)
-        })
-        .ok_or_else(bad)?;
+    // There is a comment after it, and sometimes something that doesn't belong there. Only a file
+    // that starts like a ZIP can have that, because others can have a ZIP in them.
+    let at = |i: usize, exact: bool| {
+        let end = tail[i..].starts_with(b"PK\x05\x06").then(|| u16at(&tail, i + 20).ok()).flatten().map(|c| i + 22 + c as usize);
+        end.is_some_and(|e| e == tail.len() || !exact && e < tail.len())
+    };
+    let pos = (0..tail.len()).rev().find(|i| at(*i, true)).or_else(|| (0..tail.len()).rev().find(|i| zip && at(*i, false))).ok_or_else(bad)?;
     let end = &tail[pos..];
-    if u32at(end, 4)? != 0 || u16at(end, 8)? != u16at(end, 10)? {
-        return Err(bad());
+    let parts = || Error::Unreadable("This archive is in several parts. Only archives in one piece can be opened.".into());
+    if !matches!(u32at(end, 4)?, 0 | u32::MAX) || u16at(end, 8)? != u16at(end, 10)? {
+        return Err(parts());
     }
-    let count = u16at(end, 10)? as u64;
-    let len = u32at(end, 12)? as u64;
-    let offset = u32at(end, 16)? as u64;
-    let start = size - n + pos as u64;
-    if start >= 20 {
-        f.seek(SeekFrom::Start(start - 20))?;
+    let mut d = Directory { count: u16at(end, 10)? as u64, len: u32at(end, 12)? as u64, start: u32at(end, 16)? as u64, shift: 0 };
+    let mut end = size - n + pos as u64;
+    if let Some(place) = end.checked_sub(20) {
         let mut loc = [0; 20];
+        f.seek(SeekFrom::Start(place))?;
         f.read_exact(&mut loc)?;
         if loc.starts_with(b"PK\x06\x07") {
-            let at = u64at(&loc, 8)?;
-            f.seek(SeekFrom::Start(at))?;
-            let mut h = [0; 56];
-            f.read_exact(&mut h)?;
-            if !h.starts_with(b"PK\x06\x06")
-                || u64at(&h, 16)? != 0
-                || u64at(&h, 24)? != u64at(&h, 32)?
-            {
-                return Err(bad());
+            let mut large = None;
+            for at in [Some(u64at(&loc, 8)?), place.checked_sub(56)].into_iter().flatten().filter(|a| *a <= size) {
+                let mut h = [0; 56];
+                f.seek(SeekFrom::Start(at))?;
+                if f.read_exact(&mut h).is_ok() && h.starts_with(b"PK\x06\x06") {
+                    large = Some((at, h));
+                    break;
+                }
             }
-            return Ok((u64at(&h, 32)?, u64at(&h, 40)?, u64at(&h, 48)?));
+            let (at, h) = large.ok_or_else(bad)?;
+            if u64at(&h, 16)? != 0 || u64at(&h, 24)? != u64at(&h, 32)? {
+                return Err(parts());
+            }
+            d = Directory { count: u64at(&h, 32)?, len: u64at(&h, 40)?, start: u64at(&h, 48)?, shift: 0 };
+            end = at
         }
     }
-    Ok((count, len, offset))
-}
-pub fn read(mut f: File, ctl: &Control) -> Result<Vec<Record>> {
-    let (count, len, central) = directory(&mut f)?;
-    if count > 1_000_000
-        || len > 256 << 20
-        || count > len / 46
-        || central.checked_add(len).ok_or_else(bad)? > f.metadata()?.len()
-    {
+    if d.count > 0 {
+        let mut sig = [0; 4];
+        f.seek(SeekFrom::Start(d.start))?;
+        if f.read_exact(&mut sig).is_err() || &sig != b"PK\x01\x02" {
+            let start = end.checked_sub(d.len).ok_or_else(bad)?;
+            d.shift = start.checked_sub(d.start).ok_or_else(bad)?;
+            d.start = start
+        }
+    }
+    if d.count > 1_000_000 || d.len > 512 << 20 || d.count > d.len / 46 || d.start.checked_add(d.len).is_none_or(|e| e > size) {
         return Err(bad());
     }
-    f.seek(SeekFrom::Start(central))?;
-    let mut r = BufReader::new(f.take(len));
-    let mut records = vec![];
-    for _ in 0..count {
+    Ok(d)
+}
+/// Whether there is a ZIP in this file, whatever it is called.
+pub fn is(f: &mut File) -> bool {
+    directory(f).is_ok()
+}
+pub fn read(f: &mut File, ctl: &Control) -> Result<Vec<Record>> {
+    let d = directory(f)?;
+    f.seek(SeekFrom::Start(d.start))?;
+    let mut r = BufReader::with_capacity(1 << 16, f.take(d.len));
+    let mut records = Vec::with_capacity(d.count as usize);
+    // Asking for the difference to UTC takes a while, and it is the same for a whole hour.
+    let mut hours: HashMap<u32, i64> = HashMap::new();
+    for _ in 0..d.count {
         ctl.check()?;
         let mut raw = vec![0; 46];
         r.read_exact(&mut raw)?;
-        if !raw.starts_with(b"PK\x01\x02") || u16at(&raw, 34)? != 0 {
+        if !raw.starts_with(b"PK\x01\x02") {
             return Err(bad());
         }
         let name_len = u16at(&raw, 28)? as usize;
@@ -195,21 +187,18 @@ pub fn read(mut f: File, ctl: &Control) -> Result<Vec<Record>> {
         let mut size = u32at(&raw, 24)? as u64;
         let mut offset = u32at(&raw, 42)? as u64;
         let attr = u32at(&raw, 38)?;
-        let kind = (attr >> 16) & 0xf000;
-        if !matches!(kind, 0 | 0x4000 | 0x8000) || attr & 0x400 != 0 {
-            return Err(unsafe_path());
-        }
-        let name = name(&raw[46..46 + name_len], flags & 2048 != 0)?;
-        let is_dir = name.ends_with(['/', '\\']) || attr & 16 != 0 || kind == 0x4000;
-        let path = clean(&name)?;
-        let mut modified = unix(stamp);
+        // Only Linux and Macs say there what kind of file it is.
+        let kind = if matches!(raw[5], 3 | 19) { attr >> 16 & 0xf000 } else { 0 };
+        let link = !matches!(kind, 0 | 0x4000 | 0x8000) || kind == 0 && attr & 0x400 != 0;
+        let mut name = name(&raw[46..46 + name_len], flags & 2048 != 0);
+        let mut modified = None;
         let mut aes = None;
-        let mut zip64 = false;
         let mut rest = &raw[46 + name_len..46 + name_len + extra_len];
-        while !rest.is_empty() {
-            let tag = u16at(rest, 0)?;
+        while rest.len() >= 4 {
             let n = u16at(rest, 2)? as usize;
-            let data = rest.get(4..4 + n).ok_or_else(bad)?;
+            // Some programs fill this up with whatever is at hand.
+            let Some(data) = rest.get(4..4 + n) else { break };
+            let tag = u16at(rest, 0)?;
             rest = &rest[4 + n..];
             match tag {
                 1 => {
@@ -220,57 +209,38 @@ pub fn read(mut f: File, ctl: &Control) -> Result<Vec<Record>> {
                             i += 8
                         }
                     }
-                    zip64 = true
                 }
-                0x5455 if n >= 5 && data[0] & 1 != 0 => modified = u32at(data, 1)? as i64,
-                0x9901 => {
-                    let version = u16at(data, 0)?;
-                    if n != 7
-                        || method != 99
-                        || !matches!(version, 1 | 2)
-                        || &data[2..4] != b"AE"
-                        || flags & 1 == 0
-                    {
-                        return Err(bad());
+                0x000a if n >= 32 && u16at(data, 4)? == 1 => modified = Some(ticks(u64at(data, 8)?)),
+                0x5455 if n >= 5 && data[0] & 1 != 0 => modified = Some(u32at(data, 1)? as i64),
+                0x7075 if n > 5 => {
+                    // The name in UTF-8, for a file whose name was written some other way.
+                    let mut same = Crc::new();
+                    same.update(&raw[46..46 + name_len]);
+                    if let Some(s) = std::str::from_utf8(&data[5..]).ok().filter(|_| u32at(data, 1).is_ok_and(|c| c == same.sum())) {
+                        name = s.into()
                     }
+                }
+                0x9901 if n == 7 && method == 99 && flags & 1 != 0 => {
                     let salt = match data[4] {
                         1 => 8,
                         2 => 12,
                         3 => 16,
-                        _ => return Err(bad()),
+                        _ => continue,
                     };
-                    aes = Some((version, salt));
+                    aes = Some((u16at(data, 0)?, salt));
                     method = u16at(data, 5)?
                 }
                 _ => {}
             }
         }
-        if !zip64 && [packed, size, offset].contains(&MAX)
-            || offset >= central
-            || packed > central - offset
-            || is_dir && size != 0
-        {
-            return Err(bad());
-        }
-        let entry = Entry {
-            path,
-            is_dir,
-            size,
-            packed: Some(packed),
-            modified,
-            encrypted: flags & 1 != 0,
-        };
-        records.push(Record {
-            entry,
-            flags,
-            offset,
-            method,
-            stamp,
-            crc,
-            aes,
-            raw,
-            central,
-        })
+        let modified = modified.unwrap_or_else(|| {
+            let hour = hours.entry(stamp >> 11).or_insert_with(|| unix(stamp >> 11 << 11 | u32::from(stamp >> 11 == NO_DATE >> 11)));
+            if stamp == NO_DATE || *hour == 0 { 0 } else { *hour + (stamp >> 5 & 63) as i64 * 60 + (stamp & 31) as i64 * 2 }
+        });
+        let is_dir = name.ends_with(['/', '\\']) || kind == 0x4000 || attr & 16 != 0 && size == 0;
+        let entry = Entry { path: clean(&name)?, is_dir, size: if is_dir { 0 } else { size }, packed: Some(packed), modified, encrypted: flags & 1 != 0 };
+        let offset = offset.checked_add(d.shift).ok_or_else(bad)?;
+        records.push(Record { entry, link, flags, method, offset, limit: d.start, stamp, crc, aes, raw })
     }
     Ok(records)
 }
@@ -302,89 +272,63 @@ impl Read for Input<'_> {
         Ok(n)
     }
 }
-pub fn extract(
-    f: &mut File,
-    r: &Record,
-    password: Option<&str>,
-    w: &mut File,
-    meter: &Meter,
-) -> Result<()> {
+pub fn extract(f: &mut File, r: &Record, password: Option<&str>, w: &mut File, meter: &Meter) -> Result<()> {
+    let name = r.entry.path.rsplit('/').next().unwrap_or_default();
+    let damaged = || Error::Unreadable(format!("\u{201c}{name}\u{201d} is damaged in this archive."));
     f.seek(SeekFrom::Start(r.offset))?;
+    // Only the lengths matter here. Everything else was in the list, and that is what counts.
     let mut local = [0; 30];
-    f.read_exact(&mut local)?;
-    if !local.starts_with(b"PK\x03\x04")
-        || u16at(&local, 8)? != u16at(&r.raw, 10)?
-        || u16at(&local, 6)? != r.flags
-    {
-        return Err(bad());
+    if f.read_exact(&mut local).is_err() || !local.starts_with(b"PK\x03\x04") {
+        return Err(damaged());
     }
-    let n = u16at(&local, 26)? as usize;
-    let mut name = vec![0; n];
-    f.read_exact(&mut name)?;
-    if n != u16at(&r.raw, 28)? as usize || r.raw[46..46 + n] != name {
-        return Err(unsafe_path());
-    }
-    let pos = f.seek(SeekFrom::Current(u16at(&local, 28)? as i64))?;
-    let mut left = r.entry.packed.ok_or_else(bad)?;
-    if pos.checked_add(left).ok_or_else(bad)? > r.central {
-        return Err(bad());
+    let pos = f.seek(SeekFrom::Current(u16at(&local, 26)? as i64 + u16at(&local, 28)? as i64))?;
+    let mut left = r.entry.packed.unwrap_or(0);
+    if pos.checked_add(left).is_none_or(|e| e > r.limit) {
+        return Err(damaged());
     }
     let cipher = if r.entry.encrypted {
         let pass = password.ok_or(Error::Password { wrong: false })?;
         if let Some((_, len)) = r.aes {
-            left = left.checked_sub(len as u64 + 12).ok_or_else(bad)?;
+            left = left.checked_sub(len as u64 + 12).ok_or_else(damaged)?;
             Cipher::Aes(Aes::open(f, pass, len)?)
         } else {
-            left = left.checked_sub(12).ok_or_else(bad)?;
-            let check = if r.flags & 8 == 0 {
-                r.crc >> 24
-            } else {
-                r.stamp >> 8
-            };
+            left = left.checked_sub(12).ok_or_else(damaged)?;
+            let check = if r.flags & 8 == 0 { r.crc >> 24 } else { r.stamp >> 8 };
             Cipher::Old(Legacy::open(f, pass, check as u8)?)
         }
     } else {
         Cipher::Plain
     };
-    let mut input = Input {
-        file: f,
-        left,
-        cipher,
-    };
+    let failure = || if r.entry.encrypted { Error::Password { wrong: true } } else { damaged() };
+    let mut input = Input { file: f, left, cipher };
     let mut crc = Crc::new();
     let mut done = 0u64;
     let mut buf = vec![0; 65536];
-    let failure = || {
-        if r.entry.encrypted {
-            Error::Password { wrong: true }
-        } else {
-            bad()
-        }
-    };
     {
-        let mut src: Box<dyn Read + '_> = if r.method == 8 {
-            Box::new(flate2::read::DeflateDecoder::new(&mut input))
-        } else {
-            Box::new(&mut input)
+        let mut src: Box<dyn Read + '_> = match r.method {
+            8 => Box::new(flate2::read::DeflateDecoder::new(&mut input)),
+            9 => Box::new(inflate64::Inflate64::new(BufReader::new(&mut input))),
+            _ => Box::new(&mut input),
         };
         loop {
-            meter.ctl.check()?;
             let n = src.read(&mut buf).map_err(|_| failure())?;
             if n == 0 {
                 break;
             }
-            done = done.checked_add(n as u64).ok_or_else(bad)?;
+            done += n as u64;
             if done > r.entry.size {
-                return Err(unsafe_path());
+                return Err(failure());
             }
             w.write_all(&buf[..n])?;
             crc.update(&buf[..n]);
-            meter.step(n as u64, &r.entry.path)?;
+            meter.step(n as u64, name)?;
         }
     }
-    if input.left != 0 || done != r.entry.size {
+    if done != r.entry.size {
         return Err(failure());
     }
+    // Whether it is all right depends on everything that was packed.
+    io::copy(&mut input, &mut io::sink())?;
     if let Cipher::Aes(k) = input.cipher {
         k.verify(input.file)?
     }
@@ -396,78 +340,43 @@ pub fn extract(
 
 const BLOCK: u64 = 1 << 20;
 fn method(e: &Entry, level: Level) -> u16 {
-    if e.is_dir
-        || level == Level::Store
-        || e.size == 0
-        || e.path.rsplit('.').next().is_some_and(|v| {
-            matches!(
-                v.to_ascii_lowercase().as_str(),
-                "jpg"
-                    | "jpeg"
-                    | "png"
-                    | "webp"
-                    | "gif"
-                    | "avif"
-                    | "heic"
-                    | "mp3"
-                    | "mp4"
-                    | "mkv"
-                    | "mov"
-                    | "ogg"
-                    | "zip"
-                    | "7z"
-                    | "rar"
-                    | "gz"
-                    | "xz"
-                    | "zst"
-                    | "docx"
-                    | "pptx"
-                    | "xlsx"
-            )
-        })
-    {
-        0
-    } else {
-        8
-    }
+    // Packed already. Doing it again only takes time.
+    const PACKED: &str = " 7z aac apk avif br bz2 cab cbr cbz docm docx epub flac gif gz heic jar jfif jpeg jpg lz4 m4a m4v mkv mov mp3 mp4 msix nupkg odp ods odt ogg opus png pptm pptx rar tgz txz vsdx webm webp whl wma wmv woff woff2 xlsm xlsx xpi xz zip zst ";
+    let packed = e.path.rsplit_once('.').is_some_and(|(_, ext)| ext.len() < 6 && PACKED.contains(&format!(" {} ", ext.to_ascii_lowercase())));
+    if e.is_dir || level == Level::Store || e.size == 0 || packed { 0 } else { 8 }
 }
 struct Block {
     bytes: Vec<u8>,
     crc: Crc,
+    method: u16,
     last: bool,
 }
 fn compress(s: &Source, offset: u64, level: Level) -> Result<Block> {
     let n = (s.entry.size - offset).min(BLOCK) as usize;
     let last = offset + n as u64 == s.entry.size;
     let mut bytes = vec![0; n];
-    if !s.entry.is_dir {
-        let mut f = File::open(&s.path)?;
-        if f.metadata()?.len() != s.entry.size {
-            return Err(bad());
-        }
-        f.seek(SeekFrom::Start(offset))?;
-        f.read_exact(&mut bytes)?
+    if n > 0 {
+        let read = File::open(&s.path).and_then(|mut f| {
+            if offset > 0 {
+                f.seek(SeekFrom::Start(offset))?;
+            }
+            f.read_exact(&mut bytes)
+        });
+        read.map_err(|e| if e.kind() == io::ErrorKind::UnexpectedEof { changed(&s.path) } else { reading(&s.path, e) })?
     }
     let mut crc = Crc::new();
     crc.update(&bytes);
-    if method(&s.entry, level) == 8 {
-        let mode = match level {
-            Level::Fast => Compression::fast(),
-            Level::Smallest => Compression::best(),
-            _ => Compression::default(),
-        };
-        let mut stream = flate2::write::DeflateEncoder::new(Vec::with_capacity(n / 2), mode);
-        stream.write_all(&bytes)?;
-        // A sync flush ends on a byte boundary without setting BFINAL.
-        // Only the last independent encoder writes a final block.
-        if last {
-            bytes = stream.finish()?
+    let mut method = method(&s.entry, level);
+    if method == 8 {
+        let small = blocks::deflate(&bytes, level, last);
+        // It may not have been worth it. That can only be changed when this is all of the file.
+        if small.len() >= n && last && offset == 0 {
+            method = 0
         } else {
-            stream.flush()?;
-            bytes = std::mem::take(stream.get_mut())
+            bytes = small
         }
     }
-    Ok(Block { bytes, crc, last })
+    Ok(Block { bytes, crc, method, last })
 }
 struct Header<'a> {
     entry: &'a Entry,
@@ -573,46 +482,39 @@ fn end(count: u64, len: u64, offset: u64) -> Vec<u8> {
     w16(&mut b, 0);
     b
 }
+/// Gives everything a name that isn't taken yet, or takes the place of what has it.
 fn resolve(input: Vec<Source>, records: &mut Vec<Record>, conflict: Conflict) -> Vec<Source> {
-    let mut names: HashSet<_> = records
-        .iter()
-        .map(|r| r.entry.path.to_lowercase())
-        .collect();
-    let mut result = vec![];
+    // For each name the number of the new file that has it, or nothing if that was there before.
+    let mut names: HashMap<String, Option<usize>> = records.iter().map(|r| (key(&r.entry.path), None)).collect();
+    let mut gone = HashSet::new();
+    let mut result: Vec<Option<Source>> = vec![];
     for mut s in input {
-        let key = s.entry.path.to_lowercase();
-        if !names.insert(key.clone()) {
+        let mut name = key(&s.entry.path);
+        if let Some(&before) = names.get(&name) {
             if s.entry.is_dir {
                 continue;
             }
             match conflict {
                 Conflict::Skip => continue,
-                Conflict::Replace => {
-                    records.retain(|v| v.entry.path.to_lowercase() != key);
-                    result.retain(|v: &Source| v.entry.path.to_lowercase() != key)
-                }
-                Conflict::KeepBoth => {
-                    let original = PathBuf::from(&s.entry.path);
-                    let stem = original.file_stem().unwrap_or_default().to_string_lossy();
-                    let ext = original
-                        .extension()
-                        .map_or(String::new(), |e| format!(".{}", e.to_string_lossy()));
-                    for n in 2u64.. {
-                        let proposed = original
-                            .with_file_name(format!("{stem} ({n}){ext}"))
-                            .to_string_lossy()
-                            .replace('\\', "/");
-                        if names.insert(proposed.to_lowercase()) {
-                            s.entry.path = proposed;
-                            break;
-                        }
+                Conflict::Replace => match before {
+                    Some(i) => result[i] = None,
+                    None => {
+                        gone.insert(name.clone());
                     }
+                },
+                Conflict::KeepBoth => {
+                    s.entry.path = numbered(&s.entry.path, |p| names.contains_key(&key(p)));
+                    name = key(&s.entry.path)
                 }
             }
         }
-        result.push(s)
+        names.insert(name, Some(result.len()));
+        result.push(Some(s))
     }
-    result
+    if !gone.is_empty() {
+        records.retain(|r| !gone.contains(&key(&r.entry.path)))
+    }
+    result.into_iter().flatten().collect()
 }
 pub fn write(
     dest: &Path,
@@ -622,42 +524,40 @@ pub fn write(
     existing: Option<(&Path, Conflict)>,
     ctl: &Control,
 ) -> Result<()> {
-    let mut out = BufWriter::new(File::create_new(dest)?);
+    let mut out = BufWriter::with_capacity(1 << 17, File::create_new(dest)?);
     let mut records = vec![];
     let mut conflict = Conflict::KeepBoth;
+    let mut old = None;
     if let Some((path, mode)) = existing {
         conflict = mode;
         let mut file = File::open(path)?;
-        let (_, _, offset) = directory(&mut file)?;
-        records = read(file.try_clone()?, ctl)?;
+        let d = directory(&mut file)?;
+        records = read(&mut file, ctl)?;
         if records.iter().any(|v| v.entry.encrypted) {
-            return Err(Error::Unreadable(
-                "Adding unprotected files to an encrypted ZIP is not supported.".into(),
-            ));
+            return Err(Error::Unreadable("This ZIP file has a password. Nothing can be added to it.".into()));
+        }
+        if d.shift != 0 {
+            return Err(Error::Unreadable("There is a program in front of this ZIP file. Nothing can be added to it.".into()));
         }
         file.rewind()?;
-        let mut part = file.take(offset);
-        let mut b = vec![0; 65536];
+        old = Some((file.take(d.start), d.start))
+    }
+    let input = resolve(input, &mut records, conflict);
+    let total = input.iter().map(|s| s.entry.size).chain(old.as_ref().map(|o| o.1)).try_fold(0u64, |n, s| n.checked_add(s)).ok_or(Error::DiskFull)?;
+    let meter = Meter { ctl, done: AtomicU64::new(0), total };
+    if let Some((mut old, _)) = old {
+        let mut b = vec![0; 1 << 20];
         loop {
-            ctl.check()?;
-            let n = part.read(&mut b)?;
+            let n = old.read(&mut b)?;
             if n == 0 {
                 break;
             }
-            out.write_all(&b[..n])?
+            out.write_all(&b[..n])?;
+            meter.step(n as u64, "")?
         }
     }
-    let input = resolve(input, &mut records, conflict);
     let mut count = records.len() as u64;
     let mut central: Vec<u8> = records.into_iter().flat_map(|v| v.raw).collect();
-    let total = input.iter().try_fold(0u64, |n, s| {
-        n.checked_add(s.entry.size).ok_or(Error::DiskFull)
-    })?;
-    let meter = Meter {
-        ctl,
-        done: AtomicU64::new(0),
-        total,
-    };
     // One job and one result slot per worker. Refill in order so a slow
     // block cannot cause later results to accumulate without bound.
     thread::scope(|scope| -> Result<()> {
@@ -672,6 +572,7 @@ pub fn write(
             let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, u64)>(1);
             let (ret, recv) = std::sync::mpsc::sync_channel(1);
             scope.spawn(move || {
+                blocks::in_the_back();
                 while let Ok((index, offset)) = rx.recv() {
                     if ret.send(compress(&list[index], offset, level)).is_err() {
                         break;
@@ -706,6 +607,7 @@ pub fn write(
                 if let Some(job) = jobs.next() {
                     tx.send(job).map_err(|_| bad())?
                 }
+                header.method = block.method;
                 if let Some(key) = &mut cipher {
                     key.crypt(&mut block.bytes, true)?
                 }
@@ -740,6 +642,28 @@ pub fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn times() {
+        // Whatever the time zone is, what was written comes out again.
+        for t in [1_735_689_600i64, 1_751_371_200, 1_111_111_112, 4_000_000_000] {
+            assert_eq!(unix(dos(t)), t, "{t}");
+        }
+        assert_eq!([dos(0), dos(-5), dos(200_000_000), dos(i64::MAX)], [NO_DATE; 4]);
+        assert_eq!([unix(NO_DATE), unix(0), unix(u32::MAX)], [0; 3]);
+        // 15 July 2021, 12:30:40.
+        let d = (2021 - 1980) << 25 | 7 << 21 | 15 << 16 | 12 << 11 | 30 << 5 | 20;
+        assert!((unix(d) - 1_626_352_240).abs() <= 14 * 3600);
+        assert_eq!(dos(unix(d)), d);
+        assert_eq!(ticks(133_801_632_000_000_000), 1_735_689_600);
+    }
+    #[test]
+    fn names() {
+        assert_eq!(name("Größe".as_bytes(), false), "Größe");
+        assert_eq!(name("Größe".as_bytes(), true), "Größe");
+        // One byte for each letter, so it can't be UTF-8. What it is depends on the PC.
+        assert_eq!(name(b"Gr\x94\xe1e", false).chars().count(), 5);
+        assert_eq!(name(b"a\xff", true), "a\u{fffd}");
+    }
     #[test]
     fn zip64() {
         let e = Entry {

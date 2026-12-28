@@ -7,4 +7,5 @@ description = "Opening, extracting and creating archives for Sift"
 
 [dependencies]
 flate2.workspace = true
+serde.workspace = true
 windows.workspace = true

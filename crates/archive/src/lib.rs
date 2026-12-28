@@ -1,7 +1,7 @@
 //! Opening, extracting and creating archives.
 //!
-//! Zip is handled here, in parallel, because it is what people use most. Every other format goes
-//! through the `tar.exe` that ships with Windows, which reads 7z, RAR, ISO, CAB and tar in all
+//! ZIP is handled here, in parallel, because it is what people use most. Every other format goes
+//! through the library that ships with Windows, which reads 7z, RAR, ISO, CAB and TAR in all
 //! its compressed forms. Archives come from strangers, so nothing in one is trusted: not its
 //! paths, not its sizes, not its links.
 
@@ -41,7 +41,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// One file or folder inside an archive.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     /// `folder/file.txt`: forward slashes, no slash at either end. Folders that are only implied
     /// by a file's path are listed too.
@@ -123,21 +123,24 @@ impl Control<'_> {
     }
 }
 
+mod blocks;
 mod crypto;
-mod tar;
+mod inflate64;
+mod seven;
+mod system;
 mod zip;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::windows::fs::MetadataExt,
     sync::atomic::{AtomicU64, AtomicUsize},
     thread,
     time::{Duration, SystemTime},
 };
 use windows::{
     core::HSTRING,
-    Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, MoveFileW},
+    Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+    Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, MoveFileW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN},
 };
 
 impl From<io::Error> for Error {
@@ -155,70 +158,76 @@ fn bad() -> Error {
 fn unsafe_path() -> Error {
     Error::Unsafe("This archive contains an unsafe path or link.".into())
 }
-fn check_name(name: &str) -> Result<()> {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_uppercase();
-    if name.is_empty()
-        || name.ends_with(['.', ' '])
-        || name
-            .chars()
-            .any(|v| v.is_control() || r#"<>:"/\|?*"#.contains(v))
-        || matches!(
-            stem.as_str(),
-            "AUX" | "CON" | "NUL" | "PRN" | "CONIN$" | "CONOUT$"
-        )
+/// A name that Windows can have, as close to this one as possible.
+fn safe_name(name: &str) -> String {
+    let mut s: String = name.chars().map(|c| if c.is_control() || r#"<>:"|?*"#.contains(c) { '_' } else { c }).collect();
+    if s.ends_with(['.', ' ']) {
+        s.pop();
+        s.push('_')
+    }
+    let stem = s.split('.').next().unwrap_or_default().trim_end().to_uppercase();
+    if matches!(stem.as_str(), "AUX" | "CON" | "NUL" | "PRN" | "CONIN$" | "CONOUT$")
         || ["LPT", "COM"].iter().any(|p| {
             stem.strip_prefix(p)
                 .is_some_and(|s| s.chars().count() == 1 && "123456789¹²³".contains(s))
         })
     {
-        return Err(unsafe_path());
+        s.insert(0, '_')
     }
-    Ok(())
+    if s.encode_utf16().count() > 255 {
+        let ext = s.rfind('.').map(|i| s[i..].to_owned()).filter(|e| e.len() < 20).unwrap_or_default();
+        let keep: String = s.chars().take(120).collect();
+        s = keep + &ext
+    }
+    s
 }
+/// Turns a path in an archive into one below the folder it is unpacked to, which is empty for that
+/// folder itself. A path that wants to go up is never innocent.
 fn clean(name: &str) -> Result<String> {
-    let name = name.replace('\\', "/");
-    if name.starts_with('/') || name.len() > 32767 {
+    if name.len() > 32767 {
         return Err(unsafe_path());
     }
-    let mut parts = vec![];
+    let name = name.replace('\\', "/");
+    let mut parts: Vec<String> = vec![];
     for part in name.split('/').filter(|v| !matches!(*v, "" | ".")) {
-        check_name(part)?;
-        parts.push(part);
-        if parts.len() > 256 {
+        if part == ".." || parts.len() == 256 {
             return Err(unsafe_path());
         }
-    }
-    if parts.is_empty() {
-        return Err(unsafe_path());
+        // The letter of a drive that was in there by mistake.
+        if parts.is_empty() && part.len() == 2 && part.ends_with(':') {
+            continue;
+        }
+        parts.push(safe_name(part))
     }
     Ok(parts.join("/"))
 }
-fn link(m: &fs::Metadata) -> bool {
-    m.file_attributes() & 0x400 != 0
+/// Stands for a name, however it is written. Windows makes no difference between large and small.
+fn key(name: &str) -> String {
+    let large = |c: char| {
+        let mut l = c.to_uppercase();
+        l.next().filter(|_| l.next().is_none()).unwrap_or(c)
+    };
+    name.chars().map(large).collect()
 }
-fn directory(p: &Path, create: bool) -> Result<()> {
-    if p.as_os_str().is_empty() {
-        return Ok(());
-    }
-    let mut current = PathBuf::new();
-    for component in p.components() {
-        current.push(component);
-        if matches!(component, std::path::Component::Prefix(_)) {
-            continue;
-        }
-        match fs::symlink_metadata(&current) {
-            Ok(m) if link(&m) || !m.is_dir() => return Err(unsafe_path()),
-            Ok(_) => {}
-            Err(e) if create && e.kind() == io::ErrorKind::NotFound => fs::create_dir(&current)?,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
+/// The same path with the first number after it that makes it free: "folder/name (2).txt".
+fn numbered(path: &str, taken: impl Fn(&str) -> bool) -> String {
+    let at = path.rfind('/').map_or(0, |i| i + 1);
+    let dot = path[at..].rfind('.').filter(|i| *i > 0).map_or(path.len(), |i| at + i);
+    let (stem, ext) = path.split_at(dot);
+    (2u64..).map(|n| format!("{stem} ({n}){ext}")).find(|p| !taken(p)).unwrap_or_default()
+}
+/// Says which file it was that couldn't be read.
+fn reading(p: &Path, e: io::Error) -> Error {
+    let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+    Error::Io(match e.raw_os_error() {
+        Some(32 | 33) => format!("Another program is using \u{201c}{name}\u{201d}."),
+        Some(5) => format!("You don't have permission to read \u{201c}{name}\u{201d}."),
+        _ => format!("\u{201c}{name}\u{201d} couldn't be read: {e}"),
+    })
+}
+fn changed(p: &Path) -> Error {
+    let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+    Error::Io(format!("\u{201c}{name}\u{201d} changed while it was being read."))
 }
 fn parent(p: &Path) -> &Path {
     p.parent()
@@ -232,14 +241,12 @@ fn move_new(from: &Path, to: &Path) -> Result<()> {
     unsafe { MoveFileW(&wide(from), &wide(to)) }
         .map_err(|_| Error::Io("The destination exists or cannot be written.".into()))
 }
-fn space(dir: &Path, n: u64) -> Result<()> {
-    let mut available = 0;
-    unsafe { GetDiskFreeSpaceExW(&wide(dir), Some(&mut available), None, None) }
-        .map_err(|_| Error::Io("Could not check free disk space.".into()))?;
-    if n > available {
-        Err(Error::DiskFull)
-    } else {
-        Ok(())
+/// How much can still be written there. Some drives don't say.
+fn space(dir: &Path) -> u64 {
+    let mut free = 0;
+    match unsafe { GetDiskFreeSpaceExW(&wide(dir), Some(&mut free), None, None) } {
+        Ok(()) => free,
+        Err(_) => u64::MAX,
     }
 }
 fn time(m: &fs::Metadata) -> i64 {
@@ -248,19 +255,36 @@ fn time(m: &fs::Metadata) -> i64 {
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs() as i64)
 }
-fn restore(p: &Path, t: i64) -> Result<()> {
-    if t > 0 {
-        use std::os::windows::fs::OpenOptionsExt;
-        let f = File::options()
-            .access_mode(0x100)
-            .custom_flags(0x02000000 | 0x00200000)
-            .open(p)?;
-        f.set_modified(
-            SystemTime::UNIX_EPOCH
-                .checked_add(Duration::from_secs(t as u64))
-                .ok_or_else(bad)?,
-        )?;
+/// Gives an open file its time.
+fn stamp(f: &File, t: i64) -> io::Result<()> {
+    match SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(t.max(0) as u64)) {
+        Some(at) if t > 0 => f.set_modified(at),
+        _ => Ok(()),
     }
+}
+/// The same for a folder. That it can't be done is no reason to stop.
+fn stamp_folder(p: &Path, t: i64) {
+    use std::os::windows::fs::OpenOptionsExt;
+    if t > 0 {
+        if let Ok(f) = File::options().access_mode(0x100).custom_flags(0x02000000 | 0x00200000).open(p) {
+            let _ = stamp(&f, t);
+        }
+    }
+}
+/// A file to make while unpacking.
+pub struct Output {
+    path: PathBuf,
+    modified: i64,
+}
+/// The last things to do with a new file: `mark` says where the archive came from, so that
+/// Windows is as careful with what was in it.
+fn finish(f: File, path: &Path, modified: i64, mark: Option<&[u8]>) -> Result<()> {
+    if let Some(m) = mark {
+        // Not every drive can keep this.
+        let _ = fs::write(zone(path), m);
+    }
+    // Comes last, because everything before it counts as a change.
+    let _ = stamp(&f, modified);
     Ok(())
 }
 fn zone(p: &Path) -> PathBuf {
@@ -285,13 +309,14 @@ fn mark(archive: &Path) -> Result<Option<Vec<u8>>> {
 struct Stage(PathBuf);
 impl Stage {
     fn new(dir: &Path) -> Result<Self> {
-        directory(dir, false)?;
         let mut b = [0; 16];
         use windows::Win32::Security::Cryptography::*;
         unsafe { BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG).ok() }
             .map_err(|_| bad())?;
         let p = dir.join(format!(".archive-{:032x}", u128::from_le_bytes(b)));
         fs::create_dir(&p)?;
+        // Nobody needs to see it come and go.
+        let _ = unsafe { SetFileAttributesW(&wide(&p), FILE_ATTRIBUTE_HIDDEN) };
         Ok(Self(p))
     }
 }
@@ -333,6 +358,11 @@ struct Meter<'a> {
     ctl: &'a Control<'a>,
 }
 impl Meter<'_> {
+    /// For something that only knows how far it is.
+    fn at(&self, done: u64, name: &str) -> Result<()> {
+        (self.ctl.progress)(done.min(self.total), self.total, name);
+        self.ctl.check()
+    }
     fn step(&self, n: u64, name: &str) -> Result<()> {
         self.ctl.check()?;
         let done = self.done.fetch_add(n, Ordering::Relaxed) + n;
@@ -340,74 +370,52 @@ impl Meter<'_> {
         self.ctl.check()
     }
 }
+/// Whether the name says that this is an archive.
 pub fn is_archive(path: &Path) -> bool {
-    path.extension().is_some_and(|e| {
-        matches!(
-            e.to_string_lossy().to_ascii_lowercase().as_str(),
-            "zip"
-                | "7z"
-                | "rar"
-                | "tar"
-                | "tgz"
-                | "tbz"
-                | "tbz2"
-                | "txz"
-                | "tzst"
-                | "gz"
-                | "xz"
-                | "zst"
-                | "bz2"
-                | "cab"
-                | "iso"
-                | "jar"
-                | "war"
-                | "apk"
-                | "epub"
-                | "xpi"
-                | "cpio"
-                | "ar"
-                | "deb"
-                | "lha"
-                | "lzh"
-                | "zipx"
-        )
-    })
+    const ALL: [&str; 32] = [
+        "zip", "7z", "rar", "tar", "tgz", "tbz", "tbz2", "txz", "tzst", "tlz", "gz", "xz", "zst", "bz2", "lz4", "lzma", "lz", "z", "cab", "iso", "jar", "war", "apk", "epub", "xpi", "cpio", "ar", "deb", "rpm", "lha", "lzh", "zipx",
+    ];
+    path.extension().is_some_and(|e| ALL.iter().any(|a| e.eq_ignore_ascii_case(a)))
 }
+/// What is in an archive, and how to get at it.
 struct Catalog {
     entries: Vec<Entry>,
-    native: Option<Vec<zip::Record>>,
+    links: usize,
+    way: Way,
+}
+enum Way {
+    /// A ZIP, with what is known about each entry.
+    Zip(Vec<zip::Record>),
+    /// Where in the archive the contents of each entry are.
+    System(Vec<usize>),
+}
+/// Whether there is a ZIP in this file, whatever it is called. Those can be looked into anywhere.
+/// Everything else is for a process that may crash.
+pub fn is_zip(path: &Path) -> bool {
+    File::open(path).is_ok_and(|mut f| zip::is(&mut f))
 }
 fn catalog(path: &Path, ctl: &Control) -> Result<Catalog> {
     ctl.check()?;
     let mut f = File::open(path)?;
-    let mut sig = [0; 4];
-    let n = f.read(&mut sig)?;
-    if n < 4 {
-        return Err(bad());
+    if !zip::is(&mut f) {
+        return foreign(path, ctl);
     }
-    let is_zip = &sig[..2] == b"PK"
-        || path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-    if is_zip {
-        let records = zip::read(f, ctl)?;
-        let entries = records.iter().map(|v| v.entry.clone()).collect();
-        let native = records
-            .iter()
-            .all(zip::Record::supported)
-            .then_some(records);
-        Ok(Catalog { entries, native })
-    } else {
-        Ok(Catalog {
-            entries: tar::list(path, ctl)?,
-            native: None,
-        })
-    }
+    let mut records = zip::read(&mut f, ctl)?;
+    let all = records.len();
+    records.retain(|r| !r.link);
+    let links = all - records.len();
+    records.retain(|r| !r.entry.path.is_empty());
+    let entries = records.iter().map(|v| v.entry.clone()).collect();
+    Ok(Catalog { entries, links, way: Way::Zip(records) })
+}
+fn foreign(path: &Path, ctl: &Control) -> Result<Catalog> {
+    let all = system::list(path, ctl)?;
+    Ok(Catalog { entries: all.entries, links: all.links, way: Way::System(all.place) })
 }
 fn implied(entries: Vec<Entry>) -> Result<Vec<Entry>> {
     let mut dirs = HashSet::new();
     let mut out = vec![];
-    let mut budget = 64usize << 20;
+    let mut budget = 256usize << 20;
     let explicit: HashMap<_, _> = entries
         .iter()
         .filter(|v| v.is_dir)
@@ -431,7 +439,8 @@ fn implied(entries: Vec<Entry>) -> Result<Vec<Entry>> {
     }
     Ok(out)
 }
-pub fn list(archive: &Path, _password: Option<&str>, ctl: &Control) -> Result<Vec<Entry>> {
+/// Everything in an archive. Names are never encrypted here, so this takes no password.
+pub fn list(archive: &Path, ctl: &Control) -> Result<Vec<Entry>> {
     implied(catalog(archive, ctl)?.entries)
 }
 /// Where an entry goes below the destination, or `None` when it wasn't asked for. Something that
@@ -447,54 +456,189 @@ fn chosen<'a>(path: &'a str, only: &[String]) -> Option<&'a str> {
     let v = only.iter().find(of)?;
     Some(&path[v.rfind('/').map_or(0, |i| i + 1)..])
 }
-fn unpack(
-    path: &Path,
-    cat: &Catalog,
-    indices: &[usize],
-    stage: &Stage,
-    password: Option<&str>,
-    meter: &Meter,
-) -> Result<()> {
-    if let Some(records) = &cat.native {
-        let next = AtomicUsize::new(0);
-        let stop = AtomicBool::new(false);
-        thread::scope(|scope| {
-            let mut jobs = vec![];
-            for _ in 0..workers().min(indices.len()) {
-                jobs.push(scope.spawn(|| -> Result<()> {
-                    let mut archive = File::open(path)?;
-                    while !stop.load(Ordering::Relaxed) {
-                        meter.ctl.check()?;
-                        let Some(&i) = indices.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                            break;
-                        };
-                        let mut out = File::create_new(stage.0.join(i.to_string()))?;
-                        if let Err(e) =
-                            zip::extract(&mut archive, &records[i], password, &mut out, meter)
-                        {
-                            stop.store(true, Ordering::Relaxed);
-                            return Err(e);
-                        }
-                    }
-                    Ok(())
-                }))
+/// Where everything goes that was chosen, below the folder where it is put together.
+#[derive(Default)]
+struct Plan {
+    folders: Vec<(String, i64)>,
+    /// The number of each entry, and its path.
+    files: Vec<(usize, String)>,
+    total: u64,
+}
+/// What has a name already.
+enum Taken {
+    Folder(usize),
+    File(usize),
+}
+impl Plan {
+    fn new(entries: &[Entry], only: &[String], conflict: Conflict) -> Result<Plan> {
+        let mut plan = Plan::default();
+        let mut taken: HashMap<String, Taken> = HashMap::new();
+        for e in entries {
+            let Some(below) = chosen(&e.path, only) else { continue };
+            for (i, _) in below.match_indices('/') {
+                taken.entry(key(&below[..i])).or_insert_with(|| {
+                    plan.folders.push((below[..i].to_owned(), 0));
+                    Taken::Folder(plan.folders.len() - 1)
+                });
             }
-            for j in jobs {
-                j.join().map_err(|_| bad())??
+            if e.is_dir {
+                let there = taken.entry(key(below)).or_insert_with(|| {
+                    plan.folders.push((below.to_owned(), 0));
+                    Taken::Folder(plan.folders.len() - 1)
+                });
+                if let Taken::Folder(i) = there {
+                    plan.folders[*i].1 = e.modified
+                }
             }
-            Ok(())
-        })
-    } else {
-        for &i in indices {
-            let e = &cat.entries[i];
-            if e.encrypted {
-                return Err(tar::encrypted());
-            }
-            tar::extract(path, e, &stage.0.join(i.to_string()), meter)?
         }
-        Ok(())
+        for (n, e) in entries.iter().enumerate().filter(|e| !e.1.is_dir) {
+            let Some(below) = chosen(&e.path, only) else { continue };
+            let mut below = below.to_owned();
+            match (taken.get(&key(&below)), conflict) {
+                (None, _) => {}
+                (Some(Taken::File(_)), Conflict::Skip) => continue,
+                (Some(Taken::File(k)), Conflict::Replace) => {
+                    plan.total = plan.total.saturating_sub(entries[plan.files[*k].0].size).checked_add(e.size).ok_or(Error::DiskFull)?;
+                    plan.files[*k] = (n, below);
+                    continue;
+                }
+                _ => below = numbered(&below, |p| taken.contains_key(&key(p))),
+            }
+            taken.insert(key(&below), Taken::File(plan.files.len()));
+            plan.total = plan.total.checked_add(e.size).ok_or(Error::DiskFull)?;
+            plan.files.push((n, below))
+        }
+        Ok(plan)
     }
 }
+/// Unpacks what was chosen into a new folder in `near`. That one goes away again with the result,
+/// so nothing is there for anybody to see until all of it is.
+fn gather(archive: &Path, only: &[String], near: &Path, conflict: Conflict, password: Option<&str>, ctl: &Control) -> Result<(Stage, PathBuf, usize)> {
+    let mark = mark(archive)?;
+    let mark = mark.as_deref();
+    if only.is_empty() && !is_zip(archive) {
+        let stage = Stage::new(near)?;
+        let tree = stage.0.join("all");
+        fs::create_dir(&tree)?;
+        if let Some(links) = system::pour(archive, &tree, space(near), mark, ctl)? {
+            return Ok((stage, tree, links));
+        }
+    }
+    let mut cat = catalog(archive, ctl)?;
+    let mut plan = Plan::new(&cat.entries, only, conflict)?;
+    if let Way::Zip(records) = &cat.way {
+        // Some ZIP files have something in them that is packed in another way.
+        let rare = |(n, _): &&(usize, String)| !records[*n].supported();
+        if let Some((n, _)) = plan.files.iter().find(rare) {
+            if cat.entries[*n].encrypted {
+                return Err(Error::Unreadable("This ZIP file has a kind of password that can't be used here.".into()));
+            }
+            cat = foreign(archive, ctl)?;
+            plan = Plan::new(&cat.entries, only, conflict)?
+        }
+    }
+    if plan.total > space(near) {
+        return Err(Error::DiskFull);
+    }
+    let stage = Stage::new(near)?;
+    let tree = stage.0.join("all");
+    fs::create_dir(&tree)?;
+    for (f, _) in &plan.folders {
+        ctl.check()?;
+        fs::create_dir_all(tree.join(f))?
+    }
+    let meter = Meter { ctl, done: AtomicU64::new(0), total: plan.total };
+    match &cat.way {
+        Way::Zip(records) => {
+            let next = AtomicUsize::new(0);
+            let stop = AtomicBool::new(false);
+            thread::scope(|scope| {
+                let mut jobs = vec![];
+                for _ in 0..workers().min(plan.files.len()) {
+                    jobs.push(scope.spawn(|| -> Result<()> {
+                        let mut from = File::open(archive)?;
+                        while !stop.load(Ordering::Relaxed) {
+                            ctl.check()?;
+                            let Some((n, path)) = plan.files.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                            let path = tree.join(path);
+                            let done = File::create_new(&path).map_err(Error::from).and_then(|mut to| {
+                                zip::extract(&mut from, &records[*n], password, &mut to, &meter)?;
+                                finish(to, &path, records[*n].entry.modified, mark)
+                            });
+                            if done.is_err() {
+                                stop.store(true, Ordering::Relaxed);
+                                return done;
+                            }
+                        }
+                        Ok(())
+                    }))
+                }
+                let mut result = Ok(());
+                for j in jobs {
+                    let r = j.join().map_err(|_| bad()).and_then(|r| r);
+                    result = result.and(r)
+                }
+                result
+            })?
+        }
+        Way::System(places) => {
+            let mut wanted: HashMap<usize, Vec<Output>> = HashMap::new();
+            for (n, path) in &plan.files {
+                wanted.entry(places[*n]).or_default().push(Output { path: tree.join(path), modified: cat.entries[*n].modified })
+            }
+            if !wanted.is_empty() {
+                system::extract(archive, &wanted, mark, &meter)?
+            }
+        }
+    }
+    // From the inside out, because making something in a folder changes its time.
+    for (f, t) in plan.folders.iter().rev() {
+        stamp_folder(&tree.join(f), *t)
+    }
+    ctl.check()?;
+    Ok((stage, tree, cat.links))
+}
+/// Moves something to its place. Folders that are there already get what is in this one.
+fn place(from: &Path, to: &Path, conflict: Conflict, ctl: &Control) -> Result<Option<PathBuf>> {
+    let there = match fs::symlink_metadata(to) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            move_new(from, to)?;
+            return Ok(Some(to.into()));
+        }
+        Err(e) => return Err(e.into()),
+        Ok(m) => m,
+    };
+    let is_dir = from.is_dir();
+    if is_dir && to.is_dir() {
+        for e in fs::read_dir(from)? {
+            ctl.check()?;
+            let e = e?;
+            place(&e.path(), &to.join(e.file_name()), conflict, ctl)?;
+        }
+        return Ok(Some(to.into()));
+    }
+    match conflict {
+        Conflict::Skip => Ok(None),
+        Conflict::Replace if !is_dir && !there.is_dir() => {
+            fs::rename(from, to)?;
+            Ok(Some(to.into()))
+        }
+        _ => {
+            let to = unique(to, is_dir);
+            move_new(from, &to)?;
+            Ok(Some(to))
+        }
+    }
+}
+/// What came out of an archive.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Unpacked {
+    /// The new files and folders, without what is in those.
+    pub paths: Vec<PathBuf>,
+    /// How many links were left out. They only lead somewhere where the archive was made.
+    pub links: usize,
+}
+/// Unpacks an archive, or only some of the things in it, into a folder.
 pub fn extract(
     archive: &Path,
     only: &[String],
@@ -502,164 +646,81 @@ pub fn extract(
     conflict: Conflict,
     password: Option<&str>,
     ctl: &Control,
-) -> Result<Vec<PathBuf>> {
-    let cat = catalog(archive, ctl)?;
-    let mut indices = vec![];
-    let mut total = 0u64;
-    for (i, e) in cat.entries.iter().enumerate() {
-        if chosen(&e.path, only).is_some() && !e.is_dir {
-            indices.push(i);
-            total = total.checked_add(e.size).ok_or(Error::DiskFull)?
-        }
-    }
-    let ancestor = dest
-        .ancestors()
-        .find(|p| p.is_dir())
-        .unwrap_or(Path::new("."));
-    directory(ancestor, false)?;
-    space(ancestor, total)?;
-    let stage = Stage::new(ancestor)?;
-    let motw = mark(archive)?;
-    let meter = Meter {
-        ctl,
-        done: AtomicU64::new(0),
-        total,
-    };
-    unpack(archive, &cat, &indices, &stage, password, &meter)?;
-    for &i in &indices {
+) -> Result<Unpacked> {
+    let near = dest.ancestors().find(|p| p.is_dir()).unwrap_or(Path::new("."));
+    let (_stage, tree, links) = gather(archive, only, near, conflict, password, ctl)?;
+    fs::create_dir_all(dest)?;
+    let mut tops = fs::read_dir(&tree)?.map(|e| e.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>()?;
+    tops.sort();
+    let mut paths = vec![];
+    for name in tops {
         ctl.check()?;
-        let file = stage.0.join(i.to_string());
-        let m = fs::symlink_metadata(&file)?;
-        if !m.is_file() || link(&m) || m.len() != cat.entries[i].size {
-            return Err(bad());
-        }
-        if let Some(b) = &motw {
-            fs::write(zone(&file), b)?
-        }
-        restore(&file, cat.entries[i].modified)?;
+        paths.extend(place(&tree.join(&name), &dest.join(&name), conflict, ctl)?)
     }
-    ctl.check()?;
-    // No output is exposed until every selected file has been verified.
-    let mut tops = vec![];
-    let mut directories = vec![];
-    for (i, e) in cat.entries.iter().enumerate() {
-        let Some(below) = chosen(&e.path, only) else {
-            continue;
-        };
-        let mut target = dest.join(below);
-        if e.is_dir {
-            let existed = target.exists();
-            directory(&target, true)?;
-            if existed {
-                continue;
-            }
-            directories.push((target.clone(), e.modified));
-        } else {
-            directory(parent(&target), true)?;
-            if let Ok(m) = fs::symlink_metadata(&target) {
-                if link(&m) {
-                    return Err(unsafe_path());
-                }
-                match conflict {
-                    Conflict::Skip => continue,
-                    Conflict::KeepBoth => target = unique(&target, false),
-                    Conflict::Replace if m.is_dir() => return Err(unsafe_path()),
-                    _ => {}
-                }
-            }
-            let file = stage.0.join(i.to_string());
-            if conflict == Conflict::Replace {
-                fs::rename(file, &target)?
-            } else {
-                move_new(&file, &target)?
-            }
-        }
-        if let Ok(rel) = target.strip_prefix(dest) {
-            if let Some(first) = rel.components().next() {
-                let p = dest.join(first);
-                if !tops.contains(&p) {
-                    tops.push(p)
-                }
-            }
-        }
-    }
-    for (p, t) in directories.into_iter().rev() {
-        restore(&p, t)?
-    }
-    Ok(tops)
+    Ok(Unpacked { paths, links })
 }
-pub fn extract_here(archive: &Path, password: Option<&str>, ctl: &Control) -> Result<PathBuf> {
-    let entries = list(archive, password, ctl)?;
-    let root = entries
-        .first()
-        .filter(|v| {
-            v.is_dir
-                && entries
-                    .iter()
-                    .all(|e| e.path.split('/').next() == Some(&v.path))
-        })
-        .map(|v| v.path.as_str());
-    let stem = archive
-        .file_stem()
-        .and_then(|v| v.to_str())
-        .unwrap_or("Archive");
-    let stem = stem.strip_suffix(".tar").unwrap_or(stem);
-    let name = root.unwrap_or(stem);
-    check_name(name)?;
+/// What an archive is called without the ending that says so, for a folder with what is in it.
+pub fn stem(archive: &Path) -> String {
+    let stem = archive.file_stem().unwrap_or_default().to_string_lossy();
+    let short = stem.len().checked_sub(4).filter(|n| *n > 0 && stem.is_char_boundary(*n) && stem[*n..].eq_ignore_ascii_case(".tar"));
+    safe_name(&stem[..short.unwrap_or(stem.len())])
+}
+/// Unpacks an archive next to it. If there is only one thing in it, that is what appears there.
+/// Several get a folder with the name of the archive, so they don't end up all over the place.
+pub fn extract_here(archive: &Path, password: Option<&str>, ctl: &Control) -> Result<Unpacked> {
     let dir = parent(archive);
-    let target = unique(&dir.join(name), true);
-    let stage = Stage::new(dir)?;
-    let inner = stage.0.join("out");
-    fs::create_dir(&inner)?;
-    extract(archive, &[], &inner, Conflict::KeepBoth, password, ctl)?;
-    let source = if let Some(name) = root {
-        inner.join(name)
-    } else {
-        inner
+    let (_stage, tree, links) = gather(archive, &[], dir, Conflict::KeepBoth, password, ctl)?;
+    let some = fs::read_dir(&tree)?.take(2).collect::<io::Result<Vec<_>>>()?;
+    let (from, to) = match &some[..] {
+        [one] => (one.path(), unique(&dir.join(one.file_name()), one.path().is_dir())),
+        _ => (tree, unique(&dir.join(stem(archive)), true)),
     };
-    ctl.check()?;
-    move_new(&source, &target)?;
-    Ok(target)
+    move_new(&from, &to)?;
+    Ok(Unpacked { paths: vec![to], links })
 }
 struct Source {
     path: PathBuf,
     entry: Entry,
 }
-fn sources(paths: &[PathBuf], folder: &str, ctl: &Control) -> Result<Vec<Source>> {
+/// Everything that goes into an archive, and how many links to folders don't. What a link to a file
+/// leads to goes in there instead of it.
+fn sources(paths: &[PathBuf], folder: &str, ctl: &Control) -> Result<(Vec<Source>, usize)> {
     let mut items = vec![];
-    let mut pending = vec![];
+    let mut links = 0;
+    let mut pending: Vec<(PathBuf, String)> = vec![];
+    let named = |name: &std::ffi::OsStr, folder: &str| {
+        let name = safe_name(&name.to_string_lossy());
+        if folder.is_empty() { name } else { format!("{folder}/{name}") }
+    };
     for path in paths.iter().rev() {
-        let name = path
-            .file_name()
-            .and_then(|v| v.to_str())
-            .ok_or_else(unsafe_path)?;
-        pending.push((
-            path.clone(),
-            if folder.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{folder}/{name}")
-            },
-        ))
+        let name = path.file_name().ok_or_else(|| Error::Io("A whole drive can't go into an archive. Choose the folders on it.".into()))?;
+        pending.push((path.clone(), named(name, folder)))
     }
     while let Some((path, name)) = pending.pop() {
         ctl.check()?;
-        let path_name = clean(&name)?;
-        let m = fs::symlink_metadata(&path)?;
-        if link(&m) {
-            return Err(unsafe_path());
+        let mut m = fs::symlink_metadata(&path).map_err(|e| reading(&path, e))?;
+        if m.file_type().is_symlink() {
+            match fs::metadata(&path) {
+                Ok(to) if !to.is_dir() => m = to,
+                _ => {
+                    links += 1;
+                    continue;
+                }
+            }
         }
         if m.is_dir() {
-            for child in fs::read_dir(&path)? {
+            let from = pending.len();
+            for child in fs::read_dir(&path).map_err(|e| reading(&path, e))? {
                 let child = child?;
-                let leaf = child.file_name().into_string().map_err(|_| unsafe_path())?;
-                pending.push((child.path(), format!("{path_name}/{leaf}")))
+                pending.push((child.path(), named(&child.file_name(), &name)))
             }
+            // The last one comes out first.
+            pending[from..].reverse()
         }
         items.push(Source {
             path,
             entry: Entry {
-                path: path_name,
+                path: name,
                 is_dir: m.is_dir(),
                 size: if m.is_dir() { 0 } else { m.len() },
                 modified: time(&m),
@@ -667,8 +728,9 @@ fn sources(paths: &[PathBuf], folder: &str, ctl: &Control) -> Result<Vec<Source>
             },
         })
     }
-    Ok(items)
+    Ok((items, links))
 }
+/// Makes an archive. Answers how many links to folders were left out of it.
 pub fn create(
     dest: &Path,
     paths: &[PathBuf],
@@ -676,35 +738,25 @@ pub fn create(
     level: Level,
     password: Option<&str>,
     ctl: &Control,
-) -> Result<()> {
+) -> Result<usize> {
     ctl.check()?;
     if fs::symlink_metadata(dest).is_ok() {
-        return Err(Error::Io("The archive already exists.".into()));
+        return Err(Error::Io("There is something else with that name already.".into()));
     }
-    if format != Format::Zip {
-        let destination = fs::canonicalize(parent(dest))?;
-        for src in paths {
-            if src.is_dir() && destination.starts_with(fs::canonicalize(src)?) {
-                return Err(Error::Io(
-                    "Choose a destination outside the source folder.".into(),
-                ));
-            }
-        }
+    if password.is_some() && format != Format::Zip {
+        return Err(Error::Io("Only ZIP files can have a password.".into()));
     }
-    let input = sources(paths, "", ctl)?;
-    let dir = parent(dest);
-    let stage = Stage::new(dir)?;
+    let (input, links) = sources(paths, "", ctl)?;
+    let stage = Stage::new(parent(dest))?;
     let tmp = stage.0.join(format!("new.{}", format.ext()));
-    if format == Format::Zip {
-        zip::write(&tmp, input, level, password, None, ctl)?
-    } else {
-        if password.is_some() {
-            return Err(tar::encrypted());
-        }
-        tar::create(&tmp, paths, format, ctl)?
+    match format {
+        Format::Zip => zip::write(&tmp, input, level, password, None, ctl)?,
+        Format::SevenZ => seven::create(&tmp, input, level, ctl)?,
+        _ => system::create(&tmp, &input, format, level, ctl)?,
     }
     ctl.check()?;
-    move_new(&tmp, dest)
+    move_new(&tmp, dest)?;
+    Ok(links)
 }
 pub fn add_to_zip(
     archive: &Path,
@@ -712,9 +764,9 @@ pub fn add_to_zip(
     paths: &[PathBuf],
     conflict: Conflict,
     ctl: &Control,
-) -> Result<()> {
+) -> Result<usize> {
     ctl.check()?;
-    let input = sources(paths, folder, ctl)?;
+    let (input, links) = sources(paths, folder, ctl)?;
     let stage = Stage::new(parent(archive))?;
     let tmp = stage.0.join("new.zip");
     zip::write(
@@ -730,7 +782,7 @@ pub fn add_to_zip(
     }
     ctl.check()?;
     fs::rename(tmp, archive)?;
-    Ok(())
+    Ok(links)
 }
 #[cfg(test)]
 mod tests;
