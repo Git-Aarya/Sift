@@ -12,7 +12,7 @@ use fileops::{Answer, Clash, Error, Progress, Retry, Watcher};
 use windows::Win32::Security::Cryptography::*;
 use windows::Win32::System::Threading::*;
 
-use super::{read, Ask, Failure, Out, Outcome, Tell};
+use super::{read, Ask, Failure, Out, Outcome, Tell, Why};
 use crate::sys::{list, wide};
 
 /// One running job, and what the window has said about it.
@@ -78,7 +78,13 @@ impl Watcher for Live {
         if self.said.lock().unwrap().skip_all {
             return Retry::Skip;
         }
-        self.say(Tell::Trouble { path: path.into(), text: e.to_string(), denied: *e == Error::Denied });
+        let why = match e {
+            Error::Denied => Why::Denied,
+            Error::InUse => Why::InUse,
+            Error::DiskFull => Why::Full,
+            _ => Why::Other,
+        };
+        self.say(Tell::Trouble { path: path.into(), text: e.to_string(), why });
         self.wait(|s| s.retry.take()).unwrap_or(Retry::Stop)
     }
     fn go_on(&self) -> bool {
@@ -168,9 +174,10 @@ fn job(l: &Live, ask: Ask) -> Outcome {
         Ask::MovePairs(p) => fileops::move_to(&p, l).into(),
         Ask::Erase(p) => fileops::erase(&p, l).into(),
         Ask::Bin(p) => {
-            let (binned, failed) = fileops::bin::put(&p);
+            let (binned, failed) = fileops::bin::put(&p, l);
             Outcome {
                 binned,
+                stopped: l.stop.load(Ordering::Relaxed),
                 no_bin: failed.iter().any(|f| f.1 == Error::NoBin),
                 failed: failed.into_iter().map(|(path, e)| Failure { path, denied: e == Error::Denied, text: e.to_string() }).collect(),
                 ..Default::default()
@@ -184,6 +191,7 @@ fn job(l: &Live, ask: Ask) -> Outcome {
                     Err(e) => o.failed.push(Failure { path: b.original, denied: e == Error::Denied, text: e.to_string() }),
                 }
             }
+            o.stopped = l.stop.load(Ordering::Relaxed);
             o
         }
         Ask::Purge(items) => {

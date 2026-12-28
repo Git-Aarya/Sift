@@ -156,12 +156,22 @@ pub enum Classic {
     NewFolder,
 }
 
+/// What stands in the way of a job, for something that people can do about it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    Denied,
+    InUse,
+    /// There is no room left.
+    Full,
+    Other,
+}
+
 /// What a helper says back.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum Tell {
     Progress { p: Progress, now: String },
     Clash(Clash),
-    Trouble { path: PathBuf, text: String, denied: bool },
+    Trouble { path: PathBuf, text: String, why: Why },
     /// Files with the same contents.
     Same { size: u64, files: Vec<PathBuf> },
     /// Files that matched a search of their contents, with the line it was found on.
