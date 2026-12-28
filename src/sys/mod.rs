@@ -3,6 +3,7 @@
 pub mod data;
 pub mod drag;
 pub mod drives;
+pub mod errors;
 pub mod fmt;
 pub mod kind;
 pub mod list;
