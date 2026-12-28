@@ -131,22 +131,8 @@ impl Pen<'_> {
                 self.icon(p, i, r, s);
             }
         }
-        let (w, h) = art.img.fit(room.0 * k, room.1 * k);
-        // On whole pixels, or a picture of the right size would be blurred for nothing.
-        let b = r.center((w.round() / k).max(1.0), (h.round() / k).max(1.0));
-        let alpha = self.alpha(p, i) * shown;
-        let round = if want == Want::Thumb && art.solid { 5.0f32.min(b.w * 0.2).min(b.h * 0.2) } else { 0.0 };
-        self.ui.c.image(&art.img, b, round, alpha);
-        if want == Want::Thumb && art.solid {
-            let edge = self.ui.t.text.a(0.14 * alpha);
-            self.ui.c.stroke(b, round, edge);
-            if e.kind == Kind::Video && b.w > 40.0 {
-                let d = (b.w.min(b.h) * 0.22).clamp(16.0, 30.0);
-                let play = Rect::new(b.x + 6.0, b.bottom() - d - 6.0, d, d);
-                self.ui.c.round(play, d * 0.5, Color::BLACK.a(0.62 * alpha));
-                self.ui.c.icon(glyph::PLAY, play, d * 0.5, Color::WHITE.a(alpha));
-            }
-        }
+        let alpha = self.alpha(p, i);
+        let b = super::page::draw_art(self.ui, &art, shown, r.center(room.0, room.1), e.kind == Kind::Video, alpha);
         if e.link || e.kind == Kind::Shortcut {
             self.arrow(b);
         }
@@ -436,9 +422,7 @@ impl App {
             self.draw_crumbs(side, top);
         }
         if self.tabs[self.tab].panes[side as usize].place.is_page() {
-            let title = self.names().title(&self.tabs[self.tab].panes[side as usize].place);
-            notice(&mut self.ui, r, glyph::HOME, &title, "This page is on its way.", &[]);
-            return;
+            return self.draw_page(side, r);
         }
         self.draw_list(side, r);
     }
