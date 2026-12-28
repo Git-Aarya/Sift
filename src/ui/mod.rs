@@ -256,6 +256,22 @@ impl Ui {
         self.c.text(s, r, f, Align::Left, c)
     }
 
+    /// Lights up parts of a text that is drawn in the same place.
+    pub fn marks(&mut self, s: &str, marks: &[(usize, usize)], r: Rect, style: Style) {
+        let fill = self.t.accent.a(if self.t.dark { 0.42 } else { 0.24 });
+        let h = style.size * 1.4;
+        for &(a, b) in marks {
+            let (xa, xb) = (self.c.measure(&s[..a], style), self.c.measure(&s[..b], style));
+            if xa < r.w {
+                self.c.round(Rect::new(r.x + xa - 1.0, r.cy() - h * 0.5, (xb - xa + 2.0).min(r.w - xa), h), 3.0, fill);
+            }
+        }
+    }
+    pub fn marked(&mut self, s: &str, marks: &[(usize, usize)], r: Rect, style: Style, c: Color) {
+        self.marks(s, marks, r, style);
+        self.c.text(s, r, style, Align::Left, c);
+    }
+
     /// Several lines of text from the top of `r`. Returns the height used.
     pub fn para(&mut self, s: &str, r: Rect, style: Style, line: f32, max: usize, align: Align, c: Color) -> f32 {
         let lines = self.c.wrap(s, style, r.w, max);

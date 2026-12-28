@@ -187,14 +187,7 @@ impl Pen<'_> {
         let shown = if !self.cfg.show_ext && ext > 0 { &name[..name.len().saturating_sub(ext + 1)] } else { &name[..] };
         let tail = if self.cfg.show_ext && ext > 0 { ext + 1 } else { 0 };
         if !p.query.is_empty() {
-            let fill = self.ui.t.accent.a(0.38);
-            for (a, b) in p.query.marks(shown) {
-                let (xa, xb) = (self.ui.c.measure(&shown[..a], style), self.ui.c.measure(&shown[..b], style));
-                if xa < r.w {
-                    let h = style.size * 1.4;
-                    self.ui.c.round(Rect::new(r.x + xa - 1.0, r.cy() - h * 0.5, (xb - xa + 2.0).min(r.w - xa), h), 3.0, fill);
-                }
-            }
+            self.ui.marks(shown, &p.query.marks(shown), r, style);
         }
         self.ui.c.text_keep_end(shown, tail, r, style, c)
     }
