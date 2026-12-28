@@ -246,6 +246,9 @@ impl App {
                 p.want = vec![c.clone()];
                 if p.find_wanted(cfg) {
                     p.see = Some(true);
+                } else {
+                    // The open folder isn't in it (any more), and what was open before isn't open.
+                    p.pick_none();
                 }
             }
             _ => {}
@@ -360,6 +363,22 @@ mod tests {
         // Somewhere new there is nothing to take over.
         assert!(!p.swap_column(&mut strips, 9, &Place::Folder("D:\\".into()), &cfg));
         assert_eq!((p.len(), strips.len()), (0, 2));
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there() {
+        let mut s = crate::app::stage::Stage::new("missing-column", &["One/a", "Two/b"]);
+        s.0.run(crate::cmd::Cmd::AsColumns);
+        let picked = |s: &crate::app::stage::Stage| s.0.strip(0, s.0.here().place.trail().len() as u8 - 2).map(|c| c.picked.iter().map(|i| c.list.name(i).into_owned()).collect::<Vec<_>>());
+        s.0.go(Place::Folder(s.1.join("One")));
+        s.settle();
+        assert_eq!(picked(&s), Some(vec!["One".to_string()]));
+        s.0.go(Place::Folder(s.1.join("Three")));
+        s.settle();
+        assert_eq!(picked(&s), Some(vec![]));
+        s.0.go(Place::Folder(s.1.join("Two")));
+        s.settle();
+        assert_eq!(picked(&s), Some(vec!["Two".to_string()]));
     }
 
     #[test]
