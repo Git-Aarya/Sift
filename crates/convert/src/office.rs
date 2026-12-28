@@ -172,7 +172,7 @@ fn powerpoint(src: &Path, out: &Path, to: &str) -> Res<()> {
 fn explain(e: windows::core::Error, app: &str) -> Error {
     match e.code() {
         // Whatever Office itself had to say was lost with the details, so guess the usual reason.
-        HRESULT(c) if c as u32 == 0x8002_0009 => Error::Unreadable(format!("{app} couldn't open or save this file. It may be damaged or have a password.")),
+        HRESULT(c) if c as u32 == 0x8002_0009 || c as u32 >> 16 == 0x800a => Error::Unreadable(format!("{app} couldn't open or save this file. It may be damaged or have a password.")),
         HRESULT(c) if c as u32 == 0x8004_0154 => Error::Missing(format!("{app} isn't installed correctly.")),
         c => Error::Other(format!("{app} stopped working on this file ({:#010x}).", c.0)),
     }

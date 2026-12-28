@@ -10,6 +10,7 @@ use windows::Media::Editing::*;
 use windows::Media::MediaProperties::*;
 use windows::Media::Transcoding::{MediaTranscoder, TranscodeFailureReason};
 use windows::Storage::StorageFile;
+use windows_collections::IIterable;
 use windows_future::{AsyncActionProgressHandler, AsyncStatus, IAsyncInfo};
 
 use super::{bad, images, stream, Control, Error, Options, Quality, Result};
@@ -94,6 +95,8 @@ pub fn convert(src: &Path, out: &Path, to: &str, o: &Options, c: &Control) -> Re
             _ => 100_000_000.0,
         };
         video.SetBitrate((w as f64 * h as f64 * fps.clamp(10.0, 60.0) * bits).max(300_000.0).min(most) as u32)?;
+    } else if MediaEncodingProfile::CreateFromFileAsync(&file)?.join().is_ok_and(|p| p.Video().is_ok() && p.Audio().is_err()) {
+        return Err(Error::Unreadable("This video has no sound.".into()));
     }
     let (from, target) = (file.OpenReadAsync()?.join()?, stream::open(out, true)?);
     let engine = MediaTranscoder::new()?;
@@ -141,7 +144,6 @@ pub fn convert(src: &Path, out: &Path, to: &str, o: &Options, c: &Control) -> Re
 fn animate(file: &StorageFile, out: &Path, o: &Options, c: &Control) -> Result<()> {
     const STEP: i64 = SECOND / 12;
     let clip = MediaClip::CreateFromFileAsync(file)?.join().map_err(|_| unreadable())?;
-    let length = clip.OriginalDuration()?.Duration.clamp(0, 30 * SECOND);
     let video = clip.GetVideoEncodingProperties()?;
     let (w, h) = (video.Width()?.max(1), video.Height()?.max(1));
     let side = o.max_side.unwrap_or(480).min(960);
@@ -149,8 +151,17 @@ fn animate(file: &StorageFile, out: &Path, o: &Options, c: &Control) -> Result<(
     let (w, h) = (((w as f64 * scale) as i32).max(1), ((h as f64 * scale) as i32).max(1));
     let all = MediaComposition::new()?;
     all.Clips()?.Append(&clip)?;
-    images::gif(out, ((length + STEP - 1) / STEP).max(1) as usize, 80, c, |i| {
-        let s = all.GetThumbnailAsync(TimeSpan { Duration: i as i64 * STEP }, w, h, VideoFramePrecision::NearestFrame)?.join()?;
+    // Times are rounded to milliseconds, and there is no picture at the very end.
+    let length = (all.Duration()?.Duration - SECOND / 1000).clamp(1, 30 * SECOND);
+    let count = ((length + STEP - 1) / STEP) as usize;
+    let mut few = std::collections::VecDeque::new();
+    images::gif(out, count, 80, c, |i| {
+        if few.is_empty() {
+            // Each question starts to read the video anew, so ask for a few at once.
+            let times: Vec<_> = (i..(i + 24).min(count)).map(|i| TimeSpan { Duration: i as i64 * STEP }).collect();
+            few.extend(all.GetThumbnailsAsync(&IIterable::from(times), w, h, VideoFramePrecision::NearestFrame)?.join()?);
+        }
+        let s = few.pop_front().ok_or_else(bad)?;
         images::whole(&BitmapDecoder::CreateAsync(&s)?.join()?)
     })
 }

@@ -11,7 +11,7 @@ use windows::Storage::Streams::InMemoryRandomAccessStream;
 use windows::Win32::Graphics::Direct2D::Common::D2D_COLOR_F;
 use windows::Win32::System::WinRT::Pdf::{PdfCreateRenderer, PDF_RENDER_PARAMS};
 
-use super::{bad, bare, canvas, ext_of, page_note, pdf, stream, svg, Control, Error, Options, Piece, Quality, Result};
+use super::{bad, bare, canvas, ext_of, page_note, pdf, routes, stream, svg, Control, Error, Options, Piece, Quality, Result};
 
 /// Straight blue, green, red and alpha bytes from the top left.
 pub struct Pixels {
@@ -35,8 +35,8 @@ const MOST_PIXELS: u64 = 400_000_000;
 
 fn decoder(p: &Path) -> Result<BitmapDecoder> {
     BitmapDecoder::CreateAsync(&stream::open(p, false)?).and_then(|d| d.join()).map_err(|e| match e.code().0 as u32 {
-        // No codec for this kind of file.
-        0x8898_2f50 | 0xc00d_5212 => Error::Missing("Windows needs an extension from the Microsoft Store to read this kind of picture.".into()),
+        // No codec for this kind of file. The common ones are always there, so there the name is wrong.
+        0x8898_2f50 | 0xc00d_5212 if ext_of(p).is_ok_and(|e| routes::needs_codec(&e)) => Error::Missing("Windows needs an extension from the Microsoft Store to read this kind of picture.".into()),
         _ => e.into(),
     })
 }

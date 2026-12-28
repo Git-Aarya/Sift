@@ -421,6 +421,18 @@ fn stopping() {
 }
 
 #[test]
+fn says_what_is_wrong() {
+    let d = Dir::new("wrong");
+    let fails = |p: &Path, ext: &str| match quiet(|c| convert(p, ext, &d.0, &Options::default(), tools(), c)) {
+        Err(Error::Unreadable(m)) => m,
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(fails(&d.file("text.png", "This is text"), "jpg"), bad().to_string());
+    let film = fails(&d.file("text.mp4", "This is text"), "mp3");
+    assert!(!film.contains("sound"), "{film}");
+}
+
+#[test]
 fn offers() {
     let all = Tools { word: true, excel: true, powerpoint: true, edge: Some("e".into()), webp: true, heic: true, ..Default::default() };
     let names = |exts: &[&str], t: &Tools| targets(exts, t).iter().map(|t| t.ext).collect::<Vec<_>>();
@@ -446,4 +458,59 @@ fn offers() {
     targets(&["png", "jpg", "docx"], &all);
     assert!(start.elapsed().as_millis() < 20);
     println!("on this PC: {:?}", Tools::find());
+}
+
+/// Turns every file of a folder into every type that is offered for it and says how that went:
+/// `FROM=C:\files TO=C:\out cargo test -p convert -- --ignored every_file --nocapture`
+#[test]
+#[ignore]
+fn every_file_to_every_type() {
+    let (Some(from), Some(to)) = (std::env::var_os("FROM"), std::env::var_os("TO")) else { return };
+    let mut files: Vec<PathBuf> = fs::read_dir(from).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    files.sort();
+    for f in files {
+        let Ok(ext) = ext_of(&f) else { continue };
+        let before = fs::read(&f).unwrap();
+        for t in targets(&[ext.as_str()], tools()) {
+            let dir = Path::new(&to).join(format!("{} to {}", f.file_name().unwrap().to_string_lossy(), t.ext));
+            fs::create_dir_all(&dir).unwrap();
+            let t0 = std::time::Instant::now();
+            let (cancel, done) = (AtomicBool::new(false), AtomicBool::new(false));
+            let made = std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !done.load(Ordering::Relaxed) && t0.elapsed().as_secs() < 90 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    cancel.store(true, Ordering::Relaxed);
+                });
+                let r = convert(&f, t.ext, &dir, &Options::default(), tools(), &Control { cancel: &cancel, progress: &|_| {} });
+                done.store(true, Ordering::Relaxed);
+                r
+            });
+            let ms = t0.elapsed().as_millis();
+            let name = f.file_name().unwrap().to_string_lossy();
+            match made {
+                Err(e) => println!("FAILED {name} -> {} in {ms} ms: {e:?}", t.ext),
+                Ok(made) => {
+                    let p = &made[0];
+                    let size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                    let shown = quiet(|c| peek::peek(p, &p.file_name().unwrap().to_string_lossy(), peek::How::Auto, None, false, c));
+                    let shown = match shown {
+                        Ok(k) => match k.said {
+                            peek::Said::Text(t) => t.text,
+                            peek::Said::Page(b) => format!("{} blocks: {:?}", b.len(), b.first()),
+                            peek::Said::Table(s) => format!("{} sheets: {:?}", s.len(), s.first().map(|s| (s.rows, s.cells.iter().take(2).collect::<Vec<_>>()))),
+                            peek::Said::Nothing => String::new(),
+                        },
+                        Err(e) => format!("{e:?}"),
+                    };
+                    let seen = images::look(p, 400, 400, 0).map(|l| format!("{}x{}, {} pages", l.w, l.h, l.pages)).unwrap_or_default();
+                    let shown: String = shown.chars().filter(|c| !c.is_control()).take(110).collect();
+                    println!("ok     {name} -> {}: {} files, {size} bytes, {ms} ms | {seen} | {shown}", t.ext, made.len());
+                }
+            }
+            assert_eq!(fs::read(&f).unwrap(), before, "{name} was changed");
+            assert!(fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".converting")), "something is left in {}", dir.display());
+        }
+    }
 }

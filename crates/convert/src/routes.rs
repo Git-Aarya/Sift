@@ -120,6 +120,11 @@ pub fn normal(ext: &str) -> String {
     same.into()
 }
 
+/// Pictures that Windows only reads with an extension from its store.
+pub fn needs_codec(ext: &str) -> bool {
+    matches!(ext, "webp" | "heic" | "avif" | "jxl") || RAW.contains(&ext)
+}
+
 fn is_image(a: &str, t: &Tools) -> bool {
     IMAGES.contains(&a) || a == "webp" && t.webp || a == "heic" && t.heic || a == "avif" && t.avif || RAW.contains(&a) && t.raw
 }
