@@ -4,6 +4,7 @@
 //! to the mouse under a [`Wid`]. Events are then matched against the areas of the last frame.
 //! There is no tree of widget objects to keep in step with the data.
 
+pub mod area;
 pub mod field;
 pub mod glyph;
 pub mod icons;

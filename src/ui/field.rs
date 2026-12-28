@@ -1,6 +1,8 @@
-//! Single-line text editing.
+//! Text editing.
 
 use gfx::{Canvas, Rect, Style};
+
+use super::area::Lines;
 
 #[derive(Default, Clone)]
 pub struct Field {
@@ -17,6 +19,8 @@ pub struct Field {
     undo: Vec<(String, usize)>,
     /// Shows dots in place of the text.
     pub secret: bool,
+    /// Set when it can have several lines.
+    pub lines: Option<Box<Lines>>,
 }
 
 /// Movement of the caret.
@@ -81,9 +85,12 @@ impl Field {
         false
     }
 
-    /// Replaces the selection. Line breaks and control characters are left out.
+    /// Replaces the selection. Control characters are left out, and so are line breaks where there
+    /// is only one line.
     pub fn insert(&mut self, s: &str) {
-        let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+        let many = self.lines.is_some();
+        let s = if many { s.replace("\r\n", "\n").replace('\t', "    ") } else { s.into() };
+        let clean: String = s.chars().filter(|&c| !c.is_control() || many && c == '\n').collect();
         self.remember();
         let (a, b) = self.selection().unwrap_or((self.caret, self.caret));
         self.text.replace_range(a..b, &clean);
@@ -162,7 +169,10 @@ impl Field {
     }
 
     /// The character boundary closest to a point on screen.
-    pub fn index_at(&self, c: &mut Canvas, x: f32) -> usize {
+    pub fn index_at(&self, c: &mut Canvas, x: f32, y: f32) -> usize {
+        if self.lines.is_some() {
+            return self.place_at(c, x - self.area.x, y - self.area.y + self.scroll);
+        }
         let Some(style) = self.style else { return self.text.len() };
         let want = x - self.area.x + self.scroll;
         let (mut best, mut far) = (0, want.abs());

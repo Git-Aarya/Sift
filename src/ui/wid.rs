@@ -96,6 +96,8 @@ pub enum Wid {
     Link(u16),
     /// A task in formatted text, by its line.
     Tick(u32),
+    /// A card with a note, then a part of it.
+    Note(u8, u8),
     Zoom,
 }
 
@@ -111,4 +113,8 @@ pub enum Bar {
     Page,
     Menu(u8),
     Dialog,
+    /// A field with several lines.
+    Field(&'static str),
+    /// A card with a note.
+    Note(u8),
 }
