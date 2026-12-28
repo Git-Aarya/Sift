@@ -126,6 +126,11 @@ impl Canvas {
     fn clip(&self) -> PxRect {
         self.clips.last().copied().unwrap_or_default()
     }
+    /// The part of the canvas that can be drawn on right now.
+    pub fn seen(&self) -> Rect {
+        let (c, k) = (self.clip(), 1.0 / self.scale);
+        Rect::new(c.l as f32 * k, c.t as f32 * k, c.w() as f32 * k, c.h() as f32 * k)
+    }
     /// Whether anything drawn in `r` would show.
     pub fn visible(&self, r: Rect) -> bool {
         !self.px(r).and(self.clip()).is_empty()
