@@ -29,6 +29,7 @@ use crate::app::place::Place;
 use crate::app::{copies, Act, App};
 use crate::cmd::{Cmd, Key};
 use crate::config::Config;
+use crate::store::Store;
 use crate::sys::data::{self, Data};
 use crate::sys::drag::{self, Effect, Held, Taker};
 use crate::sys::errors::{self, careful};
@@ -83,6 +84,8 @@ struct Win {
     waiting: Cell<bool>,
     /// The program ends with this window, even when it should stay ready otherwise.
     leaving: Cell<bool>,
+    /// Somebody asked to close it while the app was in the middle of something.
+    pending_close: Cell<bool>,
     quit: Cell<bool>,
     /// Mistakes in the program that came to light: when the first one was, and how many since then.
     mistakes: Cell<(f64, u32)>,
@@ -191,7 +194,7 @@ fn hand_over(h: HWND, s: &Start) -> bool {
 
 /// Opens the window and runs until it closes.
 pub fn run(s: Start) {
-    let cfg = Config::load(&Config::file());
+    let (store, cfg, problem) = Store::open(Config::file());
     if s.wait {
         // One that waits is enough, and one that is open does the same.
         if !windows().is_empty() {
@@ -221,6 +224,7 @@ pub fn run(s: Start) {
             },
             false,
         );
+        app.use_store(store, problem);
         if !s.wait {
             open_first(&mut app, &s);
         }
@@ -283,6 +287,7 @@ unsafe fn create(app: App, (x, y, cx, cy): (i32, i32, i32, i32), s: &Start) -> O
         title: RefCell::default(),
         waiting: Cell::new(s.wait),
         leaving: Cell::new(false),
+        pending_close: Cell::new(false),
         quit: Cell::new(false),
         mistakes: Cell::new((0.0, 0)),
         again: s.again,
@@ -357,8 +362,9 @@ fn open_first(app: &mut App, s: &Start) {
 fn open_all(app: &mut App, places: Vec<Place>) {
     for p in places {
         match &p {
-            // A file, as when another program asks to show one.
-            Place::Folder(f) if f.is_file() => {
+            // A file, as when another program asks to show one. Drives that take their time are
+            // asked while the folder is read.
+            Place::Folder(f) if !app.world.is_slow(f) && f.is_file() => {
                 let dir = Place::Folder(f.parent().map(PathBuf::from).unwrap_or_default());
                 app.add_tab(vec![dir], true);
                 app.here_mut().want = f.file_name().map(|n| n.to_os_string()).into_iter().collect();
@@ -642,7 +648,12 @@ impl Win {
     /// Does what only the window can do.
     fn act(&self) {
         let acts = match self.app.try_borrow_mut() {
-            Ok(mut a) if !a.acts.is_empty() => std::mem::take(&mut a.acts),
+            Ok(mut a) => {
+                if self.pending_close.replace(false) {
+                    a.acts.push(Act::Close);
+                }
+                std::mem::take(&mut a.acts)
+            }
             _ => return,
         };
         let h = self.hwnd.get();
@@ -1072,17 +1083,22 @@ impl Win {
             }
             WM_QUERYENDSESSION => {
                 self.remember_place();
-                self.with(|a| a.save());
+                self.with(|a| a.save_now());
                 Some(LRESULT(1))
             }
             WM_CLOSE => {
+                // A nested message loop can ask to close while a dialog still uses the app.
+                if self.app.try_borrow_mut().is_err() {
+                    self.pending_close.set(true);
+                    return done;
+                }
                 if self.with(|a| a.may_close()) == Some(false) {
                     self.leaving.set(false);
                     self.come_back();
                     return done;
                 }
                 self.remember_place();
-                self.with(|a| a.save());
+                self.with(|a| a.save_now());
                 tell(&others(), WM_SETTINGS);
                 let _ = DestroyWindow(h);
                 done
@@ -1236,6 +1252,18 @@ mod tests {
             WIN.with(|c| c.borrow_mut().take());
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn nested_close_waits_for_the_app() {
+        let h = Hidden::new("nested-close");
+        let busy = h.w.app.borrow_mut();
+        h.send(WM_CLOSE, 0, (0, 0));
+        assert!(!h.w.quit.get());
+        drop(busy);
+        h.w.act();
+        let mut msg = MSG::default();
+        assert!(unsafe { PeekMessageW(&mut msg, Some(h.w.hwnd.get()), WM_CLOSE, WM_CLOSE, PM_REMOVE) }.as_bool());
     }
 
     #[test]
