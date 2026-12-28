@@ -1,10 +1,12 @@
-//! Settings, kept in one readable JSON file. Unknown or damaged values fall back to defaults one
-//! by one, so a typo in the file never costs anyone the rest of their settings.
+//! What can be set. Values that make no sense fall back to defaults one by one, so a typo in the
+//! file never costs anyone the rest of their settings. How the file is kept is in `store.rs`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::ui::theme::{presets, Palette};
 
@@ -253,20 +255,38 @@ macro_rules! config {
         }
 
         impl Config {
-            /// Reads each value on its own, keeping the default for any that make no sense.
-            fn from_json(v: &serde_json::Value) -> Self {
-                let mut c = Self::default();
+            /// Reads each value on its own, keeping the default for any that make no sense. Also
+            /// tells which ones that were.
+            pub fn decode(v: &Value) -> (Self, Vec<&'static str>) {
+                let (mut c, mut odd) = (Self::default(), Vec::new());
                 $(if let Some(x) = v.get(stringify!($name)) {
-                    if let Ok(x) = <$ty>::deserialize(x) { c.$name = x; }
+                    match <$ty>::deserialize(x) {
+                        Ok(x) => c.$name = x,
+                        Err(_) => {
+                            odd.push(stringify!($name));
+                            if let Some(x) = parts(x) { c.$name = x; }
+                        }
+                    }
                 })*
-                c
+                (c, odd)
             }
         }
     };
 }
 
+/// As much of a list or a table as can be read.
+fn parts<T: DeserializeOwned>(v: &Value) -> Option<T> {
+    let good = |v: Value| T::deserialize(&v).is_ok();
+    let rest = match v {
+        Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), v.clone())).filter(|(k, v)| good(Value::Object([(k.clone(), v.clone())].into_iter().collect()))).collect()),
+        Value::Array(a) => Value::Array(a.iter().filter(|v| good(Value::Array(vec![(*v).clone()]))).cloned().collect()),
+        _ => return None,
+    };
+    T::deserialize(&rest).ok()
+}
+
 /// Goes up when something in the settings file changes its meaning.
-const VERSION: u32 = 1;
+pub const VERSION: u32 = 1;
 
 config! {
     version: u32 = VERSION,
@@ -394,10 +414,6 @@ config! {
     welcomed: bool = false,
 }
 
-fn lenient<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Option<T> {
-    T::deserialize(d).ok()
-}
-
 impl Config {
     /// A folder that takes the place of the usual ones: the one in `SIFT_HOME`, for trying things
     /// out and for portable use. Tests always have one of their own, so none of them can touch
@@ -426,8 +442,8 @@ impl Config {
         Self::dir().join("settings.json")
     }
 
-    pub fn from_value(v: &serde_json::Value) -> Self {
-        let mut c = Self::from_json(v);
+    pub fn from_value(v: &Value) -> Self {
+        let mut c = Self::decode(v).0;
         // Files from before there were versions.
         let old = v.get("version").and_then(|n| n.as_u64()).unwrap_or(0);
         if old < 1 && !c.home.is_empty() && !c.home.iter().any(|h| h == "todo") {
@@ -437,21 +453,13 @@ impl Config {
         c.sane()
     }
 
-    pub fn load(path: &Path) -> Self {
-        let Ok(text) = std::fs::read(path) else { return Self::default() };
-        let mut d = serde_json::Deserializer::from_slice(&text);
-        match lenient::<serde_json::Value, _>(&mut d) {
-            Some(v) => Self::from_value(&v),
-            None => {
-                // Keep a file that can't be read, in case someone was editing it by hand.
-                let _ = std::fs::copy(path, path.with_extension("damaged.json"));
-                Self::default()
-            }
-        }
-    }
-
     /// Pulls numbers back into a usable range.
     fn sane(mut self) -> Self {
+        let p = &self.window;
+        if !(0..=32768).contains(&p.w) || !(0..=32768).contains(&p.h)
+            || p.x.checked_add(p.w).is_none() || p.y.checked_add(p.h).is_none() {
+            self.window = WindowPlace::default();
+        }
         self.commands.truncate(12);
         self.renames.truncate(crate::app::renaming::RECENT);
         self.put_away.truncate(crate::app::keeper::KEPT);
@@ -466,27 +474,15 @@ impl Config {
         self.views.values_mut().for_each(|v| fix(&mut v.icon, 48.0, 256.0, 96.0));
         self.widths.values_mut().for_each(|w| fix(w, 48.0, 1200.0, 150.0));
         // Only what is known, each once, and never without a way to see where you are.
-        let mut had = Vec::new();
+        let mut had = std::collections::HashSet::new();
         self.toolbar.retain(|t| {
             let known = t == "address" || t == "filter" || crate::cmd::Cmd::by_id(t).is_some();
-            let new = !had.contains(t);
-            had.push(t.clone());
-            known && new
+            known && had.insert(t.clone())
         });
         if !self.toolbar.iter().any(|t| t == "address") {
             self.toolbar.push("address".into());
         }
         self
-    }
-
-    /// Writes to a second file first, so a crash or a full disk can't leave half a settings file.
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, path)
     }
 
     /// The palette in use, with the chosen accent applied.
@@ -554,7 +550,8 @@ impl Config {
 
 /// Counts one more. The list is halved when it gets long, which slowly forgets old habits.
 fn count(all: &mut BTreeMap<String, u32>, key: &str) {
-    *all.entry(key.to_string()).or_insert(0) += 1;
+    let n = all.entry(key.to_string()).or_default();
+    *n = n.saturating_add(1);
     if all.len() > 400 {
         all.values_mut().for_each(|v| *v /= 2);
         all.retain(|_, v| *v > 0);
@@ -566,12 +563,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_counter() {
+        let mut c = Config::from_value(&serde_json::json!({"visits":{"folder":u32::MAX}}));
+        c.visited("folder");
+        assert_eq!(c.visits["folder"], u32::MAX);
+    }
+
+    #[test]
+    fn unusable_window() {
+        let c = Config::from_value(&serde_json::json!({"window":{"x":i32::MAX,"w":800,"h":600}}));
+        assert_eq!(c.window, WindowPlace::default());
+    }
+
+    #[test]
     fn one_bad_value_does_not_spoil_the_rest() {
         let v: serde_json::Value = serde_json::from_str(r#"{"zoom": "big", "density": "roomy", "columns": ["size", "nope"], "corner": 900, "unknown": 1, "show_hidden": true}"#).unwrap();
-        let c = Config::from_json(&v).sane();
+        let (c, odd) = Config::decode(&v);
+        assert_eq!(odd, ["zoom", "columns"]);
+        let c = c.sane();
         assert_eq!(c.zoom, 1.0);
         assert_eq!(c.density, Density::Roomy);
-        assert_eq!(c.columns, Config::default().columns);
+        assert_eq!(c.columns, [Column::Size], "the part that makes sense");
         assert_eq!(c.corner, 16.0);
         assert!(c.show_hidden);
     }
@@ -591,21 +603,6 @@ mod tests {
         for d in [Config::dir(), Config::local_dir(), Config::file()] {
             assert!(d.starts_with(&temp), "{}", d.display());
         }
-    }
-
-    #[test]
-    fn saves_and_loads() {
-        let dir = std::env::temp_dir().join(format!("config-test-{}", std::process::id()));
-        let file = dir.join("settings.json");
-        let mut c = Config { accent: "#ff0000".into(), ..Default::default() };
-        c.pins.push(Pin { path: "C:\\Temp".into(), name: String::new() });
-        c.views.insert("c:\\temp".into(), View { mode: Mode::Grid, ..Default::default() });
-        c.save(&file).unwrap();
-        assert_eq!(Config::load(&file), c);
-        std::fs::write(&file, "{ not json").unwrap();
-        assert_eq!(Config::load(&file), Config::default());
-        assert!(file.with_extension("damaged.json").exists());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
