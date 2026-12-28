@@ -1,0 +1,419 @@
+//! Settings, kept in one readable JSON file. Unknown or damaged values fall back to defaults one
+//! by one, so a typo in the file never costs anyone the rest of their settings.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::ui::theme::{presets, Palette};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Details,
+    Tiles,
+    Grid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Column {
+    #[default]
+    Name,
+    Modified,
+    Type,
+    Size,
+    Created,
+    Ext,
+    Tags,
+    Git,
+    /// The folder an item is in. Only used where items come from several folders.
+    Folder,
+    /// Sender and subject, for mail attachments and shared files.
+    From,
+    Note,
+}
+
+impl Column {
+    pub const CHOICES: [Column; 7] = [Column::Modified, Column::Type, Column::Size, Column::Created, Column::Ext, Column::Tags, Column::Git];
+    pub fn title(self) -> &'static str {
+        match self {
+            Column::Name => "Name",
+            Column::Modified => "Modified",
+            Column::Type => "Type",
+            Column::Size => "Size",
+            Column::Created => "Created",
+            Column::Ext => "Extension",
+            Column::Tags => "Tags",
+            Column::Git => "Git",
+            Column::Folder => "Folder",
+            Column::From => "From",
+            Column::Note => "Details",
+        }
+    }
+    pub fn width(self) -> f32 {
+        match self {
+            Column::Name => 320.0,
+            Column::Modified | Column::Created => 150.0,
+            Column::Type => 150.0,
+            Column::Size => 90.0,
+            Column::Ext => 80.0,
+            Column::Tags => 110.0,
+            Column::Git => 80.0,
+            Column::Folder => 260.0,
+            Column::From => 180.0,
+            Column::Note => 260.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Group {
+    #[default]
+    None,
+    Type,
+    Date,
+    Size,
+    Letter,
+}
+
+/// How one folder is shown. Remembered per folder once someone changes it there.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct View {
+    pub mode: Mode,
+    /// Icon size in the grid.
+    pub icon: f32,
+    pub sort: Column,
+    pub down: bool,
+    pub group: Group,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self { mode: Mode::Details, icon: 96.0, sort: Column::Name, down: false, group: Group::None }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Density {
+    Compact,
+    #[default]
+    Cozy,
+    Roomy,
+}
+
+impl Density {
+    pub fn row(self) -> f32 {
+        match self {
+            Density::Compact => 26.0,
+            Density::Cozy => 32.0,
+            Density::Roomy => 40.0,
+        }
+    }
+    pub fn icon(self) -> f32 {
+        match self {
+            Density::Compact => 16.0,
+            Density::Cozy => 20.0,
+            Density::Roomy => 24.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    /// Follows the Windows setting.
+    Auto,
+}
+
+/// What typing letters does while the file list has the keyboard.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Typing {
+    /// Narrows the list to matching names.
+    #[default]
+    Filter,
+    /// Moves to the next name that starts with it, like Explorer.
+    Jump,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Pin {
+    pub path: PathBuf,
+    /// Empty uses the folder's own name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Workspace {
+    pub name: String,
+    /// One entry per tab, as shown in the address bar. Two for a split tab.
+    pub tabs: Vec<Vec<String>>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct SavedSearch {
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowPlace {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub maximized: bool,
+}
+
+macro_rules! config {
+    ($($(#[$doc:meta])* $name:ident: $ty:ty = $default:expr,)*) => {
+        #[derive(Clone, PartialEq, Debug, Serialize)]
+        pub struct Config { $($(#[$doc])* pub $name: $ty,)* }
+
+        impl Default for Config {
+            fn default() -> Self { Self { $($name: $default,)* } }
+        }
+
+        impl Config {
+            /// Reads each value on its own, keeping the default for any that make no sense.
+            fn from_json(v: &serde_json::Value) -> Self {
+                let mut c = Self::default();
+                $(if let Some(x) = v.get(stringify!($name)) {
+                    if let Ok(x) = <$ty>::deserialize(x) { c.$name = x; }
+                })*
+                c
+            }
+        }
+    };
+}
+
+config! {
+    theme_mode: ThemeMode = ThemeMode::Dark,
+    dark_theme: String = "Studio".into(),
+    light_theme: String = "Studio Light".into(),
+    /// Replaces the theme's accent when set, as "#0047ff".
+    accent: String = String::new(),
+    custom_themes: Vec<Palette> = Vec::new(),
+    font: String = String::new(),
+    /// Scales all text and spacing.
+    zoom: f32 = 1.0,
+    density: Density = Density::Cozy,
+    corner: f32 = 10.0,
+    /// Lets the desktop colours show through the window's edges (Mica).
+    glass: bool = false,
+    animations: bool = true,
+    /// Uses the icons Windows would show instead of Sift's own.
+    system_icons: bool = false,
+    tint_folders: bool = true,
+
+    show_hidden: bool = false,
+    show_system: bool = false,
+    show_ext: bool = true,
+    folders_first: bool = true,
+    folder_sizes: bool = true,
+    friendly_dates: bool = true,
+    checkboxes: bool = false,
+    single_click: bool = false,
+    typing: Typing = Typing::Filter,
+    columns: Vec<Column> = vec![Column::Modified, Column::Type, Column::Size],
+    /// Column widths people dragged, by column title.
+    widths: BTreeMap<String, f32> = BTreeMap::new(),
+    default_view: View = View::default(),
+    /// Shows folders full of pictures as a grid, unless they have a view of their own.
+    auto_view: bool = true,
+    views: BTreeMap<String, View> = BTreeMap::new(),
+
+    sidebar: bool = true,
+    sidebar_width: f32 = 224.0,
+    /// Sidebar sections in order. Leaving one out hides it.
+    sections: Vec<String> = ["pinned", "drives", "cloud", "mail", "code", "tags", "smart", "workspaces"].map(String::from).to_vec(),
+    folded: Vec<String> = Vec::new(),
+    preview: bool = false,
+    preview_width: f32 = 300.0,
+    status: bool = true,
+    action_bar: bool = true,
+
+    pins: Vec<Pin> = Vec::new(),
+    pins_ready: bool = false,
+    /// Colour tags by path.
+    tags: BTreeMap<String, Vec<u8>> = BTreeMap::new(),
+    tag_names: Vec<String> = Vec::new(),
+    /// Folder icon colours by path.
+    folder_colors: BTreeMap<String, u8> = BTreeMap::new(),
+    searches: Vec<SavedSearch> = Vec::new(),
+    workspaces: Vec<Workspace> = Vec::new(),
+    /// How often each folder is opened, for ranking suggestions. Never leaves this PC.
+    visits: BTreeMap<String, u32> = BTreeMap::new(),
+    keys: BTreeMap<String, String> = BTreeMap::new(),
+
+    accounts: Vec<connect::Account> = Vec::new(),
+    google_app: connect::AppId = connect::AppId::default(),
+    microsoft_app: connect::AppId = connect::AppId::default(),
+    github_app: connect::AppId = connect::AppId::default(),
+
+    restore_tabs: bool = true,
+    tabs: Vec<Vec<String>> = Vec::new(),
+    active_tab: usize = 0,
+    window: WindowPlace = WindowPlace::default(),
+    open_in_tab: bool = true,
+    confirm_delete: bool = false,
+    /// Stays in the tray when the last window closes, so the next one opens at once.
+    background: bool = false,
+    /// Folders the search index leaves out, on top of the built-in list.
+    index_skip: Vec<String> = Vec::new(),
+    index_drives: Vec<String> = Vec::new(),
+    terminal: String = String::new(),
+    editor: String = String::new(),
+    welcomed: bool = false,
+}
+
+fn lenient<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Option<T> {
+    T::deserialize(d).ok()
+}
+
+impl Config {
+    /// `%APPDATA%\Sift`, or the folder in `SIFT_HOME` for tests and portable use.
+    pub fn dir() -> PathBuf {
+        if let Some(d) = std::env::var_os("SIFT_HOME") {
+            return d.into();
+        }
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Sift")
+    }
+    pub fn file() -> PathBuf {
+        Self::dir().join("settings.json")
+    }
+
+    pub fn from_value(v: &serde_json::Value) -> Self {
+        Self::from_json(v).sane()
+    }
+
+    pub fn load(path: &Path) -> Self {
+        let Ok(text) = std::fs::read(path) else { return Self::default() };
+        let mut d = serde_json::Deserializer::from_slice(&text);
+        match lenient::<serde_json::Value, _>(&mut d) {
+            Some(v) => Self::from_value(&v),
+            None => {
+                // Keep a file that can't be read, in case someone was editing it by hand.
+                let _ = std::fs::copy(path, path.with_extension("damaged.json"));
+                Self::default()
+            }
+        }
+    }
+
+    /// Pulls numbers back into a usable range.
+    fn sane(mut self) -> Self {
+        let fix = |v: &mut f32, lo: f32, hi: f32, or: f32| *v = if v.is_finite() { v.clamp(lo, hi) } else { or };
+        fix(&mut self.zoom, 0.75, 2.0, 1.0);
+        fix(&mut self.corner, 0.0, 16.0, 10.0);
+        fix(&mut self.sidebar_width, 160.0, 480.0, 224.0);
+        fix(&mut self.preview_width, 220.0, 900.0, 300.0);
+        fix(&mut self.default_view.icon, 48.0, 256.0, 96.0);
+        self.views.values_mut().for_each(|v| fix(&mut v.icon, 48.0, 256.0, 96.0));
+        self.widths.values_mut().for_each(|w| fix(w, 48.0, 1200.0, 150.0));
+        self
+    }
+
+    /// Writes to a second file first, so a crash or a full disk can't leave half a settings file.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(&tmp, path)
+    }
+
+    /// The palette in use, with the chosen accent applied.
+    pub fn palette(&self, system_dark: bool) -> Palette {
+        let dark = match self.theme_mode {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::Auto => system_dark,
+        };
+        let name = if dark { &self.dark_theme } else { &self.light_theme };
+        let all = presets();
+        let mut p = self.custom_themes.iter().chain(&all).find(|p| p.name == *name).cloned().unwrap_or_else(|| all[if dark { 0 } else { 1 }].clone());
+        if let Some(a) = gfx::Color::parse(&self.accent) {
+            p.accent = a.opaque();
+            // Small text needs more contrast than a button does, so nudge it until it has enough.
+            let mut link = p.accent;
+            let toward = if p.dark { gfx::Color::WHITE } else { gfx::Color::BLACK };
+            for _ in 0..12 {
+                if link.contrast(p.surface) >= 4.6 && link.contrast(p.raised) >= 4.6 {
+                    break;
+                }
+                link = link.mix(toward, 0.12);
+            }
+            p.link = link;
+            if self.tint_folders {
+                p.folder = p.accent.mix(gfx::Color::WHITE, 0.14);
+            }
+        }
+        p
+    }
+
+    pub fn view_for(&self, key: &str) -> View {
+        self.views.get(key).cloned().unwrap_or_else(|| self.default_view.clone())
+    }
+
+    /// Notes a visit. The list is halved when it gets long, which slowly forgets old habits.
+    pub fn visited(&mut self, key: &str) {
+        *self.visits.entry(key.to_string()).or_insert(0) += 1;
+        if self.visits.len() > 400 {
+            self.visits.values_mut().for_each(|v| *v /= 2);
+            self.visits.retain(|_, v| *v > 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_bad_value_does_not_spoil_the_rest() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"zoom": "big", "density": "roomy", "columns": ["size", "nope"], "corner": 900, "unknown": 1, "show_hidden": true}"#).unwrap();
+        let c = Config::from_json(&v).sane();
+        assert_eq!(c.zoom, 1.0);
+        assert_eq!(c.density, Density::Roomy);
+        assert_eq!(c.columns, Config::default().columns);
+        assert_eq!(c.corner, 16.0);
+        assert!(c.show_hidden);
+    }
+
+    #[test]
+    fn saves_and_loads() {
+        let dir = std::env::temp_dir().join(format!("config-test-{}", std::process::id()));
+        let file = dir.join("settings.json");
+        let mut c = Config { accent: "#ff0000".into(), ..Default::default() };
+        c.pins.push(Pin { path: "C:\\Temp".into(), name: String::new() });
+        c.views.insert("c:\\temp".into(), View { mode: Mode::Grid, ..Default::default() });
+        c.save(&file).unwrap();
+        assert_eq!(Config::load(&file), c);
+        std::fs::write(&file, "{ not json").unwrap();
+        assert_eq!(Config::load(&file), Config::default());
+        assert!(file.with_extension("damaged.json").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn custom_accent_stays_readable() {
+        for a in ["#0047ff", "#101010", "#ffff00", "#ff0000"] {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let p = Config { accent: a.into(), theme_mode: mode, ..Default::default() }.palette(true);
+                assert!(p.link.contrast(p.surface) >= 4.5, "{a} {mode:?} {}", p.link.contrast(p.surface));
+            }
+        }
+    }
+}
