@@ -1285,7 +1285,7 @@ impl App {
             self.f_label(&name, &note, r);
         }
         self.f_button("Keep a folder tidy", "Rules put its files into other folders, when you ask for it or by themselves", "Choose a folder\u{2026}", Button::Plain, |app| {
-            app.pick_folder("Tidy up\u{2026}", glyph::BROOM, |app, dir| app.tidy_up(dir, HashSet::new(), true));
+            app.pick_old_folder("Tidy up\u{2026}", glyph::BROOM, |app, dir| app.tidy_up(dir, HashSet::new(), true));
         });
         self.settings_put_away();
     }

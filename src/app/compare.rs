@@ -104,7 +104,7 @@ impl App {
             Choice::Pick((left, dir)) => {
                 let title = "Compare with\u{2026}";
                 if dir {
-                    self.pick_folder(title, glyph::SPLIT, move |app, right| app.go(Place::Compare { left: left.clone(), right }));
+                    self.pick_old_folder(title, glyph::SPLIT, move |app, right| app.go(Place::Compare { left: left.clone(), right }));
                 } else {
                     self.pick_file(title, glyph::SPLIT, ANY, move |app, right| app.go(Place::Compare { left: left.clone(), right }));
                 }

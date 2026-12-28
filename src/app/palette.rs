@@ -62,6 +62,8 @@ struct Pick {
     does: &'static str,
     /// Folders that make no sense here, and so aren't suggested.
     skip: Vec<PathBuf>,
+    /// The folder may be a new one.
+    make: bool,
     then: Rc<dyn Fn(&mut App, PathBuf)>,
 }
 
@@ -204,6 +206,17 @@ fn in_order(mut rows: Vec<Row>, typed: bool) -> Vec<Row> {
     rows
 }
 
+/// The first line of a note with one of these words, when all of them are somewhere in the note.
+fn line_with(note: &str, typed: &[String]) -> Option<String> {
+    let low = note.to_lowercase();
+    if typed.is_empty() || typed.iter().any(|w| !low.contains(w.as_str())) {
+        return None;
+    }
+    let line = note.lines().find(|l| typed.iter().any(|w| l.to_lowercase().contains(w.as_str())))?;
+    let line = line.trim_start_matches(|c: char| c.is_whitespace() || "#-*>+".contains(c));
+    Some(line.trim_start_matches("[ ]").trim_start_matches("[x]").trim().chars().take(160).collect())
+}
+
 const HEAD: f32 = 27.0;
 /// Results that are fetched. More are a key press away, in a list with columns and sorting.
 const MOST: usize = 60;
@@ -263,9 +276,12 @@ struct Look {
     recent: Vec<Opened>,
     visits: std::collections::BTreeMap<String, u32>,
     picking: Option<Ends>,
+    make: bool,
     /// Where a new folder would go, and the folders to leave out.
     here: Option<PathBuf>,
     skip: Vec<PathBuf>,
+    /// Files with a note that has the words in it, and the line they are in.
+    notes: Vec<(PathBuf, String)>,
     /// The app knows the programs, so their links in the start menu aren't needed.
     programs: bool,
     index: super::search::Opened,
@@ -303,7 +319,14 @@ impl Look {
             self.nearby(&mut got);
         }
         self.known(&mut got);
-        if self.picking.is_some_and(|e| e.is_empty()) {
+        for (path, line) in &self.notes {
+            if let Ok(m) = list::stat(path) {
+                let mut r = file_row(list::real_name(path), super::search::is_folder(m.attrs), m.modified, "Notes");
+                r.note.clone_from(line);
+                got.rows.push(r);
+            }
+        }
+        if self.make {
             // Where things go may not exist yet.
             if let Some(to) = self.here.as_ref().map(|h| h.join(&self.text)).filter(|to| fileops::name_problem(&self.text).is_none() && list::stat(to).is_err()) {
                 let mut r = Row::new(What::Make(to), format!("New folder \u{201c}{}\u{201d}", self.text), glyph::NEW_FOLDER, "New folder");
@@ -460,7 +483,7 @@ impl Look {
         below.retain(|r| !matches!(&r.what, What::Folder(q) | What::File(q) if q == p));
         below.truncate(if self.picking.is_some() { 400 } else { MOST });
         got.rows.append(&mut below);
-        let new = there.is_none() && self.picking.is_some_and(|e| e.is_empty()) && dir.is_dir();
+        let new = there.is_none() && self.make && dir.is_dir();
         if new && p.file_name().is_some_and(|n| fileops::name_problem(&n.to_string_lossy()).is_none()) {
             got.rows.push(Row::new(What::Make(p.to_path_buf()), format!("Create {text}"), glyph::NEW_FOLDER, "New folder"));
         }
@@ -479,11 +502,18 @@ impl App {
 
     /// Lets the person choose a folder.
     pub fn pick_folder(&mut self, title: impl Into<String>, glyph: char, then: impl Fn(&mut App, PathBuf) + 'static) {
-        self.show_palette(Some(Pick { title: title.into(), glyph, ends: &[], does: "Choose this folder", skip: Vec::new(), then: Rc::new(then) }));
+        self.show_palette(Some(Pick { title: title.into(), glyph, ends: &[], does: "Choose this folder", skip: Vec::new(), make: true, then: Rc::new(then) }));
+    }
+    /// The same, for a folder that has to be there already.
+    pub fn pick_old_folder(&mut self, title: impl Into<String>, glyph: char, then: impl Fn(&mut App, PathBuf) + 'static) {
+        self.pick_folder(title, glyph, then);
+        if let Some(k) = self.palette.as_mut().and_then(|p| p.pick.as_mut()) {
+            k.make = false;
+        }
     }
     /// Lets the person choose a file with one of these endings, or [`ANY`].
     pub fn pick_file(&mut self, title: impl Into<String>, glyph: char, ends: Ends, then: impl Fn(&mut App, PathBuf) + 'static) {
-        self.show_palette(Some(Pick { title: title.into(), glyph, ends, does: "Choose this file", skip: Vec::new(), then: Rc::new(then) }));
+        self.show_palette(Some(Pick { title: title.into(), glyph, ends, does: "Choose this file", skip: Vec::new(), make: false, then: Rc::new(then) }));
     }
 
     fn show_palette(&mut self, pick: Option<Pick>) {
@@ -594,7 +624,7 @@ impl App {
                 )
             }
         };
-        self.show_palette(Some(Pick { title: format!("{verb} {title} to\u{2026}"), glyph: ch, ends: &[], does, skip, then }));
+        self.show_palette(Some(Pick { title: format!("{verb} {title} to\u{2026}"), glyph: ch, ends: &[], does, skip, make: true, then }));
     }
 
     /// Shows what is in the folder of a row, without choosing it.
@@ -652,7 +682,10 @@ impl App {
         let typed = if is_path(&text) { Place::typed(&text, here.as_deref()) } else { None };
         let typed = typed.and_then(|t| if let Place::Folder(f) = t { Some(f) } else { None });
         let skip = p.pick.as_ref().map(|p| p.skip.clone()).unwrap_or_default();
-        let look = Look { text, only: p.only, typed, recent, visits, picking: p.pick.as_ref().map(|p| p.ends), here, skip, programs, index, stop: p.stop.clone() };
+        let words: Vec<String> = text.to_lowercase().split_whitespace().map(String::from).collect();
+        let noted = p.pick.is_none() && matches!(p.only, Only::All | Only::Files) && text.chars().count() >= 3;
+        let notes = self.cfg.notes.iter().filter(|_| noted).filter_map(|(p, t)| Some((p.into(), line_with(t, &words)?))).take(3).collect();
+        let look = Look { text, notes, only: p.only, typed, recent, visits, picking: p.pick.as_ref().map(|p| p.ends), make: p.pick.as_ref().is_some_and(|p| p.make), here, skip, programs, index, stop: p.stop.clone() };
         let run = p.run;
         p.waiting = true;
         self.merge();
@@ -695,18 +728,21 @@ impl App {
         let known: gfx::FxSet<String> = p.near.iter().filter_map(folder).collect();
         let far: Vec<Row> = p.far.iter().filter(|r| !folder(r).is_some_and(|f| known.contains(&f))).cloned().collect();
         let mut rows: Vec<Row> = Vec::with_capacity(p.near.len() + far.len() + 1);
+        let (notes, far): (Vec<Row>, Vec<Row>) = far.into_iter().partition(|r| r.head == "Notes");
         let programs = far.iter().take_while(|r| r.head == "Programs").count();
         let (first, rest) = far.split_at(programs);
         if p.field.text.trim().is_empty() && p.pick.is_none() {
             rows.extend(far.iter().chain(&p.near).cloned());
         } else if near >= STRONG || far.is_empty() {
             rows.extend(p.near.iter().cloned());
+            rows.extend(notes);
             rows.extend(far.iter().cloned());
         } else {
             rows.extend(first.iter().cloned());
             // Weaker matches come after the first few files.
             let few = rest.len().min(5);
             rows.extend(rest[..few].iter().cloned());
+            rows.extend(notes);
             rows.extend(p.near.iter().cloned());
             rows.extend(rest[few..].iter().cloned().map(|mut r| {
                 if !p.near.is_empty() && matches!(&*r.head, "Files" | "Folders") {
@@ -794,10 +830,18 @@ impl App {
                 What::Folder(f) => !skip.iter().any(|s| same_or_below(f, s, here)) && seen.insert(path_key(f)),
                 _ => true,
             });
-            if let Some(Place::Cloud { account, trail }) = is_path(&text).then(|| Place::typed(&p.field.text, None)).flatten() {
-                let mut r = Row::new(What::Go(Place::Cloud { account, trail: trail.clone() }), trail.last().map_or(text.clone(), |s| s.name.clone()), glyph::CODE, "GitHub");
-                (r.score, r.keys) = (99, "Browse without downloading".into());
-                places.push(r);
+            match is_path(&text).then(|| Place::typed(&p.field.text, None)).flatten() {
+                Some(Place::Cloud { account, trail }) => {
+                    let mut r = Row::new(What::Go(Place::Cloud { account, trail: trail.clone() }), trail.last().map_or(text.clone(), |s| s.name.clone()), glyph::CODE, "GitHub");
+                    (r.score, r.keys) = (99, "Browse without downloading".into());
+                    places.push(r);
+                }
+                Some(to @ Place::Net(_)) if p.pick.is_none() => {
+                    let mut r = Row::new(What::Go(to.clone()), self.names().title(&to), glyph::NETWORK, "Go to");
+                    (r.score, r.keys) = (99, "Show what it shares".into());
+                    places.push(r);
+                }
+                _ => {}
             }
         }
         if p.pick.is_none() {
@@ -1492,7 +1536,7 @@ mod tests {
         let find = |text: &str, picking: Option<Ends>| {
             let p = dir.join(text);
             let text = p.to_string_lossy().into_owned();
-            let look = Look { text, only: Only::All, typed: Some(p), recent: Vec::new(), visits: Default::default(), picking, here: None, skip: Vec::new(), programs: false, index: Default::default(), stop: Default::default() };
+            let look = Look { text, only: Only::All, typed: Some(p), recent: Vec::new(), visits: Default::default(), make: picking.is_some_and(|e| e.is_empty()), picking, here: None, notes: Vec::new(), skip: Vec::new(), programs: false, index: Default::default(), stop: Default::default() };
             look.find().rows.into_iter().map(|r| r.title.trim_start_matches(&*dir.to_string_lossy()).to_string()).collect::<Vec<_>>()
         };
         assert_eq!(find("re", None), ["Recipes", "Reports", "Readme.txt"]);

@@ -286,7 +286,7 @@ impl App {
             .on(self.cfg.start == text);
             out.push(if n == 0 { i.line() } else { i });
         }
-        out.push(Item::new("Another folder\u{2026}", glyph::FOLDER, |app| app.pick_folder("New tabs start with\u{2026}", glyph::FOLDER, |app, p| app.set(|c| c.start = Place::Folder(p).to_text()))).line());
+        out.push(Item::new("Another folder\u{2026}", glyph::FOLDER, |app| app.pick_old_folder("New tabs start with\u{2026}", glyph::FOLDER, |app, p| app.set(|c| c.start = Place::Folder(p).to_text()))).line());
         out
     }
 
@@ -575,7 +575,7 @@ impl App {
             });
         }
         self.f_button("Leave out a folder", "Along with everything in it. Temporary files of Windows are left out already.", "Choose\u{2026}", Button::Plain, |app| {
-            app.pick_folder("Leave this folder out of searches", glyph::HIDE, |app, p| {
+            app.pick_old_folder("Leave this folder out of searches", glyph::HIDE, |app, p| {
                 let p = p.to_string_lossy().into_owned();
                 app.set(|c| {
                     c.index_skip.retain(|q| !q.eq_ignore_ascii_case(&p));
