@@ -4,7 +4,7 @@
 //! for what scrolled away are taken back. The ones that weren't seen for the longest make room for
 //! new ones.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gfx::{hash_of, Bitmap, FxMap};
@@ -105,12 +105,21 @@ impl Thumbs {
             // Reading a file that is only in the cloud would download all of it.
             return None;
         }
-        let size = *SIZES.iter().find(|&&s| s as f32 >= px - 0.5).unwrap_or(&SIZES[SIZES.len() - 1]);
         let file = match want {
             Want::TypeIcon if e.is_dir() => 0,
             Want::TypeIcon => hash_of(&p.list.ext(i).to_ascii_lowercase()),
             _ => hash_of(&(p.list.dirs.get(e.dir as usize).map(|d| d.as_os_str().as_encoded_bytes()), p.list.name_bytes(i), e.modified, e.size)),
         };
+        self.look(file, || p.list.path(i), want, px, now)
+    }
+
+    /// The same for a file that isn't in a list.
+    pub fn of(&mut self, path: &Path, stamp: i64, want: Want, px: f32, now: f64) -> Option<(Art, f32)> {
+        self.look(hash_of(&(path.as_os_str().as_encoded_bytes(), stamp)), || path.to_path_buf(), want, px, now)
+    }
+
+    fn look(&mut self, file: u64, path: impl FnOnce() -> PathBuf, want: Want, px: f32, now: f64) -> Option<(Art, f32)> {
+        let size = *SIZES.iter().find(|&&s| s as f32 >= px - 0.5).unwrap_or(&SIZES[SIZES.len() - 1]);
         let key = (hash_of(&(file, want as u8)), size);
         if let Some(t) = self.all.get_mut(&key) {
             t.used = self.frame;
@@ -121,7 +130,7 @@ impl Thumbs {
                 State::Missing => None,
             };
         }
-        self.wishes.push(Wish { key, path: p.list.path(i), icon: want != Want::Thumb });
+        self.wishes.push(Wish { key, path: path(), icon: want != Want::Thumb });
         self.other(key)
     }
 
