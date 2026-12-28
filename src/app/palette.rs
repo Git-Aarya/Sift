@@ -1064,7 +1064,8 @@ impl App {
         }
     }
 
-    pub fn palette_menu(&mut self, i: usize) {
+    /// What can be done with a result, at the mouse or below the result.
+    pub fn palette_menu(&mut self, i: usize, mouse: bool) {
         let Some(p) = &mut self.palette else { return };
         if p.pick.is_some() || i >= p.rows.len() {
             return;
@@ -1096,7 +1097,12 @@ impl App {
                 items.push(if c == Cmd::Copy { item.line() } else { item });
             }
         }
-        self.menu_at_mouse(items);
+        if mouse {
+            return self.menu_at_mouse(items);
+        }
+        let r = self.ui.rect_of(Wid::PaletteRow(i as u16)).unwrap_or_default();
+        self.open_menu(items, Rect::new(r.x + 40.0, r.y, 0.0, r.h), Wid::None);
+        self.pick_first_item();
     }
 
     /// Does something with a result other than opening it.
@@ -1166,6 +1172,10 @@ impl App {
                 p.scroll.reveal(y, h, 8.0);
             }
             _ if self.keys.find(k) == Some(Cmd::Search) => self.close_palette(),
+            _ if self.keys.find(k) == Some(Cmd::ContextMenu) => {
+                let at = p.at;
+                self.palette_menu(at, false);
+            }
             _ => return false,
         }
         true
@@ -1281,11 +1291,13 @@ impl App {
             } else if let Some(why) = self.index.problem.as_ref().filter(|_| p.blind && !self.index.is_busy()) {
                 ("Your files couldn\u{2019}t be listed", why.clone())
             } else if p.blind {
-                ("Your files aren\u{2019}t listed yet", if self.index.seen > 0 { super::search::progress(self.index.seen) } else { "This takes about a minute, and only happens once.".into() })
+                ("Your files aren\u{2019}t listed yet", if self.index.seen > 0 { super::search::progress(self.index.seen) } else { "This takes about a minute the first time.".into() })
             } else {
                 match (p.field.text.trim().is_empty(), p.only) {
                     (true, Only::Files) => ("Nothing opened yet", "Files show up here once they were opened.".into()),
                     (true, _) => ("What are you looking for?", "Type part of its name.".into()),
+                    // After a long break, everything has to be read again, and what is new isn't known before.
+                    _ if self.index.is_busy() && self.index.seen > 0 => ("Nothing found so far", super::search::progress(self.index.seen)),
                     _ => ("Nothing found", "Try fewer letters, or another kind of file.".into()),
                 }
             };

@@ -556,7 +556,7 @@ impl App {
 
     fn right_click(&mut self, id: Wid) {
         match id {
-            Wid::PaletteRow(i) => self.palette_menu(i as usize),
+            Wid::PaletteRow(i) => self.palette_menu(i as usize, true),
             Wid::Look(0) | Wid::LookRow(_) | Wid::Link(_) => self.look_menu(),
             Wid::Act(_) => self.form_menu(id),
             Wid::Shelf(n) => self.shelf_menu(n),
