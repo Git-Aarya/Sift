@@ -217,6 +217,7 @@ pub(crate) mod common {
         let account = Account {
             id: secrets::id().unwrap(),
             label: String::new(),
+            name: String::new(),
             host: String::new(),
             client_id: "fixture".into(),
             write,

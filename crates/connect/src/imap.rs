@@ -875,6 +875,7 @@ pub fn sign_in(
             id: secrets::id()?,
             service: Service::Imap,
             label: user.into(),
+            name: String::new(),
             client_id: String::new(),
             host: host.into(),
             write: false,

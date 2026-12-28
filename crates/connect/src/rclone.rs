@@ -275,6 +275,7 @@ pub fn account(remote: &Remote) -> Account {
         ),
         service: Service::Rclone,
         label: remote.name.clone(),
+        name: String::new(),
         client_id: String::new(),
         host: remote.name.clone(),
         write: false,

@@ -207,8 +207,11 @@ pub struct Account {
     /// Random, and safe to use as a file name. Names the entry in [`SecretStore`].
     pub id: String,
     pub service: Service,
-    /// What the sidebar shows: an address, a login or a remote's name.
+    /// Who it is at the service: an address, a login or a remote's name.
     pub label: String,
+    /// What its owner calls it, such as "Work". Empty as long as the label is good enough.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     /// The OAuth app this account signed in with (Google and Microsoft).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub client_id: String,
@@ -220,6 +223,17 @@ pub struct Account {
     /// turning this on asks the service for the wider permission in the browser.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub write: bool,
+}
+
+impl Account {
+    /// What to show for it.
+    pub fn title(&self) -> &str {
+        if self.name.is_empty() {
+            &self.label
+        } else {
+            &self.name
+        }
+    }
 }
 
 /// Identifies this app to a service. Neither value is a password: they are public in every
