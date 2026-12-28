@@ -518,6 +518,10 @@ impl App {
         }
         let copy = self.item(Cmd::Copy);
         out.push(if disk { copy } else { copy.line() });
+        if disk {
+            out.push(self.item(Cmd::MoveTo));
+        }
+        out.push(self.item(Cmd::CopyTo));
         if one && e.is_dir() && disk {
             // On a folder, this means into it.
             let to = p.path(first);
@@ -790,7 +794,7 @@ impl App {
             return vec![Cmd::Restore, Cmd::Erase];
         }
         if !p.on_disk() {
-            let mut v = vec![Cmd::Open, Cmd::Copy];
+            let mut v = vec![Cmd::Open, Cmd::Copy, Cmd::CopyTo];
             if matches!(p.place, Place::Archive { .. }) {
                 v.push(Cmd::Extract);
             }
@@ -802,7 +806,7 @@ impl App {
             }
             return v;
         }
-        let mut v = vec![Cmd::Cut, Cmd::Copy, if chosen.len() > 1 { Cmd::BulkRename } else { Cmd::Rename }];
+        let mut v = vec![Cmd::Cut, Cmd::Copy, Cmd::MoveTo, if chosen.len() > 1 { Cmd::BulkRename } else { Cmd::Rename }];
         v.push(if archives { Cmd::Extract } else { Cmd::Compress });
         if files {
             v.push(Cmd::Convert);

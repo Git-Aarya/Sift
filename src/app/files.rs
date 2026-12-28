@@ -554,10 +554,14 @@ impl App {
         if v < 0.02 || n == 0 {
             return;
         }
-        let cmds = self.actions();
+        let mut cmds = self.actions();
         let label = if n == 1 { "1 selected".to_string() } else { format!("{} selected", fmt::count(n as u64)) };
         let f = self.ui.f.strong;
         let lw = self.ui.c.measure(&label, f);
+        // In a narrow pane the ones before "More" are left to that menu.
+        while cmds.len() > 3 && lw + 54.0 + cmds.len() as f32 * 36.0 > r.w - 16.0 {
+            cmds.remove(cmds.len() - 2);
+        }
         let w = lw + 44.0 + cmds.len() as f32 * 36.0 + 10.0;
         let b = Rect::new(r.cx() - w * 0.5, r.bottom() - 56.0 + (1.0 - v) * 10.0, w, 44.0);
         let old = self.ui.c.set_fade(v);

@@ -63,6 +63,10 @@ pub enum Wid {
     Swatch(u16, u8),
     PaletteField,
     PaletteRow(u16),
+    /// Looks inside the folder in this row, when choosing one.
+    PaletteInto(u16),
+    /// One folder up, when choosing one.
+    PaletteUp,
     PaletteChip(u8),
 
     /// A control on a page or in a dialog, numbered as it was drawn.
