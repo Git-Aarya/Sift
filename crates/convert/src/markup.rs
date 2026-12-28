@@ -310,7 +310,7 @@ pub fn to_markdown(blocks: &[Block]) -> String {
             }
             Block::List { start, items } => {
                 for (i, item) in items.iter().enumerate() {
-                    let mark = start.map_or("- ".into(), |s| format!("{}. ", s + i as u32));
+                    let mark = start.map_or("- ".into(), |s| format!("{}. ", s as u64 + i as u64));
                     let tick = item.done.map_or("", |d| if d { "[x] " } else { "[ ] " });
                     let pad = " ".repeat(mark.len());
                     let inner = item.blocks.iter().enumerate().fold(String::new(), |mut a, (i, b)| {
@@ -367,7 +367,7 @@ pub fn to_text(blocks: &[Block]) -> String {
             Block::Quote(b) => out.push_str(&to_text(b).lines().map(|l| format!("  {l}\n")).collect::<String>()),
             Block::List { start, items } => {
                 for (i, item) in items.iter().enumerate() {
-                    let mark = start.map_or("• ".into(), |s| format!("{}. ", s + i as u32));
+                    let mark = start.map_or("• ".into(), |s| format!("{}. ", s as u64 + i as u64));
                     let tick = item.done.map_or("", |d| if d { "[x] " } else { "[ ] " });
                     let inner = item.blocks.iter().map(|b| to_text(std::slice::from_ref(b))).collect::<String>();
                     for (j, l) in inner.lines().enumerate() {

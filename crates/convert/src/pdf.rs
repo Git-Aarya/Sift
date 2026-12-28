@@ -1,7 +1,7 @@
 //! Just enough PDF to put pages together and take them apart. Page contents are copied as they
 //! are, so nothing loses quality.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
@@ -43,7 +43,7 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn new(b: &'a [u8], at: usize) -> Self {
-        Self { b, at }
+        Self { b, at: at.min(b.len()) }
     }
     fn space(&mut self) {
         while let Some(&c) = self.b.get(self.at) {
@@ -164,6 +164,8 @@ pub struct Reader<'a> {
     spots: HashMap<u32, Spot>,
     trailer: Dict,
     packed: RefCell<HashMap<u32, Option<Packed>>>,
+    /// How many streams are being read one within the other, to find out how long they are.
+    deep: Cell<u8>,
     pages: Vec<Page>,
 }
 
@@ -177,7 +179,7 @@ impl<'a> Reader<'a> {
     pub fn open(b: &'a [u8]) -> Result<Self> {
         // Positions count from the header, which some files have a few bytes in front of.
         let head = b.windows(5).take(1024).position(|w| w == b"%PDF-").ok_or_else(bad)?;
-        let mut r = Self { b: &b[head..], spots: HashMap::new(), trailer: Dict::new(), packed: Default::default(), pages: Vec::new() };
+        let mut r = Self { b: &b[head..], spots: HashMap::new(), trailer: Dict::new(), packed: Default::default(), deep: Cell::new(0), pages: Vec::new() };
         if r.tables().is_err() || !r.gather() {
             // The table at the end is missing or wrong, so go by what is really there.
             r.scan();
@@ -222,7 +224,7 @@ impl<'a> Reader<'a> {
                         p.number()?;
                         p.space();
                         if p.word() == b"n" {
-                            self.spots.entry((first + i) as u32).or_insert(Spot::At(at));
+                            self.spots.entry(u32::try_from(first.checked_add(i).ok_or_else(bad)?).map_err(|_| bad())?).or_insert(Spot::At(at));
                         }
                     }
                 }
@@ -273,7 +275,7 @@ impl<'a> Reader<'a> {
                     2 => Spot::In(value as u32),
                     _ => continue,
                 };
-                self.spots.entry((part[0] + i) as u32).or_insert(spot);
+                self.spots.entry(u32::try_from(part[0].checked_add(i).ok_or_else(bad)?).map_err(|_| bad())?).or_insert(spot);
             }
         }
         Ok(d)
@@ -348,7 +350,7 @@ impl<'a> Reader<'a> {
                 }
                 let start = p.at;
                 // The stated length can be wrong, so check that the data ends there.
-                let said = self.int(d, "Length").and_then(|l| start.checked_add(l)).filter(|&e| Parser::new(self.b, e).takes(b"endstream"));
+                let said = self.length(d).and_then(|l| start.checked_add(l)).filter(|&e| Parser::new(self.b, e).takes(b"endstream"));
                 let end = said.or_else(|| {
                     let e = start + self.b[start..].windows(9).position(|w| w == b"endstream")?;
                     let trimmed = self.b[start..e].strip_suffix(b"\n").map_or(e, |s| start + s.len());
@@ -358,6 +360,19 @@ impl<'a> Reader<'a> {
             }
         }
         Some((n as u32, o, raw))
+    }
+
+    /// How long a stream says it is. That can be in another object, which in a broken document can
+    /// be the stream itself.
+    fn length(&self, d: &Dict) -> Option<usize> {
+        let deep = self.deep.get();
+        if deep > 8 {
+            return None;
+        }
+        self.deep.set(deep + 1);
+        let n = self.int(d, "Length");
+        self.deep.set(deep);
+        n
     }
 
     fn get(&self, n: u32) -> Option<(Obj, Option<&'a [u8]>)> {
@@ -385,7 +400,7 @@ impl<'a> Reader<'a> {
             let mut at = HashMap::new();
             for _ in 0..count {
                 let (n, off) = (p.number().ok()?, p.number().ok()?);
-                at.insert(n as u32, first + off);
+                at.insert(n as u32, first.checked_add(off)?);
             }
             Some(Rc::new((at, data)))
         })();
@@ -744,6 +759,21 @@ mod tests {
         assert!(doc.is_locked());
         assert!(Reader::open(b"%PDF-1.4 nothing").is_err());
         assert!(Reader::open(b"hello").is_err());
+    }
+
+    #[test]
+    fn streams_that_lead_to_themselves() {
+        let b = b"%PDF-1.4\n1 0 obj <</Type /Catalog /Pages 2 0 R /Length 1 0 R>> stream\nx\nendstream endobj\n2 0 obj <</Length 3 0 R /Kids [2 0 R]>> stream\ny\nendstream endobj\n3 0 obj <</Length 2 0 R>> stream\nz\nendstream endobj\ntrailer <</Root 1 0 R>>\nstartxref\n0\n%%EOF";
+        assert!(Reader::open(b).is_err());
+    }
+
+    #[test]
+    fn broken_pdf_offsets() {
+        for table in ["", "xref\n18446744073709551615 2\n0 0 n\n0 0 n\n"] {
+            let at = if table.is_empty() { usize::MAX } else { 9 };
+            let b = format!("%PDF-1.4\n{table}startxref\n{at}\n%%EOF");
+            assert!(Reader::open(b.as_bytes()).is_err());
+        }
     }
 
     #[test]
