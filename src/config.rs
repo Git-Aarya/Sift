@@ -242,6 +242,8 @@ config! {
     show_system: bool = false,
     show_ext: bool = true,
     folders_first: bool = true,
+    /// Marks what changed in Git repositories, and shows the branch.
+    git: bool = true,
     folder_sizes: bool = true,
     friendly_dates: bool = true,
     checkboxes: bool = false,

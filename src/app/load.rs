@@ -66,6 +66,9 @@ pub struct Run {
 }
 
 impl Run {
+    pub(super) fn current(p: &super::Pane) -> Self {
+        Self { id: p.id, run: p.run, same: true }
+    }
     /// Whether the pane still waits for this one.
     pub fn is_of(self, p: &super::pane::Pane) -> bool {
         p.id == self.id && p.run == self.run
@@ -564,6 +567,7 @@ impl App {
                     p.want_rename = false;
                     self.start_rename();
                 }
+                if done { self.read_git(run, same); }
             }
             Err(f) => {
                 p.show(Loaded::default(), cfg, false);

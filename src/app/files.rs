@@ -146,7 +146,7 @@ impl Pen<'_> {
         let a = Rect::new(b.x, b.bottom() - d, d, d);
         let (fill, ink) = (self.ui.t.surface, self.ui.t.link);
         self.ui.c.round(a, d * 0.25, fill);
-        self.ui.c.icon(glyph::SHARE, a, d * 0.72, ink);
+        self.ui.c.icon(glyph::FORWARD, a, d * 0.72, ink);
     }
 
     fn icon(&mut self, p: &Pane, i: usize, r: Rect, s: f32) {
@@ -177,6 +177,7 @@ impl Pen<'_> {
         if !p.query.is_empty() {
             self.ui.marks(shown, &p.query.marks(shown), r, style);
         }
+        let c = if p.extra.git.get(&(i as u32)) == Some(&b'!') { self.ui.t.text3 } else { c };
         self.ui.c.text_keep_end(shown, tail, r, style, c)
     }
 
@@ -266,10 +267,13 @@ impl Pen<'_> {
             let mut x = name.x + self.name(p, i, name, body, text.a(alpha)) + 8.0;
             x += self.tags(p, i, x, b.cy());
             if let Some(g) = git {
-                let (c, _) = git_mark(self.ui, g);
+                let (c, word) = git_mark(self.ui, g);
                 let f = self.ui.f.tiny;
                 let s = (g as char).to_string();
-                self.ui.c.text(&s, Rect::new(x + 2.0, b.y, 14.0, b.h), f, Align::Left, c);
+                let mark = Rect::new(x + 2.0, b.y, 14.0, b.h);
+                let id = self.strip.map_or(Wid::Row(self.side, pos as u32), |n| Wid::Strip(self.side, n, pos as u32));
+                self.ui.hit_with(id, mark, Cursor::Arrow, Some(word));
+                self.ui.c.text(&s, mark, f, Align::Left, c);
             }
         }
         for c in cols {
@@ -351,7 +355,7 @@ impl Pen<'_> {
         let name = p.list.name(i);
         let ext = p.list.ext(i).len();
         let shown = if !self.cfg.show_ext && ext > 0 { &name[..name.len().saturating_sub(ext + 1)] } else { &name[..] };
-        let c = text.a(if e.is_hidden() { 0.6 } else { 1.0 });
+        let c = if p.extra.git.get(&(i as u32)) == Some(&b'!') { self.ui.t.text3 } else { text.a(if e.is_hidden() { 0.6 } else { 1.0 }) };
         let lines = self.ui.c.wrap(shown, body, label.w, 2);
         let n = lines.len();
         for (k, (a, b)) in lines.into_iter().enumerate() {

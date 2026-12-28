@@ -493,6 +493,9 @@ impl App {
         if !p.note.is_empty() {
             say(&p.note, c3);
         }
+        if let Some(branch) = p.extra.branch.clone().filter(|_| r.w >= 110.0) {
+            self.draw_branch(r, branch);
+        }
     }
 }
 

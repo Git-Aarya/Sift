@@ -21,6 +21,7 @@ pub struct Extra {
     pub notes: FxSet<u32>,
     /// Git status letters: M modified, A added, ? new, ! ignored and so on.
     pub git: FxMap<u32, u8>,
+    pub branch: Option<std::sync::Arc<super::repo::Branch>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
