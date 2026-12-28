@@ -34,7 +34,7 @@ pub struct Home {
     often: Vec<PathBuf>,
     /// How large the pinned folders are.
     sizes: FxMap<PathBuf, u64>,
-    busy: bool,
+    request: u32,
     read: bool,
     /// How high the first steps came out the last time.
     welcome: f32,
@@ -61,13 +61,16 @@ impl Home {
 impl App {
     /// Looks up what the page shows. Only the first time does anything wait for it.
     pub fn read_home(&mut self) {
-        if std::mem::replace(&mut self.home.busy, true) {
-            return;
+        let request = self.id();
+        self.home.request = request;
+        let all = self.cfg.remember;
+        if !all {
+            self.home.recent.clear();
+            self.home.often.clear();
         }
         let own = self.cfg.recent.clone();
-        let all = self.cfg.remember;
         let known = |k: &str| self.cfg.pins.iter().any(|p| path_key(&p.path) == k) || self.world.known.iter().any(|p| path_key(&p.1) == k) || self.world.drives.iter().any(|d| path_key(&d.root) == k);
-        let mut often: Vec<(u32, &String)> = self.cfg.visits.iter().filter(|(k, v)| **v > 1 && !k.starts_with("\\\\") && !known(k)).map(|(k, v)| (*v, k)).collect();
+        let mut often: Vec<(u32, &String)> = self.cfg.visits.iter().filter(|(k, v)| all && **v > 1 && !k.starts_with("\\\\") && !known(k)).map(|(k, v)| (*v, k)).collect();
         often.sort_by(|a, b| b.0.cmp(&a.0));
         let often: Vec<PathBuf> = often.into_iter().take(16).map(|v| PathBuf::from(v.1)).collect();
         let pins: Vec<PathBuf> = self.cfg.pins.iter().map(|p| p.path.clone()).collect();
@@ -79,9 +82,12 @@ impl App {
                 let often: Vec<PathBuf> = often.into_iter().filter(|p| p.is_dir()).take(8).map(|p| crate::sys::list::real_name(&p)).collect();
                 (recent, often)
             },
-            |app, (recent, often)| {
+            move |app, (recent, often)| {
+                if app.home.request != request {
+                    return;
+                }
                 (app.home.recent, app.home.often) = (recent, often);
-                (app.home.busy, app.home.read) = (false, true);
+                app.home.read = true;
                 app.home_ready();
             },
         );
@@ -91,7 +97,11 @@ impl App {
                 let ix = index.get();
                 pins.into_iter().filter_map(|p| Some((ix.find(&p).and_then(|i| ix.info(i))?.size, p))).map(|(s, p)| (p, s)).collect::<FxMap<PathBuf, u64>>()
             },
-            |app, sizes| app.home.sizes = sizes,
+            move |app, sizes| {
+                if app.home.request == request {
+                    app.home.sizes = sizes;
+                }
+            },
         );
     }
     fn home_ready(&mut self) {
@@ -109,8 +119,8 @@ impl App {
             match id.as_str() {
                 "pins" => self.home_pins(),
                 "todo" => self.home_to_do(),
-                "recent" => self.home_recent(),
-                "often" => self.home_often(),
+                "recent" if self.cfg.remember => self.home_recent(),
+                "often" if self.cfg.remember => self.home_often(),
                 "drives" => self.home_drives(),
                 "accounts" => self.home_accounts(),
                 "workspaces" => self.home_workspaces(),
@@ -526,6 +536,27 @@ pub fn ago(t: Ticks, today: Ticks) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_home_omits_frequent_folders() {
+        let mut s = crate::app::stage::Stage::new("home-private", &[]);
+        s.0.cfg.visits.insert(path_key(&s.1), 10);
+        s.0.cfg.remember = false;
+        s.0.read_home();
+        s.until(|a| a.home.read);
+        assert!(s.0.home.often.is_empty());
+    }
+
+    #[test]
+    fn home_refresh_during_a_read() {
+        let mut s = crate::app::stage::Stage::new("home-busy", &[]);
+        s.0.cfg.visits.insert(path_key(&s.1), 10);
+        s.0.read_home();
+        s.0.cfg.visits.clear();
+        s.0.read_home();
+        s.until(|a| a.home.read);
+        assert!(s.0.home.often.is_empty());
+    }
 
     #[test]
     fn times_are_said_the_short_way() {
