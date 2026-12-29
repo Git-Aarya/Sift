@@ -290,6 +290,70 @@ fn turning() {
     }
 }
 
+/// A camera that doesn't say which way up it was held.
+fn from_camera(d: &Dir, little: bool) -> PathBuf {
+    let p = picture(d, "camera.jpg", 120, 80);
+    let two = |v: u16| if little { v.to_le_bytes() } else { v.to_be_bytes() };
+    let four = |v: u32| if little { v.to_le_bytes() } else { v.to_be_bytes() };
+    let mut t = if little { b"II".to_vec() } else { b"MM".to_vec() };
+    t.extend(two(42));
+    t.extend(four(8));
+    t.extend(two(2));
+    for (name, len, at) in [(272, 6, 38), (306, 20, 44)] {
+        t.extend([two(name), two(2)].concat());
+        t.extend([four(len), four(at)].concat());
+    }
+    t.extend([0; 4]);
+    t.extend(b"Canon\x002026:12:28 20:00:00\0!");
+    let mut b = fs::read(&p).unwrap();
+    assert!(b[2..4] == [0xff, 0xe0] && !b.windows(6).any(|w| w == b"Exif\0\0"));
+    let at = 4 + u16::from_be_bytes([b[4], b[5]]) as usize;
+    // Some leave a gap in front of it.
+    let mut block = b"\xff\xff\xff\xe1".to_vec();
+    block.extend((t.len() as u16 + 8).to_be_bytes());
+    block.extend(b"Exif\0\0");
+    block.extend(t);
+    b.splice(at..at, block);
+    fs::write(&p, b).unwrap();
+    p
+}
+
+#[test]
+fn turning_what_a_camera_wrote() {
+    for little in [true, false] {
+        let d = Dir::new(&format!("camera-{little}"));
+        let p = from_camera(&d, little);
+        quiet(|c| rotate(&p, 1, c)).unwrap();
+        let l = look(&p, 999, 999, 0).unwrap();
+        assert_eq!((l.w, l.h), (80, 120));
+        let b = fs::read(&p).unwrap();
+        let all: Vec<usize> = b.windows(6).enumerate().filter(|w| w.1 == b"Exif\0\0").map(|w| w.0).collect();
+        assert_eq!(all.len(), 1, "what the camera wrote and the direction are in one place");
+        // In the right order, and everything still finds what it belongs to.
+        let t = &b[all[0] + 6..];
+        let two = |i: usize| if little { u16::from_le_bytes([t[i], t[i + 1]]) } else { u16::from_be_bytes([t[i], t[i + 1]]) } as usize;
+        let list = if little { two(4) } else { two(6) };
+        assert_eq!((two(list), two(list + 2), two(list + 14), two(list + 26)), (3, 272, 274, 306));
+        assert!(t[if little { two(list + 10) } else { two(list + 12) }..].starts_with(b"Canon\0"));
+        assert!(t[if little { two(list + 34) } else { two(list + 36) }..].starts_with(b"2026:12:28"));
+        quiet(|c| rotate(&p, 3, c)).unwrap();
+        assert_eq!((look(&p, 999, 999, 0).unwrap().w, fs::read(&p).unwrap().len()), (120, b.len()));
+    }
+    // Without anything from a camera, the block that has to come first still does.
+    let d = Dir::new("camera-none");
+    let p = picture(&d, "a.jpg", 120, 80);
+    quiet(|c| rotate(&p, 1, c)).unwrap();
+    assert_eq!((fs::read(&p).unwrap()[2..4].to_vec(), look(&p, 999, 999, 0).unwrap().h), (vec![0xff, 0xe0], 120));
+}
+
+#[test]
+fn a_long_way_down() {
+    let d = Dir::new("deep-list");
+    let body: String = (0..20_000).map(|n| format!("<w:p><w:pPr><w:numPr><w:ilvl w:val=\"{n}\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr><w:r><w:t>x</w:t></w:r></w:p>")).collect();
+    let z = tags::zip(&[("word/document.xml", format!("<w:document><w:body>{body}</w:body></w:document>").as_bytes())]).unwrap();
+    assert_eq!(docx::read(&d.file("deep.docx", z)).unwrap().len(), 1);
+}
+
 #[test]
 fn drawings() {
     let d = Dir::new("drawings");

@@ -158,6 +158,7 @@ fn word(src: &Path, out: &Path, to: &str, window: &mpsc::Sender<String>, given_u
     let hush = if src.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) { Some(Hush::new(given_up)?) } else { None };
     let app = Obj::start("Word.Application")?;
     let _quit = Quit(app.clone(), true);
+    still_wanted(given_up)?;
     // The title is how its window is found again if it has to be stopped.
     let title = format!("sift-{}-{:p}", std::process::id(), out);
     app.set("Caption", title.as_str())?;
@@ -191,9 +192,15 @@ fn word(src: &Path, out: &Path, to: &str, window: &mpsc::Sender<String>, given_u
     r.map(|_| ())
 }
 
-fn excel(src: &Path, out: &Path, to: &str, window: &mpsc::Sender<String>) -> Res<()> {
+/// Office takes a while to start, and a click on Cancel doesn't.
+fn still_wanted(given_up: &AtomicBool) -> Res<()> {
+    if given_up.load(Ordering::Relaxed) { Err(E_ABORT.into()) } else { Ok(()) }
+}
+
+fn excel(src: &Path, out: &Path, to: &str, window: &mpsc::Sender<String>, given_up: &AtomicBool) -> Res<()> {
     let app = Obj::start("Excel.Application")?;
     let _quit = Quit(app.clone(), true);
+    still_wanted(given_up)?;
     if let Ok(h) = app.number("Hwnd") {
         let _ = window.send(format!("#{h}"));
     }
@@ -211,16 +218,54 @@ fn excel(src: &Path, out: &Path, to: &str, window: &mpsc::Sender<String>) -> Res
     r.map(|_| ())
 }
 
-fn powerpoint(src: &Path, out: &Path, to: &str) -> Res<()> {
+/// Whether a presentation has a password. PowerPoint can't be told to give up in that case. It asks
+/// for the password in a window that nobody sees.
+fn is_locked(src: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(src) else { return false };
+    let mut b = vec![0; 8];
+    // New ones are a ZIP, unless they are locked. Then they are in the same container as old ones.
+    if f.read_exact(&mut b).is_err() || b[..4] != [0xd0, 0xcf, 0x11, 0xe0] || f.read_to_end(&mut b).is_err() {
+        return false;
+    }
+    let name: Vec<u8> = "EncryptedPackage".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    // What an old one says about who worked on it last begins with one of two numbers.
+    let user = |w: &[u8]| w[..4] == [0, 0, 0xf6, 0x0f] && w[8..] == [0x14, 0, 0, 0, 0xdf, 0xc4, 0xd1, 0xf3];
+    b.windows(name.len()).any(|w| w == name) || b.windows(16).any(user)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn locked_presentations() {
+        let p = std::env::temp_dir().join(format!("locked-show-{}", std::process::id()));
+        let is_locked = |parts: &[&[u8]]| {
+            std::fs::write(&p, parts.concat()).unwrap();
+            super::is_locked(&p)
+        };
+        let (old, name) = (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1".as_slice(), "EncryptedPackage".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>());
+        let user = b"\0\0\xf6\x0f\x20\0\0\0\x14\0\0\0";
+        assert!(is_locked(&[old, b"abc", &name, b"abc"]) && is_locked(&[old, b"abc", user, b"\xdf\xc4\xd1\xf3"]));
+        assert!(!is_locked(&[old, b"abc", user, b"\x5f\xc0\x91\xe3"]) && !is_locked(&[b"PK\x03\x04 1234", &name]) && !is_locked(&[b""]));
+        std::fs::remove_file(&p).unwrap();
+    }
+}
+
+fn powerpoint(src: &Path, out: &Path, to: &str, given_up: &AtomicBool) -> Res<()> {
     // There is only ever one PowerPoint, so this can be the one someone is working in.
     let app = Obj::start("PowerPoint.Application")?;
     let shows = app.child("Presentations")?;
     let _quit = Quit(app.clone(), shows.number("Count")? == 0);
+    still_wanted(given_up)?;
     let before = app.number("AutomationSecurity").unwrap_or(1);
     app.set("AutomationSecurity", 3)?;
     let show = shows.call("Open", vec![("FileName", text(src)), ("ReadOnly", (-1).into()), ("Untitled", 0.into()), ("WithWindow", 0.into())]).and_then(object);
     let _ = app.set("AutomationSecurity", before);
     let show = show?;
+    if let Err(e) = still_wanted(given_up) {
+        let _ = show.call("Close", vec![]);
+        return Err(e);
+    }
     let format = match to {
         "pdf" => 32,
         "odp" => 35,
@@ -268,6 +313,9 @@ pub fn convert(engine: Engine, src: &Path, out: &Path, to: &str, c: &Control) ->
         Engine::PowerPoint => "PowerPoint",
         _ => "Word",
     };
+    if engine == Engine::PowerPoint && is_locked(src) {
+        return Err(Error::Unreadable("This presentation has a password. Take that off in PowerPoint first.".into()));
+    }
     (c.progress)(-1.0);
     let (src, dest, kind) = (own_copy(src, out)?, out.to_path_buf(), to.to_string());
     let (done, wait) = mpsc::channel();
@@ -277,8 +325,8 @@ pub fn convert(engine: Engine, src: &Path, out: &Path, to: &str, c: &Control) ->
     // On a thread of its own, since a call into Office only returns when Office feels like it.
     std::thread::spawn(move || {
         let r = match engine {
-            Engine::Excel => excel(&src, &dest, &kind, &window),
-            Engine::PowerPoint => powerpoint(&src, &dest, &kind),
+            Engine::Excel => excel(&src, &dest, &kind, &window, &stopped),
+            Engine::PowerPoint => powerpoint(&src, &dest, &kind, &stopped),
             _ => word(&src, &dest, &kind, &window, &stopped),
         };
         let _ = done.send(r);
@@ -293,11 +341,16 @@ pub fn convert(engine: Engine, src: &Path, out: &Path, to: &str, c: &Control) ->
         let late = start.elapsed() > Duration::from_secs(600);
         if late || c.check().is_err() {
             given_up.store(true, Ordering::Relaxed);
-            if let Some(t) = title.try_iter().last() {
-                stop(&t);
+            // It lets go of the files once it is gone. When it is only just starting, it can't be
+            // found before it has a window.
+            for _ in 0..50 {
+                if let Some(t) = title.try_iter().last() {
+                    stop(&t);
+                }
+                if !matches!(wait.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)) {
+                    break;
+                }
             }
-            // It lets go of the files once it is gone.
-            let _ = wait.recv_timeout(Duration::from_secs(5));
             break Err(if late { Error::Other(format!("{app} took too long, so it was stopped.")) } else { Error::Cancelled });
         }
     };
@@ -358,7 +411,7 @@ fn gather(page: &Path) -> Result<()> {
             "gif" => "gif",
             _ => "",
         };
-        let data = (!kind.is_empty() && !name.contains("..") && !name.contains(':')).then(|| std::fs::read(dir.join(name.replace("%20", " "))).ok()).flatten();
+        let data = (!kind.is_empty() && !name.contains("..") && !name.contains(':') && !name.starts_with(['/', '\\'])).then(|| std::fs::read(dir.join(name.replace("%20", " "))).ok()).flatten();
         match data {
             Some(d) => out.push_str(&format!("data:image/{kind};base64,{}", markup::base64(&d))),
             None => out.push_str(name),

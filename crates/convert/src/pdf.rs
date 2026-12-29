@@ -433,6 +433,10 @@ impl<'a> Reader<'a> {
                 let size = |k, or| self.int(&p, k).unwrap_or(or);
                 let pixel = (size("Colors", 1).checked_mul(size("BitsPerComponent", 8))?).div_ceil(8).max(1);
                 let row = size("Columns", 1).checked_mul(size("Colors", 1))?.checked_mul(size("BitsPerComponent", 8))?.div_ceil(8);
+                // Only a row that is really there.
+                if row > data.len() {
+                    return None;
+                }
                 data = unfilter(&data, row, pixel);
             }
         }
@@ -693,6 +697,23 @@ mod tests {
         assert_eq!(a.len(), 5);
         assert!(Parser::new(b"<</A", 0).obj(0).is_err());
         assert!(Parser::new(&b"[".repeat(5000), 0).obj(0).is_err(), "too deep");
+    }
+
+    #[test]
+    fn endless_rows() {
+        let packed = {
+            use std::io::Write;
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            z.write_all(&[2, 1, 1, 1, 0, 0, 0, 0]).unwrap();
+            z.finish().unwrap()
+        };
+        for columns in ["1000000000000", "18446744073709551615", "3"] {
+            let mut b = b"%PDF-1.5\n".to_vec();
+            b.extend(format!("1 0 obj\n<</Type/XRef/Size 2/W[1 1 1]/Root 1 0 R/Filter/FlateDecode/DecodeParms<</Predictor 12/Columns {columns}>>/Length {}>>stream\n", packed.len()).bytes());
+            b.extend(&packed);
+            b.extend(b"\nendstream\nendobj\nstartxref\n9\n%%EOF");
+            assert!(Reader::open(&b).map_or(true, |r| r.pages().is_empty()));
+        }
     }
 
     /// A small document with shared resources, a link between its pages and a wrong table.

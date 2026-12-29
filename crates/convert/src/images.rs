@@ -455,6 +455,11 @@ fn details(b: &[u8]) -> Option<(usize, usize)> {
     let mut at = 2;
     while b.get(at) == Some(&0xff) {
         let marker = *b.get(at + 1)?;
+        if marker == 0xff {
+            // There can be any number of these in between.
+            at += 1;
+            continue;
+        }
         if matches!(marker, 0xda | 0xd9) {
             break;
         }
@@ -486,11 +491,63 @@ fn direction(b: &[u8]) -> Option<(usize, u8)> {
     for i in 0..short(list)? as usize {
         let at = list + 2 + 12 * i;
         if short(at)? == 274 && short(at + 2)? == 3 {
+            // Some write a zero when they don't know.
             let v = short(at + 8)?;
-            return (1..=8).contains(&v).then(|| (base + at + 8 + usize::from(!little), v as u8));
+            return (v <= 8).then(|| (base + at + 8 + usize::from(!little), v.max(1) as u8));
         }
     }
     None
+}
+
+/// Makes room for the direction in a JPEG that doesn't have it. What the camera wrote stays where it
+/// is, since much of it says where something else is. Only the list of it moves to the end.
+fn with_direction(b: &[u8]) -> Option<Vec<u8>> {
+    let mut out = b.to_vec();
+    let Some((start, end)) = details(b) else {
+        // The block that has to be the first one stays that.
+        let first = b.get(2..4)? == [0xff, 0xe0];
+        let at = if first { 4 + u16::from_be_bytes(b.get(4..6)?.try_into().ok()?) as usize } else { 2 };
+        if at > b.len() {
+            return None;
+        }
+        out.splice(at..at, bare::upright(1));
+        return Some(out);
+    };
+    let t = b.get(start + 10..end)?;
+    let little = t.starts_with(b"II");
+    let short = |b: &[u8], i: usize| {
+        let v: [u8; 2] = b.get(i..i + 2)?.try_into().ok()?;
+        Some(if little { u16::from_le_bytes(v) } else { u16::from_be_bytes(v) })
+    };
+    let v: [u8; 4] = t.get(4..8)?.try_into().ok()?;
+    let list = if little { u32::from_le_bytes(v) } else { u32::from_be_bytes(v) } as usize;
+    let n = short(t, list)?;
+    let rows = t.get(list + 2..list + 2 + 12 * n as usize)?;
+    let next = t.get(list + 2 + rows.len()..list + 6 + rows.len())?;
+    let names: Vec<u16> = rows.chunks_exact(12).filter_map(|r| short(r, 0)).collect();
+    if names.contains(&274) {
+        return None;
+    }
+    let mut new = if t.len() % 2 == 1 { vec![0] } else { vec![] };
+    let place = ((t.len() + new.len()) as u32, if little { u32::to_le_bytes } else { u32::to_be_bytes });
+    let two = |v: u16| if little { v.to_le_bytes() } else { v.to_be_bytes() };
+    let at = 12 * names.iter().position(|&t| t > 274).unwrap_or(names.len());
+    new.extend(two(n.checked_add(1)?));
+    new.extend(&rows[..at]);
+    // Number 274, one short number, which is a 1.
+    for v in [two(274), two(3)] {
+        new.extend(v);
+    }
+    new.extend((place.1)(1));
+    new.extend(two(1));
+    new.extend([0, 0]);
+    new.extend(&rows[at..]);
+    new.extend(next);
+    let len = u16::try_from(end - start - 2 + new.len()).ok()?;
+    out.splice(end..end, new);
+    out[start + 2..start + 4].copy_from_slice(&len.to_be_bytes());
+    out[start + 14..start + 18].copy_from_slice(&(place.1)(place.0));
+    Some(out)
 }
 
 /// Takes over camera, date and place from the original. The new picture is already upright.
@@ -519,21 +576,23 @@ pub fn rotate(src: &Path, turn: u8, out: &Path, c: &Control) -> Result<()> {
             return Err(bad());
         }
         if direction(&b).is_none() {
-            b.splice(2..2, bare::upright(1));
+            b = with_direction(&b).unwrap_or(b);
         }
-        let (at, mut v) = direction(&b).ok_or_else(bad)?;
-        for _ in 0..turn {
-            v = [0, 6, 7, 8, 5, 2, 3, 4, 1][v as usize];
+        if let Some((at, mut v)) = direction(&b) {
+            for _ in 0..turn {
+                v = [0, 6, 7, 8, 5, 2, 3, 4, 1][v as usize];
+            }
+            b[at] = v;
+            c.check()?;
+            fs::write(out, b)?;
+            return Ok(());
         }
-        b[at] = v;
-        c.check()?;
-        fs::write(out, b)?;
-        return Ok(());
     }
     if d.FrameCount()? > 1 {
         return Err(Error::Other("Pictures with several frames can't be turned.".into()));
     }
-    write(out, &e, pixels(&d.cast()?, None, turn, BitmapAlphaMode::Straight)?, Quality::Best)
+    write(out, &e, pixels(&d.cast()?, None, turn, BitmapAlphaMode::Straight)?, Quality::Best)?;
+    if e == "jpg" { copy_details(src, out) } else { Ok(()) }
 }
 
 /// Everything in a picture that is already open.

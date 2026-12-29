@@ -93,6 +93,14 @@ impl Job {
         }
     }
 }
+impl Job {
+    /// Whether anything in it is still running.
+    fn is_busy(&self) -> bool {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let size = std::mem::size_of_val(&info) as u32;
+        unsafe { QueryInformationJobObject(Some(self.0), JobObjectBasicAccountingInformation, &mut info as *mut _ as *mut _, size, None) }.is_ok() && info.ActiveProcesses > 0
+    }
+}
 impl Drop for Job {
     fn drop(&mut self) {
         unsafe {
@@ -122,12 +130,17 @@ fn run(exe: &Path, args: &[OsString], dir: &Path, most: Duration, c: &Control, m
         }
     });
     let start = Instant::now();
+    let mut ended = None;
     loop {
         while let Ok(l) = rx.try_recv() {
             line(&l);
         }
-        if let Some(s) = child.try_wait()? {
-            return Ok(s.success());
+        if ended.is_none() {
+            ended = child.try_wait()?.map(|s| (s.success(), Instant::now()));
+        }
+        // It can leave the work to another one that it started, which ends together with the job.
+        if let Some((well, _)) = ended.filter(|e| !job.is_busy() || e.1.elapsed() > Duration::from_secs(60)) {
+            return Ok(well);
         }
         c.check()?;
         if start.elapsed() > most {
@@ -160,18 +173,35 @@ fn url(p: &Path) -> String {
 /// still found where they were.
 fn harmless(src: &Path, dir: &Path) -> Result<PathBuf> {
     let html = super::decode_text(&fs::read(src)?);
-    let low = html.to_ascii_lowercase();
-    let after = |tag: &str| {
-        let i = low.find(tag)?;
-        // Not "<header>".
-        let next = *low.as_bytes().get(i + tag.len())?;
-        (next == b'>' || next.is_ascii_whitespace()).then(|| low[i..].find('>').map(|e| i + e + 1)).flatten()
-    };
-    let at = after("<head").or_else(|| after("<html")).or_else(|| after("<!doctype")).unwrap_or(0);
+    let at = beginning(&html);
     let rules = format!("<base href=\"{}/\"><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'\">", url(super::parent(src)));
     let copy = dir.join("page.html");
     fs::write(&copy, format!("\u{feff}{}{rules}{}", &html[..at], &html[at..]))?;
     Ok(copy)
+}
+
+/// Where a page begins: behind the line that says what kind of page it is, and comments before that.
+/// Rules only count when nothing at all comes before them, and never inside of a comment.
+fn beginning(html: &str) -> usize {
+    let mut at = 0;
+    loop {
+        let rest = html[at..].trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+        let i = html.len() - rest.len();
+        if let Some(b) = rest.strip_prefix("<!--") {
+            // The way browsers read them, which is not how they are meant to be written.
+            let end = match b {
+                b if b.starts_with('>') => Some(1),
+                b if b.starts_with("->") => Some(2),
+                b => ["-->", "--!>"].iter().filter_map(|e| Some(b.find(e)? + e.len())).min(),
+            };
+            let Some(end) = end else { return at };
+            at = i + 4 + end;
+        } else if rest.get(..9).is_some_and(|d| d.eq_ignore_ascii_case("<!doctype")) {
+            return rest.find('>').map_or(at, |e| i + e + 1);
+        } else {
+            return at;
+        }
+    }
 }
 
 /// Prints a web page to a PDF. Scripts are off and there is no network.
@@ -195,15 +225,33 @@ pub fn edge(src: &Path, dir: &Path, out: &Path, t: &Tools, c: &Control) -> Resul
         url(&page).into(),
     ];
     run(exe, &args, dir, Duration::from_secs(120), c, |_| {})?;
-    // Its first process can end before the file is complete.
-    for _ in 0..50 {
-        if fs::metadata(out).is_ok_and(|m| m.len() > 0) {
-            return Ok(());
-        }
-        c.check()?;
-        std::thread::sleep(Duration::from_millis(100));
+    // A PDF says where it ends.
+    let b = fs::read(out).unwrap_or_default();
+    if b[b.len().saturating_sub(64)..].windows(5).any(|w| w == b"%%EOF") {
+        return Ok(());
     }
     Err(Error::Other("Microsoft Edge couldn't print this page.".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::beginning;
+
+    #[test]
+    fn rules_come_first() {
+        let at = |s: &'static str| &s[beginning(s)..];
+        assert_eq!(at("<!DOCTYPE html>\n<html><head>"), "\n<html><head>");
+        assert_eq!(at("\r\n <!-- saved -->\n<!doctype html PUBLIC \"x\"><p>"), "<p>");
+        // Nothing that looks like the beginning of a page counts inside of a comment, and none of
+        // them is longer than a browser thinks.
+        assert_eq!(at("<!-- <head> --><script>x</script>"), "<script>x</script>");
+        for odd in ["<!--><script>-->", "<!---><script>-->", "<!-- --!><script>-->"] {
+            assert_eq!(at(odd), "<script>-->", "{odd}");
+        }
+        for all in ["<!-- <head>", "<p><!DOCTYPE html>", "\u{a0}<!DOCTYPE html>", "<!doctype html", ""] {
+            assert_eq!(at(all), all);
+        }
+    }
 }
 
 pub fn libreoffice(src: &Path, dir: &Path, out: &Path, to: &str, t: &Tools, c: &Control) -> Result<()> {

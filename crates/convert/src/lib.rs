@@ -547,10 +547,12 @@ pub fn rotate(image: &Path, quarter_turns: u8, c: &Control) -> Result<()> {
     images::rotate(image, quarter_turns % 4, &out, c)?;
     c.check()?;
     drop(original);
-    // Keeps the file's own dates of creation and its other details.
-    unsafe {
-        use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_IGNORE_MERGE_ERRORS};
-        ReplaceFileW(&HSTRING::from(image.as_os_str()), &HSTRING::from(out.as_os_str()), None, REPLACEFILE_IGNORE_MERGE_ERRORS, None, None)?;
+    // Keeps the file's own date of creation and its other details.
+    let done = archive::swap(image, &out, &temp.0.join("before"));
+    if done.is_err() && !image.exists() {
+        // The picture is in there, so it has to stay.
+        let dir = std::mem::ManuallyDrop::new(temp);
+        return Err(Error::Other(format!("Another program got in the way. The picture is in the folder \u{201c}{}\u{201d} now.", dir.0.display())));
     }
-    Ok(())
+    Ok(done?)
 }

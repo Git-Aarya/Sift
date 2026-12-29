@@ -67,7 +67,7 @@ pub fn read(src: &Path) -> Result<Vec<Block>> {
                             para.list = Some((id.into_owned(), para.list.as_ref().map_or(0, |l| l.1)));
                         }
                     }
-                    "ilvl" => para.list = Some((para.list.take().map_or_else(String::new, |l| l.0), t.attr("val").and_then(|v| v.parse().ok()).unwrap_or(0))),
+                    "ilvl" => para.list = Some((para.list.take().map_or_else(String::new, |l| l.0), t.attr("val").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(8))),
                     "hyperlink" => look.link = t.attrs().find(|(n, _)| n.ends_with(":id")).and_then(|(_, v)| links.get(v)).cloned(),
                     "r" => {
                         in_run = true;
@@ -138,7 +138,7 @@ pub fn read(src: &Path) -> Result<Vec<Block>> {
     let mut list: Vec<(usize, Option<u32>, Vec<Span>)> = Vec::new();
     for (p, block) in out {
         if let Some((id, depth)) = p.list.filter(|_| p.level == 0 && !p.spans.is_empty()) {
-            let start = numbered.get(&(id, depth.min(8))).copied().unwrap_or(false).then_some(1);
+            let start = numbered.get(&(id, depth)).copied().unwrap_or(false).then_some(1);
             list.push((depth, start, p.spans));
             continue;
         }
