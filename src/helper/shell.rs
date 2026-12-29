@@ -13,7 +13,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::NetworkManagement::WNet::*;
 use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::Com::StructuredStorage::{PropVariantToFileTime, PropVariantToStringAlloc, PropVariantToUInt64};
+use windows::Win32::System::Com::StructuredStorage::{PropVariantToDouble, PropVariantToFileTime, PropVariantToStringAlloc, PropVariantToUInt64};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -378,8 +378,18 @@ fn facts(path: &Path) -> Vec<(String, String)> {
                 }
             }
         }
+        let number = |k: PROPERTYKEY| store.GetValue(&k).ok().and_then(|v| PropVariantToDouble(&v).ok());
+        let (north, east) = (number(key(0x0f55cde2_4f49_450d_92c1_dcd16301b1b7, 100)), number(key(0x4679c1b5_844d_4590_baf5_f322231f1b81, 100)));
+        out.extend(north.zip(east).and_then(|(n, e)| place(n, e)).map(|p| ("Place".to_string(), p)));
     }
     out
+}
+
+/// Where a photo was taken, the way maps write it. Cameras without a signal leave zeros behind.
+fn place(north: f64, east: f64) -> Option<String> {
+    let real = (-90.0..=90.0).contains(&north) && (-180.0..=180.0).contains(&east) && (north, east) != (0.0, 0.0);
+    let one = |n: f64, a: char, b: char| format!("{:.5}\u{b0} {}", n.abs(), if n < 0.0 { b } else { a });
+    real.then(|| format!("{}, {}", one(north, 'N', 'S'), one(east, 'E', 'W')))
 }
 
 /// Details for new names, as plain as possible. A date is local time: "20240503101112".

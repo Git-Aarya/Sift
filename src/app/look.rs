@@ -4,6 +4,7 @@
 //! Everything is read by the shell helper, so a broken file can't hurt the window. While someone
 //! moves through a list quickly nothing is loaded at all.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -140,6 +141,8 @@ pub struct View {
     run: u32,
     pub of: Subject,
     pub body: Body,
+    /// Why there is only its icon.
+    pub say: &'static str,
     /// What the file says about itself.
     pub facts: Vec<(String, String)>,
     pub scroll: Scroll,
@@ -220,6 +223,16 @@ fn way(kind: Kind, name: &str) -> Way {
     }
 }
 
+/// Why something that should look like something doesn't. Videos and fonts often have no picture.
+fn no_picture(kind: Kind, ext: &[u8]) -> &'static str {
+    match (kind, &*ext.to_ascii_lowercase()) {
+        (Kind::Image, b"png" | b"jpg" | b"jpeg" | b"jpe" | b"jfif" | b"gif" | b"bmp" | b"ico" | b"tif" | b"tiff" | b"svg") => "It can\u{2019}t be shown. It may be damaged, or not a picture at all.",
+        (Kind::Image, _) => "It can\u{2019}t be shown. Windows may not know this kind of picture, or it is damaged.",
+        (Kind::Pdf, _) => "It can\u{2019}t be shown. It may be damaged or need a password.",
+        _ => "",
+    }
+}
+
 /// Puts what Windows knows about a file into the words people use.
 fn tidy(list: Vec<(String, String)>) -> Vec<(String, String)> {
     let get = |k: &str| list.iter().find(|f| f.0 == k).map(|f| f.1.as_str());
@@ -292,6 +305,7 @@ impl View {
             size: of.size.unwrap_or(0),
             of,
             body: Body::Loading,
+            say: "",
             facts: Vec::new(),
             scroll: Scroll::default(),
             area: Rect::default(),
@@ -672,6 +686,18 @@ impl App {
     /// The file is here: finds the best way to show it.
     fn show_file(&mut self, run: u32) {
         let Some(v) = self.look.view(run) else { return };
+        let Some(file) = v.file.clone().filter(|_| v.of.size == Some(0) && !v.of.ext().eq_ignore_ascii_case(b"log")) else { return self.show_contents(run) };
+        // Links, and what Linux makes up while it is read, say so too although there is something
+        // in them.
+        let empty = move || std::fs::File::open(&file).and_then(|mut f| f.read(&mut [0u8])).is_ok_and(|n| n == 0);
+        self.work.run(empty, move |app, empty| match app.look.view(run) {
+            Some(v) if empty => (v.body, v.say) = (Body::Plain, "This file is empty."),
+            _ => app.show_contents(run),
+        });
+    }
+
+    fn show_contents(&mut self, run: u32) {
+        let Some(v) = self.look.view(run) else { return };
         let Some(file) = v.file.clone() else { return };
         let (kind, ext) = (v.of.kind, v.of.ext().to_ascii_lowercase());
         let way = way(kind, &v.of.name);
@@ -756,6 +782,9 @@ impl App {
                 v.body = Body::Plain;
                 if matches!(tell, Tell::NoPicture { later: true }) {
                     v.try_later(now);
+                }
+                if v.again.is_none() {
+                    v.say = no_picture(v.of.kind, v.of.ext());
                 }
             }
         }
@@ -1079,6 +1108,24 @@ mod tests {
         ] {
             assert_eq!(of(name), want, "{name}");
         }
+    }
+
+    #[test]
+    fn empty_files_say_so() {
+        let mut s = Stage::new("empty-files", &["a.jpg", "b.log", "c.txt"]);
+        for f in ["a.jpg", "b.log", "c.txt"] {
+            std::fs::write(s.1.join(f), b"").unwrap();
+        }
+        s.0.run(Cmd::Refresh);
+        s.settle();
+        s.0.cfg.preview = true;
+        for (i, name, say) in [(0, "a.jpg", "This file is empty."), (2, "c.txt", "This file is empty."), (1, "b.log", "")] {
+            s.0.here_mut().pick_only(i);
+            s.until(|a| a.look.now.as_ref().is_some_and(|v| v.of.name == name && !matches!(v.body, Body::Loading)));
+            let v = s.0.look.now.as_ref().unwrap();
+            assert_eq!((v.say, matches!(v.body, Body::Plain)), (say, !say.is_empty()), "{name}");
+        }
+        assert!(no_picture(Kind::Image, b"PNG").contains("damaged") && no_picture(Kind::Video, b"mp4").is_empty());
     }
 
     #[test]

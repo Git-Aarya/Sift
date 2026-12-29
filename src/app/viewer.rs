@@ -38,6 +38,7 @@ mod part {
     pub const EXPAND: u8 = 15;
     pub const BYTES: u8 = 16;
     pub const HIDE: u8 = 17;
+    pub const PLACE: u8 = 18;
     /// The sheets of a table come from here on.
     pub const SHEETS: u8 = 100;
 }
@@ -100,6 +101,18 @@ fn facts(v: &View) -> Vec<(String, String)> {
     }
     put(if matches!(of.at, At::Disk(_)) { "Folder" } else { "From" }, of.from.clone());
     out
+}
+
+/// The page of a map with a place on it, such as "48.85830\u{b0} N, 2.29450\u{b0} E".
+fn map(place: &str) -> Option<String> {
+    let one = |s: &str| {
+        let (n, side) = s.trim().split_once("\u{b0} ")?;
+        let n: f64 = n.parse().ok()?;
+        Some(if matches!(side, "S" | "W") { -n } else { n })
+    };
+    let (north, east) = place.split_once(',')?;
+    let (north, east) = (one(north)?, one(east)?);
+    Some(format!("https://www.openstreetmap.org/?mlat={north}&mlon={east}#map=15/{north}/{east}"))
 }
 
 /// One line about what is shown.
@@ -436,7 +449,7 @@ impl App {
             _ if matches!(v.body, Body::Offer) => "This file isn\u{2019}t on this PC. Showing it downloads it.",
             _ => "",
         };
-        let say = if matches!((&v.body, &v.of.at), (Body::Offer, At::Inner(Inner::Zip { .. }))) { "It has to be taken out of the archive first." } else { say };
+        let say = if matches!((&v.body, &v.of.at), (Body::Offer, At::Inner(Inner::Zip { .. }))) { "It has to be taken out of the archive first." } else if say.is_empty() { v.say } else { say };
         if !say.is_empty() {
             let f = ui.f.body;
             y += 6.0;
@@ -477,7 +490,15 @@ impl App {
         let mut y = r.y;
         for (k, v) in rows {
             ui.c.text(k, Rect::new(r.x, y, left - 8.0, 18.0), f, Align::Left, c1);
-            let h = ui.para(v, Rect::new(r.x + left, y, r.w - left, 18.0), f, 18.0, 3, Align::Left, c2);
+            let b = Rect::new(r.x + left, y, r.w - left, 18.0);
+            let c2 = if k == "Place" && map(v).is_some() {
+                let (id, w) = (Wid::Look(PLACE), ui.c.measure(v, f).min(b.w));
+                ui.hit_with(id, Rect { w, ..b }, Cursor::Hand, Some("Show it on a map in your browser"));
+                ui.t.link.mix(ui.t.text, ui.glow(id))
+            } else {
+                c2
+            };
+            let h = ui.para(v, b, f, 18.0, 3, Align::Left, c2);
             y += h.max(18.0) + 6.0;
         }
         y - r.y
@@ -739,6 +760,12 @@ impl App {
             EXPAND => self.toggle_look(),
             BYTES => self.look_other(How::Hex),
             HIDE => self.run(Cmd::TogglePreview),
+            PLACE => {
+                let at = self.look.now.as_ref().and_then(|v| map(&v.facts.iter().find(|f| f.0 == "Place")?.1));
+                if let Some(url) = at {
+                    self.open_page(&url);
+                }
+            }
             n if n >= SHEETS => {
                 if let Some(v) = &mut self.look.now {
                     if let Body::Table(g) = &mut v.body {
@@ -1056,7 +1083,16 @@ fn percent(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::percent;
+    use super::{map, percent};
+
+    #[test]
+    fn places_lead_to_a_map() {
+        let page = |s: &str| map(s).unwrap_or_default();
+        assert_eq!(page("48.85830\u{b0} N, 2.29450\u{b0} E"), "https://www.openstreetmap.org/?mlat=48.8583&mlon=2.2945#map=15/48.8583/2.2945");
+        assert!(page("33.85680\u{b0} S, 151.21530\u{b0} E").contains("mlat=-33.8568&mlon=151.2153"));
+        assert!(page("40.68920\u{b0} N, 74.04450\u{b0} W").contains("mlat=40.6892&mlon=-74.0445"));
+        assert_eq!(page("Room 5, second floor"), "");
+    }
 
     #[test]
     fn links_to_files_are_read() {
