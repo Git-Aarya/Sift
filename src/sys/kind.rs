@@ -132,7 +132,7 @@ pub fn of(ext: &[u8]) -> Kind {
         b"exe" | b"com" | b"scr" | b"apk" | b"appimage" | b"ipa" => Kind::App,
         b"msi" | b"msix" | b"appx" | b"msixbundle" | b"appxbundle" | b"msp" | b"deb" | b"rpm" | b"pkg" | b"dmg" => Kind::Installer,
         b"lnk" | b"appref-ms" | b"website" => Kind::Shortcut,
-        b"ttf" | b"otf" | b"ttc" | b"woff" | b"woff2" | b"fon" | b"eot" => Kind::Font,
+        b"ttf" | b"otf" | b"ttc" | b"otc" | b"woff" | b"woff2" | b"fon" | b"eot" => Kind::Font,
         b"obj" | b"stl" | b"fbx" | b"gltf" | b"glb" | b"blend" | b"3ds" | b"dae" | b"ply" | b"usdz" | b"3mf" | b"step" | b"stp" | b"iges" | b"dwg" | b"dxf" | b"skp" | b"sldprt" | b"sldasm" | b"f3d" | b"max" | b"c4d" => Kind::Model,
         b"iso" | b"img" | b"vhdx" | b"vmdk" | b"vdi" | b"qcow2" | b"wim" | b"esd" => Kind::DiskImage,
         b"epub" | b"mobi" | b"azw" | b"azw3" | b"fb2" | b"djvu" | b"cbz" | b"cbr" => Kind::Ebook,

@@ -240,12 +240,13 @@ fn way(kind: Kind, name: &str) -> Way {
     }
 }
 
-/// Why something that should look like something doesn't. Videos and fonts often have no picture.
+/// Videos often have no picture. For documents, fonts and images, explain what went wrong.
 fn no_picture(kind: Kind, ext: &[u8]) -> &'static str {
     match (kind, &*ext.to_ascii_lowercase()) {
         (Kind::Image, b"png" | b"jpg" | b"jpeg" | b"jpe" | b"jfif" | b"gif" | b"bmp" | b"ico" | b"tif" | b"tiff" | b"svg") => "It can\u{2019}t be shown. It may be damaged, or not a picture at all.",
         (Kind::Image, _) => "It can\u{2019}t be shown. Windows may not know this kind of picture, or it is damaged.",
         (Kind::Pdf, _) => "It can\u{2019}t be shown. It may be damaged or need a password.",
+        (Kind::Font, _) => "Windows couldn\u{2019}t read this font. It may be damaged or in a format Windows doesn\u{2019}t support.",
         _ => "",
     }
 }
