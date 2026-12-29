@@ -41,6 +41,11 @@ impl World {
     }
     /// Somewhere that can disappear or be slow, so nothing should wait for it.
     pub fn is_slow(&self, p: &Path) -> bool {
-        p.as_os_str().as_encoded_bytes().starts_with(b"\\\\") || self.drive_of(p).is_some_and(|d| matches!(d.kind, DriveKind::Network | DriveKind::Optical))
+        p.as_os_str().as_encoded_bytes().starts_with(b"\\\\")
+            || match self.drive_of(p) {
+                Some(d) => matches!(d.kind, DriveKind::Network | DriveKind::Optical),
+                // The very first folder is opened before anybody has looked at the drives.
+                None => self.drives.is_empty() && drives::is_far(p),
+            }
     }
 }

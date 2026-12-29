@@ -109,14 +109,24 @@ fn bus(name: &str) -> Option<STORAGE_BUS_TYPE> {
     }
 }
 
+/// The drive a path is on, and the number Windows has for its kind. The drive itself isn't asked.
+fn kind_of(p: &Path) -> Option<(String, u32)> {
+    let b = p.as_os_str().as_encoded_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| {
+        let root = format!("{}:\\", b[0] as char);
+        let kind = unsafe { GetDriveTypeW(Wide::new(&root).ptr()) };
+        (root, kind)
+    })
+}
+
 /// Whether a path is on a disk that nobody takes away. Only there may something hold on to it.
 pub fn stays(p: &Path) -> bool {
-    let b = p.as_os_str().as_encoded_bytes();
-    if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
-        return false;
-    }
-    let root = format!("{}:\\", b[0] as char);
-    matches!(unsafe { GetDriveTypeW(Wide::new(&root).ptr()) }, 3 | 6) && !from_outside(&root)
+    kind_of(p).is_some_and(|(root, kind)| matches!(kind, 3 | 6) && !from_outside(&root))
+}
+
+/// Whether a path is on a network drive or a disc, which can take their time.
+pub fn is_far(p: &Path) -> bool {
+    kind_of(p).is_some_and(|k| matches!(k.1, 4 | 5))
 }
 
 /// Whether a drive has a letter right now, without asking the drive itself.
