@@ -111,6 +111,10 @@ impl Menu {
     pub fn renew(&mut self, owner: Wid, items: Vec<Item>) {
         if let [level] = &mut self.levels[..] {
             if self.owner == owner {
+                // Windows can add formats above the item already chosen with the keyboard.
+                level.picked = level.picked.and_then(|i| level.items.get(i))
+                    .and_then(|old| items.iter().position(|item| item.label == old.label && item.can_pick()));
+                self.rest = None;
                 level.items = items;
             }
         }
@@ -970,6 +974,20 @@ impl App {
 mod tests {
     use super::super::stage::Stage;
     use super::*;
+
+    #[test]
+    fn new_menu_keeps_other_file_selected() {
+        let mut s = Stage::new("menu-late", &[]);
+        let owner = Wid::Do(Cmd::NewMenu);
+        s.0.open_menu(s.0.new_items(), Rect::default(), owner);
+        s.0.menu_key(Key::parse("End").unwrap());
+        s.0.new_kinds = Some(vec![("Drawing".into(), "zqd".into())]);
+        let items = s.0.new_items();
+        let m = s.0.menu.as_mut().unwrap();
+        m.renew(owner, items);
+        let l = &m.levels[0];
+        assert_eq!(l.picked, Some(l.items.len() - 1));
+    }
 
     #[test]
     fn programs_add_to_the_new_menu() {
