@@ -129,6 +129,7 @@ Right-click a file and choose "Convert to". Only types that really work on this 
 - One box (Ctrl+K) for files, folders, programs, commands, settings, notes, and what is in your accounts
 - Filters such as `kind:image`, `ext:pdf`, `size:>10mb`, `date:week`, `modified:march`, `in:work`, `-draft`, also as buttons on the page with the results
 - Search inside files with `text:invoice`, including PDF, Office and RTF documents
+- Words work without their accents: `cafe` finds "Café"
 - Smart folders: save a search in the sidebar and it stays up to date
 
 ## Organising
