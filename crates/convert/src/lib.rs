@@ -41,6 +41,7 @@ pub use data::decode_text;
 pub use images::{look, Look};
 pub use media::play;
 pub use peek::{peek, How, Peek, Said, Sheet, Text};
+pub use specimen::font_sample;
 pub use words::words;
 use routes::{Engine, Step};
 

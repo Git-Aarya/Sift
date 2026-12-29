@@ -49,7 +49,22 @@ fn check_tables(data: &[u8], page: u32) -> Result<()> {
     Ok(())
 }
 
+/// Name, alphabet and a sentence in several sizes, or a grid of signs.
 pub fn draw(src: &Path, w: u32, h: u32, page: u32) -> Result<Look> {
+    let w = w.min(1600).min((h * 4 + 1) / 3);
+    let h = h.min((w * 3 + 2) / 4);
+    open(src, w, h, page, |c, face, ui| c.layout(face, ui))
+}
+
+/// Two letters that show what a font is like at the size of an icon, or a few of its signs.
+pub fn font_sample(src: &Path, size: u32) -> Result<Look> {
+    let w = size.clamp(16, 1024);
+    open(src, w, w * 3 / 4, 0, |c, face, _| c.sample(face))
+}
+
+type Paint = fn(&mut Card, &IDWriteFontFace3, &IDWriteFontFace3) -> Result<()>;
+
+fn open(src: &Path, w: u32, h: u32, page: u32, paint: Paint) -> Result<Look> {
     let file = File::open(src)?;
     let len = file.metadata()?.len();
     if !(12..=LIMIT).contains(&len) {
@@ -57,19 +72,17 @@ pub fn draw(src: &Path, w: u32, h: u32, page: u32) -> Result<Look> {
     }
     let mut data = vec![0; len as usize];
     file.take(LIMIT).read_exact(&mut data).map_err(|_| bad())?;
-    let w = w.min(1600).min((h * 4 + 1) / 3);
-    let h = h.min((w * 3 + 2) / 4);
     unsafe {
         let dw: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let loader = dw.CreateInMemoryFontFileLoader()?;
         dw.RegisterFontFileLoader(&loader)?;
-        let result = render(&dw, &loader, data, w, h, page);
+        let result = render(&dw, &loader, data, w, h, page, paint);
         let _ = dw.UnregisterFontFileLoader(&loader);
         result.map_err(|_| bad())
     }
 }
 
-fn render(dw: &IDWriteFactory5, loader: &IDWriteInMemoryFontFileLoader, data: Vec<u8>, w: u32, h: u32, page: u32) -> Result<Look> {
+fn render(dw: &IDWriteFactory5, loader: &IDWriteInMemoryFontFileLoader, data: Vec<u8>, w: u32, h: u32, page: u32, paint: Paint) -> Result<Look> {
     unsafe {
         let ptr = data.as_ptr().cast();
         let size = data.len() as u32;
@@ -112,7 +125,7 @@ fn render(dw: &IDWriteFactory5, loader: &IDWriteInMemoryFontFileLoader, data: Ve
         let family = collection.GetFontFamily(index)?;
         let ui = family.GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)?.CreateFontFace()?.cast()?;
         let mut card = Card { dw, image: Look { w, h, pages, px: vec![255; (w * h * 4) as usize] } };
-        card.layout(&face, &ui)?;
+        paint(&mut card, &face, &ui)?;
         Ok(card.image)
     }
 }
@@ -174,7 +187,9 @@ impl Card<'_> {
             line(ui, &info, 24., 147., true, true)?;
         }
         if !latin {
-            return self.grid(face, margin, width);
+            let (cols, rows) = if width < 340 { (10, 6) } else { (14, 8) };
+            let top = self.image.h as i32 / 4;
+            return self.grid(face, margin, top, self.image.h as i32 - top - margin, cols, rows);
         }
         for (text, y) in [(UPPER, 226.), (LOWER, 285.), ("0123456789  . , : ; ! ?  & @ # $ %  ( ) + -", 344.)] {
             line(face, text, 50., y, false, true)?;
@@ -192,7 +207,19 @@ impl Card<'_> {
         Ok(())
     }
 
-    fn grid(&mut self, face: &IDWriteFontFace3, margin: i32, width: i32) -> Result<()> {
+    fn sample(&mut self, face: &IDWriteFontFace3) -> Result<()> {
+        let (w, h) = (self.image.w as i32, self.image.h as i32);
+        let letters = glyphs(face, "Aa")?;
+        let symbol = unsafe { face.IsSymbolFont().as_bool() };
+        if !symbol && !letters.contains(&0) && self.paint(face, &letters, h as f32 * 0.62, w / 12, h / 2, w - w / 6, false, true, true)? {
+            return Ok(());
+        }
+        self.grid(face, w / 10, h / 10, h - h / 5, 3, 2)
+    }
+
+    /// The first signs of a font, between two margins at the sides.
+    fn grid(&mut self, face: &IDWriteFontFace3, margin: i32, top: i32, height: i32, cols: i32, rows: i32) -> Result<()> {
+        let width = self.image.w as i32 - margin * 2;
         let mut n = 0;
         unsafe { let _ = face.GetUnicodeRanges(None, &mut n); }
         if n == 0 || n > 65536 {
@@ -200,10 +227,6 @@ impl Card<'_> {
         }
         let mut ranges = vec![DWRITE_UNICODE_RANGE::default(); n as usize];
         unsafe { face.GetUnicodeRanges(Some(&mut ranges), &mut n)? };
-        let cols = if width < 340 { 10 } else { 14 };
-        let rows = if cols == 10 { 6 } else { 8 };
-        let top = self.image.h as i32 / 4;
-        let height = self.image.h as i32 - top - margin;
         let size = (width / cols) as f32 * 0.64;
         let mut count = 0;
         let mut seen = std::collections::HashSet::new();

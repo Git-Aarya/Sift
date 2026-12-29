@@ -742,13 +742,21 @@ fn font_specimens() {
                 assert_eq!(card.pages, other.pages);
                 assert!(card.px != other.px);
             }
+            // Small enough for a grid of files, and still something to see in the middle of it.
+            let small = font_sample(&src, 96).unwrap();
+            assert_eq!((small.w, small.h, small.pages > 1), (96, 72, card.pages > 1));
+            let ink = |x: std::ops::Range<usize>| small.px.chunks_exact(4).enumerate().filter(|(i, p)| x.contains(&(i % 96)) && p[2] < 128).count();
+            assert!(ink(20..76) > 150 && ink(0..8) + ink(88..96) == 0, "{file}");
             for band in card.px.chunks_exact((w * h / 3 * 4) as usize) {
                 assert!(band.chunks_exact(4).filter(|p| p[2] < 128).count() > 80, "{file} {w}");
             }
             if let Some(folder) = std::env::var_os("SIFT_SPECIMENS") {
-                let out = d.0.join(format!("{file}-{w}.png"));
-                images::write(&out, "png", images::Pixels { w, h, data: card.px }, Quality::Best).unwrap();
-                fs::copy(&out, PathBuf::from(folder).join(out.file_name().unwrap())).unwrap();
+                let small = font_sample(&src, w / 4).unwrap();
+                for (name, p) in [("large", card), ("small", small)] {
+                    let out = d.0.join(format!("{file}-{name}-{w}.png"));
+                    images::write(&out, "png", images::Pixels { w: p.w, h: p.h, data: p.px }, Quality::Best).unwrap();
+                    fs::copy(&out, PathBuf::from(&folder).join(out.file_name().unwrap())).unwrap();
+                }
             }
         }
     }
