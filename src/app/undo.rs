@@ -531,7 +531,7 @@ mod tests {
     fn a_new_folder_and_its_name_are_one_step() {
         let mut s = Stage::new("new-and-named", &["a.txt"]);
         let enter = crate::cmd::Key::parse("Enter").unwrap();
-        let mut name = |s: &mut Stage, cmd: Cmd, name: &str| {
+        let name = |s: &mut Stage, cmd: Cmd, name: &str| {
             s.0.run(cmd);
             s.until(|a| a.rename.is_some());
             s.0.rename.as_mut().unwrap().field.set("");
