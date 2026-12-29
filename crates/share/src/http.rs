@@ -414,7 +414,7 @@ fn upload(
 ) -> io::Result<PathBuf> {
     let _dir = open(dir)?;
     let mut free = 0;
-    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(dir.as_os_str()), Some(&mut free), None, None)? }
+    unsafe { GetDiskFreeSpaceExW(&longpath::long(dir), Some(&mut free), None, None)? }
     if len > free {
         return Err(io::ErrorKind::StorageFull.into());
     }
@@ -433,12 +433,7 @@ fn upload(
     for n in 1..=10000 {
         progress.check()?;
         let dst = dir.join(unique(name, n, false));
-        match unsafe {
-            MoveFileW(
-                &HSTRING::from(temp.0.as_os_str()),
-                &HSTRING::from(dst.as_os_str()),
-            )
-        } {
+        match longpath::move_new(&temp.0, &dst) {
             Ok(()) => return Ok(dst),
             Err(e) => {
                 let e: io::Error = e.into();
