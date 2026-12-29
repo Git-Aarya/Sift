@@ -1,7 +1,8 @@
 //! Dragging files to and from other programs.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gfx::Bitmap;
 use windows::core::{Ref, Result, BOOL, HRESULT};
@@ -62,7 +63,7 @@ enum Kept {
 
 #[implement(IDataObject)]
 struct Files {
-    drop: Vec<u8>,
+    drop: Rc<RefCell<Vec<u8>>>,
     kept: RefCell<Vec<(FORMATETC, Kept)>>,
 }
 
@@ -86,7 +87,7 @@ impl IDataObject_Impl for Files_Impl {
         unsafe {
             let f = &*f;
             if f.cfFormat == CF_HDROP.0 && f.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
-                return medium(&self.drop);
+                return medium(&self.drop.borrow());
             }
             let i = self.index(f).ok_or(DV_E_FORMATETC)?;
             match &self.kept.borrow()[i].1 {
@@ -153,6 +154,36 @@ impl IDataObject_Impl for Files_Impl {
 #[implement(IDropSource)]
 struct Source {
     right: bool,
+    /// What the program below the mouse would do.
+    over: Cell<u32>,
+    later: Option<Later>,
+}
+
+/// Files that are only made when they are needed.
+struct Later {
+    fetch: Box<dyn Fn() -> Option<Vec<PathBuf>>>,
+    drop: Rc<RefCell<Vec<u8>>>,
+    busy: Cell<bool>,
+}
+
+impl Later {
+    fn get(&self) -> HRESULT {
+        // Messages arrive while this waits, and some of them ask once more.
+        if self.busy.replace(true) {
+            return S_OK;
+        }
+        let made = (self.fetch)();
+        self.busy.set(false);
+        match made {
+            Some(paths) => {
+                if !paths.is_empty() {
+                    *self.drop.borrow_mut() = data::hdrop(&paths);
+                }
+                DRAGDROP_S_DROP
+            }
+            None => DRAGDROP_S_CANCEL,
+        }
+    }
 }
 
 impl IDropSource_Impl for Source_Impl {
@@ -161,12 +192,16 @@ impl IDropSource_Impl for Source_Impl {
         if escape.as_bool() || keys.0 & other.0 != 0 {
             DRAGDROP_S_CANCEL
         } else if keys.0 & mine.0 == 0 {
-            DRAGDROP_S_DROP
+            match &self.later {
+                Some(l) if self.over.get() != DROPEFFECT_NONE.0 => l.get(),
+                _ => DRAGDROP_S_DROP,
+            }
         } else {
             S_OK
         }
     }
-    fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
+    fn GiveFeedback(&self, over: DROPEFFECT) -> HRESULT {
+        self.over.set(over.0);
         DRAGDROP_S_USEDEFAULTCURSORS
     }
 }
@@ -174,11 +209,11 @@ impl IDropSource_Impl for Source_Impl {
 /// Drags files until the button is let go. Messages keep arriving in the meantime.
 pub fn give(paths: &[PathBuf], right: bool, picture: Option<&Bitmap>) -> Effect {
     unsafe {
-        let d: IDataObject = Files { drop: data::hdrop(paths), kept: RefCell::default() }.into();
+        let d: IDataObject = Files { drop: Rc::new(RefCell::new(data::hdrop(paths))), kept: RefCell::default() }.into();
         if let Some(b) = picture {
             let _ = show_picture(&d, b);
         }
-        let s: IDropSource = Source { right }.into();
+        let s: IDropSource = Source { right, over: Cell::new(0), later: None }.into();
         let mut e = DROPEFFECT_NONE;
         let r = DoDragDrop(&d, &s, DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0), &mut e);
         match e {
@@ -189,6 +224,18 @@ pub fn give(paths: &[PathBuf], right: bool, picture: Option<&Bitmap>) -> Effect 
             _ => Effect::None,
         }
     }
+}
+
+/// Drags files that aren't there yet, because they are still inside an archive or an account.
+/// Once they are let go over a program that takes them, `fetch` makes them and says where they are.
+/// Nothing from it ends the drag, and an empty list means that nobody needs them.
+pub fn give_later(paths: &[PathBuf], fetch: impl Fn() -> Option<Vec<PathBuf>> + 'static) {
+    let drop = Rc::new(RefCell::new(data::hdrop(paths)));
+    let d: IDataObject = Files { drop: drop.clone(), kept: RefCell::default() }.into();
+    let s: IDropSource = Source { right: false, over: Cell::new(0), later: Some(Later { fetch: Box::new(fetch), drop, busy: Cell::new(false) }) }.into();
+    let mut e = DROPEFFECT_NONE;
+    // What is inside stays there, so these are always copies.
+    let _ = unsafe { DoDragDrop(&d, &s, DROPEFFECT_COPY, &mut e) };
 }
 
 /// The picture other programs show next to the mouse.
@@ -297,7 +344,7 @@ mod tests {
         unsafe {
             let _ = OleInitialize(None);
             let paths: Vec<PathBuf> = vec!["C:\\a b.txt".into(), "C:\\é".into()];
-            let d: IDataObject = Files { drop: data::hdrop(&paths), kept: RefCell::default() }.into();
+            let d: IDataObject = Files { drop: Rc::new(RefCell::new(data::hdrop(&paths))), kept: RefCell::default() }.into();
             assert!(data::usable(&d));
             assert_eq!(data::read(&d, true), Data::Files { paths, cut: false });
             // Other formats are kept, as the drag image needs them to be.
@@ -314,6 +361,36 @@ mod tests {
             let _ = all.Next(&mut two, Some(&mut n));
             assert_eq!(n, 2);
             assert!(d.cast::<IStream>().is_err());
+        }
+    }
+
+    #[test]
+    fn files_that_are_made_on_letting_go() {
+        let drop = Rc::new(RefCell::new(data::hdrop(&["C:\\soon.txt".into()])));
+        let d: IDataObject = Files { drop: drop.clone(), kept: RefCell::default() }.into();
+        let asked = Rc::new(Cell::new(0));
+        let n = asked.clone();
+        let fetch = move || {
+            n.set(n.get() + 1);
+            (n.get() < 3).then(|| if n.get() == 1 { vec![PathBuf::from("C:\\made.txt")] } else { Vec::new() })
+        };
+        let s: IDropSource = Source { right: false, over: Cell::new(0), later: Some(Later { fetch: Box::new(fetch), drop, busy: Cell::new(false) }) }.into();
+        let there = |d: &IDataObject| match data::read(d, true) {
+            Data::Files { paths, .. } => paths,
+            other => panic!("{other:?}"),
+        };
+        unsafe {
+            let _ = OleInitialize(None);
+            assert_eq!(s.QueryContinueDrag(false, MK_LBUTTON), S_OK);
+            // Over something that doesn't take files, nothing is made.
+            assert_eq!((s.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0)), asked.get()), (DRAGDROP_S_DROP, 0));
+            let _ = s.GiveFeedback(DROPEFFECT_COPY);
+            assert_eq!(there(&d), [PathBuf::from("C:\\soon.txt")]);
+            assert_eq!(s.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0)), DRAGDROP_S_DROP);
+            assert_eq!((there(&d), asked.get()), (vec![PathBuf::from("C:\\made.txt")], 1));
+            // Nobody needs them, and then it doesn't work.
+            assert_eq!(s.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0)), DRAGDROP_S_DROP);
+            assert_eq!(s.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0)), DRAGDROP_S_CANCEL);
         }
     }
 

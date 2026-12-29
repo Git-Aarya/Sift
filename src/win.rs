@@ -704,6 +704,16 @@ impl Win {
                             a.drop_grab();
                         });
                     }
+                    Act::Carry(files) => {
+                        self.with(|a| (a.giving, a.grab) = (true, Default::default()));
+                        SetTimer(Some(h), DRAG_TIMER, 16, None);
+                        drag::give_later(&files, || win().and_then(|w| unsafe { w.fetch_carried() }));
+                        let _ = KillTimer(Some(h), DRAG_TIMER);
+                        self.with(|a| {
+                            (a.giving, a.over) = (false, None);
+                            a.drop_grab();
+                        });
+                    }
                     Act::WindowsMenu { paths, at } => {
                         let k = self.dpi() * self.app.try_borrow().map(|a| a.cfg.zoom).unwrap_or(1.0);
                         let mut p = POINT { x: (at.0 * k) as i32, y: (at.1 * k) as i32 };
@@ -719,6 +729,33 @@ impl Win {
                     }
                 }
             }
+        }
+    }
+
+    /// Makes what is dragged out of an archive or account, now that it was let go. The window goes
+    /// on in the meantime, and Escape stops it.
+    unsafe fn fetch_carried(&self) -> Option<Vec<PathBuf>> {
+        // In this window they aren't needed.
+        if self.with(|a| a.over.is_some())? {
+            return Some(Vec::new());
+        }
+        let _ = ReleaseCapture();
+        self.with(|a| a.fetch_carried())?;
+        loop {
+            if let Some(end) = self.with(|a| a.carried_so_far())? {
+                return end;
+            }
+            let mut m = MSG::default();
+            if !GetMessageW(&mut m, None, 0, 0).as_bool() {
+                PostQuitMessage(m.wParam.0 as i32);
+                return None;
+            }
+            if m.message == WM_KEYDOWN && m.wParam.0 == 0x1b {
+                self.with(|a| a.stop_carried());
+                return None;
+            }
+            let _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
         }
     }
 
@@ -1275,6 +1312,38 @@ mod tests {
         h.w.act();
         let mut msg = MSG::default();
         assert!(unsafe { PeekMessageW(&mut msg, Some(h.w.hwnd.get()), WM_CLOSE, WM_CLOSE, PM_REMOVE) }.as_bool());
+    }
+
+    #[test]
+    fn files_are_made_while_another_program_waits() {
+        let h = Hidden::new("take-out");
+        let zip = h.dir.join("c.zip");
+        let ctl = archive::Control { cancel: &Default::default(), progress: &|_, _, _| {} };
+        archive::create(&zip, &[h.dir.join("a.txt"), h.dir.join("b.txt")], archive::Format::Zip, archive::Level::Normal, None, &ctl).unwrap();
+        h.w.with(|a| a.go(Place::Archive { file: zip, inner: String::new() }));
+        h.until(|a| a.here().len() == 2 && !a.here().on_disk());
+        let soon = h.w.with(|a| {
+            a.here_mut().pick_only(1);
+            let inner = crate::app::remote::Inner::of(a.here()).unwrap();
+            a.carry(inner);
+            match a.acts.pop() {
+                Some(Act::Carry(files)) => files,
+                other => panic!("{other:?}"),
+            }
+        });
+        let soon = soon.unwrap();
+        unsafe {
+            // Over its own window nothing has to be made.
+            h.w.with(|a| a.drag_over(&soon, 500.0, 300.0, Held::default()));
+            assert_eq!(h.w.fetch_carried(), Some(Vec::new()));
+            h.w.with(|a| a.drag_left());
+            SetTimer(Some(h.w.hwnd.get()), DRAG_TIMER, 16, None);
+            let made = h.w.fetch_carried();
+            let _ = KillTimer(Some(h.w.hwnd.get()), DRAG_TIMER);
+            assert_eq!(made.as_ref(), Some(&soon));
+        }
+        assert_eq!(std::fs::read_to_string(&soon[0]).unwrap(), "b");
+        copies::remove(soon[0].parent().unwrap());
     }
 
     #[test]

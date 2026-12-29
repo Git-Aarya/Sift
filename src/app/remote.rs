@@ -81,6 +81,14 @@ impl Inner {
             _ => None,
         }
     }
+    /// What the files will be called, as far as that is known.
+    pub fn names(&self) -> Vec<String> {
+        let last = |s: &str| connect::safe_file_name(s.trim_end_matches('/').rsplit('/').next().unwrap_or(s));
+        match self {
+            Inner::Zip { inner, .. } => inner.iter().map(|i| last(i)).collect(),
+            Inner::Cloud { items, .. } => items.iter().map(|i| last(&i.name)).collect(),
+        }
+    }
     /// "“a.txt”" or "3 items".
     pub fn what(&self) -> String {
         match self {
@@ -264,7 +272,7 @@ impl App {
         self.fetch(inner, to, then);
     }
 
-    fn fetch(&mut self, inner: Inner, to: PathBuf, then: Then) {
+    pub fn fetch(&mut self, inner: Inner, to: PathBuf, then: Then) {
         match inner {
             Inner::Zip { file, inner } => self.unzip(file, inner, to, then),
             Inner::Cloud { account, items } => self.download(account, items, to, then),
@@ -1181,5 +1189,47 @@ mod tests {
         assert_eq!(names("a"), ["b 5", "y.txt 7"]);
         assert_eq!(names("a/b"), ["x.txt 5"]);
         assert_eq!(rows(&all, Path::new("C:\\z.zip"), "a/b").path(0), PathBuf::from("C:\\z.zip\\a\\b\\x.txt"));
+    }
+
+    #[test]
+    fn another_program_takes_things_out_of_an_archive() {
+        let mut s = Stage::new("carry-out", &["Trip\\a.txt", "Trip\\Day 2\\b.txt"]);
+        let zip = pack(&s, "x.zip", "Trip", None);
+        let place = Place::Archive { file: zip, inner: "Trip".into() };
+        s.0.go(place.clone());
+        s.settle();
+        s.keys("Ctrl+A");
+        let carry = |s: &mut Stage| {
+            let inner = Inner::of(s.0.here()).unwrap();
+            s.0.carry(inner);
+            match s.0.acts.pop() {
+                Some(crate::app::Act::Carry(files)) => files,
+                other => panic!("{other:?}"),
+            }
+        };
+        let files = carry(&mut s);
+        let names: Vec<_> = files.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["Day 2", "a.txt"]);
+        // Only their names are known until somebody wants them.
+        assert!(files.iter().all(|f| !f.exists()) && s.0.carried_so_far().is_none());
+        s.0.fetch_carried();
+        s.settle();
+        let mut made = s.0.carried_so_far().unwrap().unwrap();
+        made.sort();
+        assert_eq!(made, files);
+        assert_eq!(std::fs::read_to_string(files[0].join("b.txt")).unwrap(), "Trip\\Day 2\\b.txt");
+        // Without a job there is no answer to wait for.
+        s.pass(1.0);
+        assert!(s.0.carried_so_far().is_none());
+        s.pass(3.0);
+        assert_eq!(s.0.carried_so_far(), Some(None));
+        crate::app::copies::remove(files[0].parent().unwrap());
+        s.0.drop_grab();
+        assert!(s.0.carried.is_none() && s.0.here().place == place);
+        // Let go in this window, they go straight to where they belong.
+        let files = carry(&mut s);
+        s.0.drag_dropped(crate::sys::data::Data::Files { paths: files.clone(), cut: false }, 5.0, 5.0, Default::default());
+        s.settle();
+        assert!(s.0.carried.is_none() && files.iter().all(|f| !f.exists()));
     }
 }

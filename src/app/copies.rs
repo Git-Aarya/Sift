@@ -92,6 +92,13 @@ fn keep(file: &Path, to: &Path) -> bool {
 /// Removes copies that this window made, or ones that are gone. Whatever is still open in a
 /// program stays until the next time.
 pub fn clean_up(own: bool) {
+    // Another program may still be reading what it was given a moment ago.
+    for e in std::fs::read_dir(given_dir()).into_iter().flatten().flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t.as_secs() > 86_400);
+        if old {
+            remove(&e.path());
+        }
+    }
     let Some(all) = open_dir().parent().map(Path::to_path_buf) else { return };
     for e in std::fs::read_dir(all).into_iter().flatten().flatten() {
         let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
@@ -99,6 +106,11 @@ pub fn clean_up(own: bool) {
             clear(&e.path(), &kept_dir());
         }
     }
+}
+
+/// Where files go that are dragged out of an archive or account into another program.
+pub fn given_dir() -> PathBuf {
+    std::env::temp_dir().join("Sift").join("drag")
 }
 
 /// Removes one window's copies, except what somebody worked on.

@@ -137,6 +137,16 @@ fn effect(fit: Fit, inner: bool, to: &Target, held: Held) -> Effect {
     }
 }
 
+/// Where things go that are dragged out of an archive or account into another program.
+pub struct Outside {
+    dir: PathBuf,
+    /// What is there now, or nothing if it didn't work.
+    made: Option<Vec<PathBuf>>,
+    /// The jobs that were there already.
+    before: Vec<u32>,
+    idle: Option<f64>,
+}
+
 impl App {
     /// Where something would go if it were dropped on a place.
     fn target_of(&self, p: &Place) -> Target {
@@ -212,6 +222,8 @@ impl App {
     /// Something is over the window. `paths` is empty when it isn't made of files. Returns what
     /// would happen on letting go.
     pub fn drag_over(&mut self, paths: &[PathBuf], x: f32, y: f32, held: Held) -> Effect {
+        // What is carried comes from here and isn't on the disk yet.
+        let paths = if self.carried.is_some() { &[] } else { paths };
         self.ui.mouse = Some((x, y));
         self.menu = None;
         // A dialog wants an answer first.
@@ -262,6 +274,11 @@ impl App {
 
     /// Let go over the window. Returns what happened, as far as the other program is concerned.
     pub fn drag_dropped(&mut self, d: Data, x: f32, y: f32, held: Held) -> Effect {
+        if self.carried.is_some() {
+            let e = self.drag_over(&[], x, y, held);
+            self.drop_carried();
+            return e;
+        }
         let paths = match &d {
             Data::Files { paths, .. } => paths.clone(),
             _ => Vec::new(),
@@ -302,11 +319,57 @@ impl App {
         e
     }
 
-    /// Starts carrying things out of an archive or account. They aren't files yet, so the drag
-    /// stays inside this window.
+    /// Starts carrying things out of an archive or account. They aren't files yet, so other programs
+    /// only get the names that they are going to have.
     pub fn carry(&mut self, inner: Inner) {
+        let dir = super::copies::given_dir().join(format!("{}-{}", std::process::id(), self.id()));
+        self.acts.push(super::Act::Carry(inner.names().iter().map(|n| dir.join(n)).collect()));
+        self.outside = Some(Outside { dir, made: None, before: Vec::new(), idle: None });
         self.carried = Some(inner);
         self.grab = Grab::Carry;
+    }
+
+    /// Makes the files that are being carried, as another program is about to take them.
+    pub fn fetch_carried(&mut self) {
+        let before = self.jobs.iter().map(|j| j.id).collect();
+        let (Some(inner), Some(o)) = (self.carried.clone(), &mut self.outside) else { return };
+        (o.before, o.made, o.idle) = (before, None, None);
+        let dir = o.dir.clone();
+        let _ = std::fs::create_dir_all(&dir);
+        let then = move |app: &mut App, made: Vec<PathBuf>, whole: bool| {
+            if let Some(o) = &mut app.outside {
+                o.made = Some(if whole { made } else { Vec::new() });
+            }
+        };
+        self.fetch(inner, dir, std::rc::Rc::new(then));
+    }
+
+    /// What came of that so far: nothing yet, that it didn't work, or the files.
+    pub fn carried_so_far(&mut self) -> Option<Option<Vec<PathBuf>>> {
+        let now = self.ui.now;
+        let Some(o) = &mut self.outside else { return Some(None) };
+        if let Some(made) = o.made.take() {
+            return Some((!made.is_empty()).then_some(made));
+        }
+        if !self.dialogs.is_empty() {
+            // Nobody can answer while the other program waits.
+            while !self.dialogs.is_empty() {
+                self.close_dialog();
+            }
+            self.warn("This archive has a password. Open something in it first, then drag again.");
+            return Some(None);
+        }
+        // A moment without a job means that it ended without anything to show for it.
+        let working = self.jobs.iter().any(|j| !o.before.contains(&j.id));
+        o.idle = if working { None } else { o.idle.or(Some(now)) };
+        o.idle.is_some_and(|t| now - t > 2.0).then_some(None)
+    }
+
+    /// Stops making them.
+    pub fn stop_carried(&mut self) {
+        let Some(o) = &self.outside else { return };
+        let new: Vec<u32> = self.jobs.iter().map(|j| j.id).filter(|id| !o.before.contains(id)).collect();
+        new.into_iter().for_each(|id| self.stop_job(id));
     }
     /// Lets go of them.
     pub fn drop_carried(&mut self) {

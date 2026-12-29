@@ -187,6 +187,8 @@ pub enum Act {
     FullScreen,
     /// Starts dragging files, with the second mouse button or the first.
     Drag(Vec<PathBuf>, bool),
+    /// Drags what is in `App::carried`, by the names the files will have.
+    Carry(Vec<PathBuf>),
     NewWindow(Vec<String>),
     /// Shows the menu Windows has for these, at a point in the window.
     WindowsMenu { paths: Vec<PathBuf>, at: (f32, f32) },
@@ -229,6 +231,8 @@ pub struct App {
     pub strip: chrome::TabStrip,
     /// What is being dragged out of an archive or account.
     pub carried: Option<Inner>,
+    /// Where those go when another program takes them.
+    pub outside: Option<dragging::Outside>,
     /// What is being dragged over the window, from here or from another program.
     pub over: Option<Over>,
     /// Files of this window are being dragged.
@@ -375,6 +379,7 @@ impl App {
             grab: Grab::None,
             strip: Default::default(),
             carried: None,
+            outside: None,
             over: None,
             giving: false,
             focus: Focus::Files,

@@ -12,7 +12,6 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::*;
-use windows::Win32::UI::Shell::*;
 
 use super::loose::Loose;
 use super::png;
