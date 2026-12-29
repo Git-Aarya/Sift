@@ -87,6 +87,8 @@ struct Win {
     leaving: Cell<bool>,
     /// Somebody asked to close it while the app was in the middle of something.
     pending_close: Cell<bool>,
+    /// In the middle of something that the window has to outlive.
+    held: Cell<bool>,
     quit: Cell<bool>,
     /// Mistakes in the program that came to light: when the first one was, and how many since then.
     mistakes: Cell<(f64, u32)>,
@@ -290,6 +292,7 @@ unsafe fn create(app: App, (x, y, cx, cy): (i32, i32, i32, i32), s: &Start) -> O
         waiting: Cell::new(s.wait),
         leaving: Cell::new(false),
         pending_close: Cell::new(false),
+        held: Cell::new(false),
         quit: Cell::new(false),
         mistakes: Cell::new((0.0, 0)),
         again: s.again,
@@ -439,8 +442,8 @@ impl Win {
     }
 
     fn start_again(&self) {
-        self.quit.set(true);
-        if cfg!(test) {
+        // The message below lets others in, and what went wrong may go on doing that.
+        if self.quit.replace(true) || cfg!(test) {
             return;
         }
         // Once is worth a try. After that it would only go on like this.
@@ -496,17 +499,18 @@ impl Win {
     }
 
     /// The end of waiting: somebody wants a window.
-    unsafe fn wake(&self, s: &Start) {
-        self.waiting.set(false);
+    unsafe fn wake(&self, s: &Start) -> bool {
         let now = self.now();
         let Some((x, y, w, h)) = self.with(|a| {
             a.wake(now);
             open_first(a, s);
             placement(&a.cfg.window)
-        }) else { return };
+        }) else { return false };
+        self.waiting.set(false);
         let _ = SetWindowPos(self.hwnd.get(), None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         self.all.set(true);
         self.appear();
+        true
     }
 
     fn paint(&self) {
@@ -567,6 +571,8 @@ impl Win {
         if self.progress.replace(v) == v {
             return;
         }
+        // Talking to the taskbar lets other messages in, and one of them may be the last.
+        self.held.set(true);
         let mut bar = self.taskbar.borrow_mut();
         if bar.is_none() {
             *bar = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok();
@@ -578,6 +584,7 @@ impl Win {
                 let _ = b.SetProgressValue(h, v as u64, 1000);
             }
         }
+        self.held.set(false);
     }
 
     fn pump(&self) {
@@ -707,10 +714,10 @@ impl Win {
                     Act::Carry(files) => {
                         self.with(|a| (a.giving, a.grab) = (true, Default::default()));
                         SetTimer(Some(h), DRAG_TIMER, 16, None);
-                        drag::give_later(&files, || win().and_then(|w| unsafe { w.fetch_carried() }));
+                        drag::give_later(&files, || win().and_then(|w| w.fetch_carried()));
                         let _ = KillTimer(Some(h), DRAG_TIMER);
                         self.with(|a| {
-                            (a.giving, a.over) = (false, None);
+                            (a.giving, a.over, a.outside) = (false, None, None);
                             a.drop_grab();
                         });
                     }
@@ -1110,8 +1117,7 @@ impl Win {
                 let places: Vec<String> = v["places"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default();
                 let s = Start { places, remove: v["remove"] == true, ..Default::default() };
                 if self.waiting.get() {
-                    self.wake(&s);
-                    return Some(LRESULT(1));
+                    return if self.wake(&s) { Some(LRESULT(1)) } else { done };
                 }
                 let took = self.with(|a| {
                     if s.remove {
@@ -1135,8 +1141,9 @@ impl Win {
                 Some(LRESULT(1))
             }
             WM_CLOSE => {
-                // A nested message loop can ask to close while a dialog still uses the app.
-                if self.app.try_borrow_mut().is_err() {
+                // A nested message loop can ask to close while a dialog still uses the app, or while
+                // Windows is dragging something out of the window.
+                if self.held.get() || self.app.try_borrow_mut().map_or(true, |a| a.giving) {
                     self.pending_close.set(true);
                     return done;
                 }
@@ -1154,7 +1161,8 @@ impl Win {
             WM_DESTROY => {
                 if let Some(a) = self.access.get() { a.close(); }
                 // This belongs to a part of Windows that is gone after the next line.
-                self.taskbar.borrow_mut().take();
+                let bar = self.taskbar.try_borrow_mut().ok().and_then(|mut b| b.take());
+                drop(bar);
                 drag::release(h);
                 self.quit.set(true);
                 PostQuitMessage(0);
@@ -1199,7 +1207,8 @@ impl Win {
 
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if let Some(w) = win() {
-        if w.hwnd.get() == h {
+        // Once it gives up, nothing of its own runs any more.
+        if w.hwnd.get() == h && !w.quit.get() {
             match careful(|| w.message(h, m, wp, lp)) {
                 Some(Some(r)) => return r,
                 Some(None) => {}
@@ -1332,6 +1341,13 @@ mod tests {
             }
         });
         let soon = soon.unwrap();
+        // Windows takes the mouse for what it carries. That ends nothing, and closing has to wait.
+        h.w.with(|a| a.giving = true);
+        h.w.holds_mouse.set(true);
+        h.send(WM_CAPTURECHANGED, 0, (1, 0));
+        assert_eq!(h.w.with(|a| a.carried.is_some()), Some(true));
+        h.send(WM_CLOSE, 0, (0, 0));
+        assert!(!h.w.quit.get() && h.w.pending_close.replace(false));
         unsafe {
             // Over its own window nothing has to be made.
             h.w.with(|a| a.drag_over(&soon, 500.0, 300.0, Held::default()));

@@ -157,6 +157,8 @@ impl App {
                 Some(reason) => Target::ReadOnly(reason),
                 None => Target::Zip { file: file.clone(), inner: super::place::archive_parts(inner).0.into() },
             },
+            // What was found somewhere is no folder.
+            Place::Cloud { trail, .. } if trail.last().is_some_and(|s| s.id.starts_with(super::remote::FIND)) => Target::Nowhere,
             Place::Cloud { account, trail } if self.clouds.get(account).is_some_and(|c| c.caps().upload) => {
                 Target::Cloud { account: account.clone(), folder: trail.last().map(|s| s.id.clone()).unwrap_or_default(), name: self.names().title(p) }
             }
@@ -336,8 +338,10 @@ impl App {
         (o.before, o.made, o.idle) = (before, None, None);
         let dir = o.dir.clone();
         let _ = std::fs::create_dir_all(&dir);
+        let mine = dir.clone();
         let then = move |app: &mut App, made: Vec<PathBuf>, whole: bool| {
-            if let Some(o) = &mut app.outside {
+            // Something else may be on its way to another program by now.
+            if let Some(o) = app.outside.as_mut().filter(|o| o.dir == mine) {
                 o.made = Some(if whole { made } else { Vec::new() });
             }
         };

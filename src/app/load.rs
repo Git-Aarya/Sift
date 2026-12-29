@@ -548,10 +548,17 @@ impl App {
             match r {
                 Err(e) if !(full && e == connect::Error::Cancelled) => run.send(&tx, Err(fault(e))),
                 _ => {
-                    let (list, caps) = (super::remote::listing(&all), provider.caps());
+                    let (list, mut caps) = (super::remote::listing(&all), provider.caps());
+                    if find.is_some() {
+                        // This is no folder that something could be put in.
+                        (caps.upload, caps.make_dir) = (false, false);
+                    }
                     let note = if full { format!("The newest {} attachments. Search looks through all of them.", fmt::count(most as u64)) } else { String::new() };
                     tx.send(move |app| {
-                        app.remember(key, all, caps);
+                        // An old list that comes late would hide what has changed since.
+                        if app.pane_by_id(run.id).is_some_and(|p| run.is_of(p)) {
+                            app.remember(key, all, caps);
+                        }
                         app.loaded(run, Ok(Loaded { list, caps, note, ..Default::default() }));
                     });
                 }
@@ -1025,5 +1032,27 @@ mod tests {
         let l = binned(&[b("C:\\a\\x.txt", false), b("C:\\a\\sub", true), b("D:\\y.png", false)]);
         assert_eq!((l.dirs.len(), l.path(0), l.path(2)), (2, "C:\\a\\x.txt".into(), "D:\\y.png".into()));
         assert!(l.entries[1].is_dir() && l.entries[0].modified == 5);
+    }
+
+    #[test]
+    fn deleted_twice_from_one_place() {
+        let b = |n: u32| Binned { original: "C:\\a\\x.txt".into(), stored: format!("C:\\$Recycle.Bin\\{n}").into(), deleted: 5, size: 9, is_dir: false };
+        let got = |all: &[u32]| {
+            let bin: Vec<Binned> = all.iter().map(|&n| b(n)).collect();
+            Loaded { list: binned(&bin), bin, ..Loaded::default() }
+        };
+        let mut s = super::super::stage::Stage::new("deleted-twice", &[]);
+        let cfg = crate::config::Config::default();
+        let p = s.0.here_mut();
+        p.place = Place::Bin;
+        p.show(got(&[1, 2, 3]), &cfg, false);
+        p.pick_only(1);
+        let stored = |p: &super::super::pane::Pane| p.picked.iter().map(|i| p.bin[i].stored.clone()).collect::<Vec<_>>();
+        let had = stored(p);
+        // Only the same one stays selected when the bin is read again, wherever it is by now.
+        p.show(got(&[3, 2, 1]), &cfg, true);
+        assert_eq!(stored(p), had);
+        p.show(got(&[9]), &cfg, true);
+        assert!(stored(p).is_empty());
     }
 }

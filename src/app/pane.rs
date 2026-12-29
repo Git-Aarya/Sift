@@ -460,6 +460,11 @@ impl Pane {
             k.push(0);
             k.extend_from_slice(r.id.as_bytes());
         }
+        // The same file can have been deleted more than once.
+        if let Some(b) = self.bin.get(i).filter(|_| self.place == Place::Bin) {
+            k.push(0);
+            k.extend_from_slice(b.stored.as_os_str().as_encoded_bytes());
+        }
         k
     }
 
