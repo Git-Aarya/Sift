@@ -106,7 +106,7 @@ pub fn want(kind: Kind, ext: &[u8], large: bool, system: bool) -> Option<Want> {
     let own = [&b"exe"[..], b"lnk", b"url", b"scr", b"cpl", b"msc", b"appref-ms"].iter().any(|x| ext.eq_ignore_ascii_case(x));
     match kind {
         _ if own => Some(Want::Icon),
-        Kind::Image | Kind::Video | Kind::Pdf | Kind::Audio | Kind::Document | Kind::Slides | Kind::Sheet | Kind::Ebook if large => Some(Want::Thumb),
+        Kind::Image | Kind::Video | Kind::Pdf | Kind::Audio | Kind::Document | Kind::Slides | Kind::Sheet | Kind::Ebook | Kind::Font if large => Some(Want::Thumb),
         _ => system.then_some(Want::TypeIcon),
     }
 }

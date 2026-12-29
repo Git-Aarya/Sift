@@ -231,7 +231,7 @@ fn paint(q: &Queue, out: &Out) {
         // One broken file must not cost the others their pictures.
         let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &ask {
             Ask::Icon { path, size, .. } => picture(path, *size, true),
-            Ask::Thumb { path, size } => picture(path, *size, false).or_else(|| own(path, *size)),
+            Ask::Thumb { path, size } => font(path, *size).or_else(|| picture(path, *size, false)).or_else(|| own(path, *size)),
             _ => None,
         }));
         if let Ask::Icon { path, .. } | Ask::Thumb { path, .. } = &ask {
@@ -271,6 +271,15 @@ fn own(path: &Path, size: u32) -> Option<Pixels> {
         return None;
     }
     let l = convert::look(path, size, size, 0).ok()?;
+    Some(Pixels { w: l.w, h: l.h, px: l.px })
+}
+
+/// Two letters of a font, on white.
+fn font(path: &Path, size: u32) -> Option<Pixels> {
+    if kind::of(path.extension()?.to_string_lossy().to_lowercase().as_bytes()) != Kind::Font {
+        return None;
+    }
+    let l = convert::font_sample(path, size).ok()?;
     Some(Pixels { w: l.w, h: l.h, px: l.px })
 }
 
