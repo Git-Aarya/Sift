@@ -77,6 +77,10 @@ pub struct Clash {
     /// FILETIME ticks, UTC.
     pub source_modified: u64,
     pub dest_modified: u64,
+    /// When one of them is a folder, nothing can be replaced: the other is a file, or a folder that
+    /// only leads somewhere else.
+    pub source_dir: bool,
+    pub dest_dir: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -376,11 +380,30 @@ fn rename(src: &Path, dest: &Path, replace: bool) -> Result<(), Error> {
 /// Gives something a new name and folder. `false` when that would be on another drive.
 fn rename_near(src: &Path, dest: &Path, replace: bool) -> Result<bool, Error> {
     let flags = if replace { MOVEFILE_REPLACE_EXISTING } else { MOVE_FILE_FLAGS(0) };
-    match unsafe { MoveFileExW(&wide(src)?, &wide(dest)?, flags) } {
+    let go = || match unsafe { MoveFileExW(&wide(src)?, &wide(dest)?, flags) } {
         Ok(()) => Ok(true),
         Err(e) if e.code().0 & 0xffff == 17 => Ok(false),
         Err(e) => Err(e.into()),
+    };
+    let mut done = go();
+    if !replace || done != Err(Error::Denied) {
+        return done;
     }
+    // Whoever wants a file replaced means one that is marked as read-only too.
+    let old = fs::symlink_metadata(dest)?.file_attributes();
+    if old & 1 != 0 {
+        let set = |a: u32| unsafe { SetFileAttributesW(&wide(dest)?, FILE_FLAGS_AND_ATTRIBUTES(a)).map_err(Error::from) };
+        set((old & !1).max(128))?;
+        done = go();
+        if done != Ok(true) {
+            let _ = set(old);
+        }
+    }
+    // Windows also says no when another program has the old file open.
+    if done == Err(Error::Denied) && open_link(dest, 0x10000).is_err_and(|e| e.raw_os_error() == Some(32)) {
+        return Err(Error::InUse);
+    }
+    done
 }
 /// Gives many files new names at once, each within its folder. Names may trade places. When one of
 /// them can't be changed, all of them keep their names.
@@ -1206,6 +1229,8 @@ fn prepare(item: &Item, moving: bool, taken: &HashSet<u64>, j: &Job) -> Result<O
                 dest_size: old.len(),
                 source_modified: m.last_write_time(),
                 dest_modified: old.last_write_time(),
+                source_dir: is_dir,
+                dest_dir: old_dir,
             };
             let _guard = lock(&j.ask);
             match j.w.clash(&clash) {
@@ -1222,7 +1247,7 @@ fn prepare(item: &Item, moving: bool, taken: &HashSet<u64>, j: &Job) -> Result<O
                 }
                 Answer::KeepBoth => target = numbered_beside(dst, is_dir, false, taken),
                 Answer::Replace if old_dir || is_dir => {
-                    j.fail(src, Error::Denied);
+                    j.fail(src, Error::Other("A file and a folder can't take each other's place.".into()));
                     return Ok(None);
                 }
                 Answer::Replace => replace = true,
@@ -2201,6 +2226,72 @@ mod tests {
         assert!(!dir.exists());
         assert!(folder.join("inside/one (2)").exists())
     }
+    /// What it was asked about, with the same answer to everything.
+    struct Asked(Answer, Mutex<Vec<Clash>>);
+    impl Watcher for Asked {
+        fn go_on(&self) -> bool {
+            true
+        }
+        fn progress(&self, _: Progress, _: &Path) {}
+        fn trouble(&self, _: &Path, _: &Error) -> Retry {
+            Retry::Skip
+        }
+        fn clash(&self, c: &Clash) -> Answer {
+            lock(&self.1).push(c.clone());
+            self.0
+        }
+    }
+    #[test]
+    fn a_folder_and_a_file_with_one_name() {
+        let d = Tmp::new();
+        let (a, b) = (d.0.join("a"), d.0.join("b"));
+        fs::create_dir_all(a.join("one")).unwrap();
+        fs::create_dir_all(b.join("two")).unwrap();
+        fs::write(a.join("one/in.txt"), "in").unwrap();
+        fs::write(a.join("two"), "a file").unwrap();
+        fs::write(b.join("one"), "a file").unwrap();
+        let w = Asked(Answer::Replace, Mutex::default());
+        let r = copy(&[a.join("one"), a.join("two")], &b, &w);
+        let asked: Vec<_> = lock(&w.1).iter().map(|c| (c.source_dir, c.dest_dir)).collect();
+        assert_eq!(asked, [(true, false), (false, true)]);
+        assert_eq!((r.failed.len(), r.replaced), (2, 0), "{r:?}");
+        assert!(r.failed.iter().all(|f| matches!(f.1, Error::Other(_))), "{r:?}");
+        assert!(b.join("one").is_file() && b.join("two").is_dir());
+        let r = copy(&[a.join("one"), a.join("two")], &b, &W);
+        assert_eq!((r.failed.len(), r.done.len()), (0, 2), "{r:?}");
+        assert!(b.join("one (2)/in.txt").is_file() && b.join("two (2)").is_file());
+    }
+    #[test]
+    fn replacing_what_is_marked_or_open() {
+        let d = Tmp::new();
+        let (new, folder) = (d.0.join("a.txt"), d.0.join("b"));
+        let old = folder.join("a.txt");
+        fs::create_dir(&folder).unwrap();
+        let read_only = |on: bool| {
+            let mut p = fs::metadata(&old).unwrap().permissions();
+            p.set_readonly(on);
+            fs::set_permissions(&old, p).unwrap()
+        };
+        for moving in [false, true] {
+            fs::write(&new, "new").unwrap();
+            fs::write(&old, "old").unwrap();
+            read_only(true);
+            let go = || if moving { move_into(std::slice::from_ref(&new), &folder, &Watch(Answer::Replace)) } else { copy(std::slice::from_ref(&new), &folder, &Watch(Answer::Replace)) };
+            // Open in a program that lets nobody replace it.
+            let held = File::options().read(true).share_mode(1).open(&old).unwrap();
+            let r = go();
+            assert_eq!(r.failed.iter().map(|f| &f.1).collect::<Vec<_>>(), [&Error::InUse], "{r:?}");
+            assert!(fs::metadata(&old).unwrap().permissions().readonly());
+            assert_eq!(fs::read(&old).unwrap(), b"old");
+            drop(held);
+            let r = go();
+            assert_eq!((r.failed.len(), r.replaced), (0, 1), "{r:?}");
+            assert_eq!(fs::read(&old).unwrap(), b"new");
+            assert!(!fs::metadata(&old).unwrap().permissions().readonly());
+            assert_eq!(new.exists(), !moving);
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        }
+    }
     #[test]
     fn swaps_and_rollback() {
         let d = Tmp::new();
@@ -2339,6 +2430,71 @@ mod tests {
         let (b, _) = bin::put(&[p], &W);
         assert!(bin::purge(&b, &W).is_empty());
         assert!(!b[0].stored.exists())
+    }
+    /// Depending on a setting of Windows, the bin takes files with very long paths or doesn't. Then
+    /// they have to stay where they are, and must not keep the others from going there.
+    #[test]
+    #[ignore]
+    fn too_long_for_the_bin() {
+        let d = Tmp::new();
+        let long = |p: &Path| PathBuf::from(wide(p).unwrap().to_os_string());
+        let mut here = d.0.join("top");
+        while here.as_os_str().len() < 200 {
+            here.push("a folder with a rather long name")
+        }
+        fs::create_dir_all(long(&here)).unwrap();
+        // Up to 270 characters, and folders in between.
+        let all: Vec<PathBuf> = (0..60).map(|i| here.join(format!("{i:02}{}", "x".repeat(here.as_os_str().len().abs_diff(268) * i / 59)))).collect();
+        let make = |i: usize, p: &Path| {
+            if i % 5 == 0 {
+                fs::create_dir(long(p)).unwrap();
+                fs::write(long(&p.join("a")), "text").unwrap()
+            } else {
+                fs::write(long(p), "text").unwrap()
+            }
+        };
+        all.iter().enumerate().for_each(|(i, p)| make(i, p));
+        let (gone, failed) = bin::put(&all, &W);
+        #[link(name = "ntdll", kind = "raw-dylib")]
+        extern "system" {
+            fn RtlAreLongPathsEnabled() -> u8;
+        }
+        println!("{} in the bin, {} not; long paths: {}", gone.len(), failed.len(), unsafe { RtlAreLongPathsEnabled() });
+        assert_eq!(gone.len() + failed.len(), all.len());
+        for (i, p) in all.iter().enumerate() {
+            let there = fs::symlink_metadata(long(p)).is_ok();
+            if let Some(f) = failed.iter().find(|f| f.0 == *p) {
+                assert_eq!(f.1, Error::NoBin);
+                assert!(there && p.as_os_str().len() >= if i % 5 == 0 { 258 } else { 260 }, "{}", p.as_os_str().len());
+            } else {
+                assert!(!there && gone.iter().any(|b| b.original == *p && b.is_dir == (i % 5 == 0)));
+            }
+        }
+        // The way back works for all of them.
+        for (b, to) in bin::restore(&gone, &W) {
+            assert_eq!(to.as_ref(), Ok(&b.original));
+            assert!(fs::symlink_metadata(long(&b.original)).is_ok());
+        }
+        let mut one = [0, 0];
+        for p in &all[40..] {
+            let (gone, failed) = bin::put(std::slice::from_ref(p), &W);
+            assert_eq!(gone.len() + failed.len(), 1);
+            one[failed.len()] += 1;
+            assert!(failed.iter().all(|f| f.1 == Error::NoBin), "{failed:?}");
+            assert!(bin::purge(&gone, &W).is_empty());
+        }
+        println!("one by one: {one:?}");
+        let (gone, _) = bin::put(&all[..40], &W);
+        assert!(bin::purge(&gone, &W).is_empty());
+        make(59, &all[59]);
+        // A folder with such a file in it goes as a whole, or not at all.
+        let top = d.0.join("top");
+        let (gone, failed) = bin::put(std::slice::from_ref(&top), &W);
+        assert!(gone.is_empty());
+        assert_eq!(failed, [(top.clone(), Error::NoBin)]);
+        assert!(fs::symlink_metadata(long(&all[59])).is_ok(), "nothing in it went for good");
+        assert!(erase(std::slice::from_ref(&top), &W).failed.is_empty());
+        assert!(!top.exists());
     }
     #[test]
     #[ignore]
