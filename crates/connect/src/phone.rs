@@ -1311,9 +1311,19 @@ mod wpd {
                 } else {
                     PORTABLE_DEVICE_DELETE_NO_RECURSION
                 };
+                let mut results = None;
                 self.content
-                    .Delete(flags.0 as u32, &ids, std::ptr::null_mut())
-                    .map_err(fail)
+                    .Delete(flags.0 as u32, &ids, &mut results)
+                    .map_err(fail)?;
+                // It says that it worked. What the device didn't allow is only in here.
+                let mut said = PROPVARIANT::default();
+                if results.is_some_and(|r| r.GetAt(0, &mut said).is_ok()) {
+                    let v = &*said.Anonymous.Anonymous;
+                    if v.vt == VT_ERROR {
+                        windows::core::HRESULT(v.Anonymous.scode).ok().map_err(fail)?;
+                    }
+                }
+                Ok(())
             }
         }
     }
