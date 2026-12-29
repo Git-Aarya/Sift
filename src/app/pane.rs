@@ -82,7 +82,7 @@ fn usual_view(place: &Place, cfg: &Config) -> View {
         Place::Cloud { account, trail } => match cfg.accounts.iter().find(|a| a.id == *account).map(|a| a.service) {
             Some(s) if s.is_mail() => View { group: Group::Date, ..newest },
             // Projects someone worked on last come first.
-            Some(connect::Service::GitHub) | None if trail.is_empty() => newest,
+            Some(connect::Service::GitHub) | None if trail.is_empty() && !place.on_phone() => newest,
             _ => list,
         },
         _ => cfg.default_view.clone(),
@@ -162,6 +162,8 @@ pub struct Pane {
     pub watch: Option<Watch>,
     /// When to read the folder again after something in it changed.
     pub stale: Option<f64>,
+    /// Nothing of this place has been here to see yet.
+    pub new: bool,
     /// Names to select once they show up, and whether to start renaming the first.
     pub want: Vec<OsString>,
     pub want_rename: bool,
@@ -217,6 +219,7 @@ impl Pane {
             helper: None,
             watch: None,
             stale: None,
+            new: true,
             want: Vec::new(),
             want_rename: false,
             stay: Vec::new(),
@@ -282,6 +285,7 @@ impl Pane {
         swap(&mut self.state, &mut o.state);
         swap(&mut self.watch, &mut o.watch);
         swap(&mut self.stale, &mut o.stale);
+        swap(&mut self.new, &mut o.new);
         // Whatever is still being read was meant for the other one.
         for p in [self, o] {
             p.run += 1;
@@ -405,8 +409,13 @@ impl Pane {
                 }
             }
         }
-        if !same && !self.own_view && cfg.auto_view && self.view.mode != Mode::Columns && matches!(self.place, Place::Folder(_)) && mostly_pictures(&self.list) {
+        let phone = self.place.on_phone();
+        if !same && !self.own_view && cfg.auto_view && self.view.mode != Mode::Columns && (phone || matches!(self.place, Place::Folder(_))) && mostly_pictures(&self.list) {
             self.view.mode = Mode::Grid;
+            if phone {
+                // Thousands of them, and the last ones are what people look for.
+                (self.view.sort, self.view.down) = (Column::Modified, true);
+            }
         }
         self.mark(cfg);
         self.arrange(cfg);

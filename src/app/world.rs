@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use connect::phone::{self, Phone};
+
 use crate::sys::drives::{self, Drive, DriveKind, Known, Synced};
 
 #[derive(Default, Clone, PartialEq)]
@@ -11,6 +13,8 @@ pub struct World {
     pub known: Vec<(Known, PathBuf)>,
     pub synced: Vec<Synced>,
     pub linux: Vec<(String, PathBuf)>,
+    /// Phones, cameras and players on a cable.
+    pub phones: Vec<Phone>,
 }
 
 impl World {
@@ -22,6 +26,7 @@ impl World {
         let mut w = Self::quick();
         w.drives = drives::drives();
         w.synced = drives::synced(&w.drives);
+        w.phones = phone::list();
         w
     }
     pub fn known(&self, k: Known) -> Option<&Path> {

@@ -10,7 +10,7 @@ use gfx::FxMap;
 
 use super::arrange::Section;
 use super::pane::{Fix, Loaded, Spot, State};
-use super::place::{Place, Step};
+use super::place::{Place, Step, PHONE};
 use super::remote::Catalog;
 use super::work::Tx;
 use super::{App, Focus, Grab, Tab};
@@ -187,6 +187,7 @@ impl App {
             p.restore = Some(s.scroll);
         }
         if !known {
+            p.new = true;
             p.watch = None;
             // Until the new list is here the pane is empty, not full of the old folder's files.
             p.show(Loaded { partial: true, ..Default::default() }, cfg, false);
@@ -226,10 +227,13 @@ impl App {
         p.stale = None;
         p.since = now;
         let old = p.helper.take();
+        // Someone who unlocks a phone doesn't have to see each attempt.
+        let quiet = same && p.place.on_phone() && matches!(p.state, State::Failed { .. });
+        let same = same && !p.new;
         if p.place.is_page() {
             // The start page would fill in a moment after it appears the first time.
             p.state = if p.place == Place::Home && !self.home.is_ready() { State::Loading } else { State::Ready };
-        } else if !same || p.list.is_empty() {
+        } else if !quiet && (!same || p.list.is_empty()) {
             p.state = State::Loading;
         }
         let (run, place, cancel) = (Run { id, run: p.run, same }, p.place.clone(), p.cancel.clone());
@@ -510,12 +514,17 @@ impl App {
         let mail = self.cfg.accounts.iter().any(|a| a.id == account && a.service.is_mail());
         let most = if mail { MOST_MAIL } else { usize::MAX };
         let source = self.source(&account);
+        let phone = account.starts_with(PHONE);
+        let fault = move |e: connect::Error| match e {
+            connect::Error::Offline(text) if phone => Fault::new("The device isn\u{2019}t ready", text, Fix::Retry),
+            connect::Error::Denied(text) if phone => Fault::new("The device doesn\u{2019}t allow this", text, Fix::Nothing),
+            e => e.into(),
+        };
         self.work.slow(move |tx| {
             let provider = match source.open(&tx) {
                 Ok(p) => p,
-                Err(e) => return run.send(&tx, Err(e.into())),
+                Err(e) => return run.send(&tx, Err(fault(e))),
             };
-            let caps = provider.caps();
             let mut all: Vec<Item> = Vec::new();
             let mut next = Instant::now() + Duration::from_millis(150);
             let mut sink = |batch: Vec<Item>| {
@@ -526,7 +535,8 @@ impl App {
                 }
                 if Instant::now() > next {
                     next = Instant::now() + Duration::from_millis(500);
-                    run.send(&tx, Ok(Loaded { list: super::remote::listing(&all), caps, partial: true, ..Default::default() }));
+                    // A phone only says what it allows once there is a connection.
+                    run.send(&tx, Ok(Loaded { list: super::remote::listing(&all), caps: provider.caps(), partial: true, ..Default::default() }));
                 }
             };
             let r = match &find {
@@ -536,9 +546,9 @@ impl App {
             let full = all.len() >= most;
             all.truncate(most);
             match r {
-                Err(e) if !(full && e == connect::Error::Cancelled) => run.send(&tx, Err(e.into())),
+                Err(e) if !(full && e == connect::Error::Cancelled) => run.send(&tx, Err(fault(e))),
                 _ => {
-                    let list = super::remote::listing(&all);
+                    let (list, caps) = (super::remote::listing(&all), provider.caps());
                     let note = if full { format!("The newest {} attachments. Search looks through all of them.", fmt::count(most as u64)) } else { String::new() };
                     tx.send(move |app| {
                         app.remember(key, all, caps);
@@ -710,6 +720,7 @@ impl App {
         match got {
             Ok(got) => {
                 let done = !got.partial;
+                p.new &= !done && got.list.is_empty();
                 let requested = !p.want.is_empty();
                 p.show(got, cfg, same || !p.list.is_empty());
                 match &mut self.grab {
@@ -764,6 +775,11 @@ impl App {
                     (self.grab, self.ui.down) = (Grab::None, Wid::None);
                 }
                 p.state = State::Failed { title: f.title, text: f.text, fix: f.fix };
+                // Someone may be unlocking the phone right now, and nothing says when that is done.
+                let waits = |id: &str| f.fix == Fix::Retry && self.world.phones.iter().any(|p| p.id == id);
+                if matches!(&p.place, Place::Cloud { account, .. } if account.strip_prefix(PHONE).is_some_and(waits)) {
+                    p.stale = Some(self.ui.now + 3.0);
+                }
                 p.watch = None;
                 p.helper = None;
                 if rename.is_some() {
@@ -889,6 +905,21 @@ mod tests {
         let mut list = Listing::of(s.1.clone());
         names.iter().for_each(|n| list.push(n, Meta::default()));
         Ok(Loaded { list, partial, ..Default::default() })
+    }
+
+    #[test]
+    fn pictures_are_a_grid_in_a_new_tab_too() {
+        let mut s = Stage::new("new-tab-grid", &["a.jpg", "b.jpg", "c.jpg", "d.png", "x/e.txt"]);
+        assert_eq!(s.0.here().view.mode, Mode::Grid);
+        s.0.add_tab(vec![Place::Folder(s.1.join("x")), Place::Folder(s.1.clone())], true);
+        s.settle();
+        let modes = |s: &Stage| s.0.tabs[s.0.tab].panes.iter().map(|p| p.view.mode).collect::<Vec<_>>();
+        assert_eq!(modes(&s), [Mode::Details, Mode::Grid]);
+        // Reading it again leaves what somebody has changed since.
+        s.0.tabs[1].panes[1].view.mode = Mode::Details;
+        s.0.reload_all();
+        s.settle();
+        assert_eq!(modes(&s), [Mode::Details, Mode::Details]);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use gfx::{Align, Color, FxMap, Rect};
 
 use super::menu::Item;
 use super::page::{draw_art, GAP};
-use super::place::{drive_glyph, service_glyph, Place};
+use super::place::{drive_glyph, phone_glyph, service_glyph, Place};
 use super::run::path_key;
 use super::thumbs::Want;
 use super::{thumbs, App};
@@ -374,13 +374,20 @@ impl App {
     }
 
     fn home_drives(&mut self) {
-        let drives = self.world.drives.clone();
-        if drives.is_empty() {
+        let (drives, phones) = (self.world.drives.clone(), self.world.phones.clone());
+        if drives.is_empty() && phones.is_empty() {
             return;
         }
         self.part("drives", "Drives", None);
-        self.f_tiles(drives.len(), 244.0, 82.0, 6, |app, i, r| {
-            let d = &drives[i];
+        self.f_tiles(drives.len() + phones.len(), 244.0, 82.0, 6, |app, i, r| {
+            let Some(d) = drives.get(i) else {
+                let p = &phones[i - drives.len()];
+                let id = app.on_place(Place::phone(&p.id));
+                app.tile(id, r, None);
+                let link = app.ui.t.link;
+                app.badge(phone_glyph(&p.name), Rect::new(r.x + 12.0, r.y, 34.0, r.h), link);
+                return app.two_lines(&p.name, "On a cable", Rect::new(r.x + 57.0, r.y, r.w - 70.0, r.h));
+            };
             let id = app.on_place(Place::Folder(d.root.clone()));
             app.tile(id, r, None);
             let link = app.ui.t.link;

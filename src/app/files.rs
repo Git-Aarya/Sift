@@ -44,7 +44,7 @@ fn wanted(p: &Pane, cfg: &Config) -> Vec<Column> {
                 Some(Service::Gmail | Service::Outlook | Service::Imap) => vec![Column::From, Column::Note, Column::Modified, Column::Size],
                 Some(Service::GitHub) if trail.is_empty() => vec![Column::Note, Column::Modified],
                 None if account.starts_with(PUBLIC_GITHUB) && trail.is_empty() => vec![Column::Note, Column::Modified],
-                Some(Service::GitHub) | None => vec![Column::Type, Column::Size],
+                Some(Service::GitHub) | None if !p.place.on_phone() => vec![Column::Type, Column::Size],
                 _ => vec![Column::Modified, Column::Type, Column::Size],
             }
         }

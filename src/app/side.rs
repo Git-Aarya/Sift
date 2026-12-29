@@ -149,6 +149,7 @@ pub fn make(cfg: &Config, names: Names) -> Vec<Row> {
                     }
                     rows.push(r);
                 }
+                rows.extend(world.phones.iter().map(|p| go(Place::phone(&p.id), id)));
                 for (name, path) in &world.linux {
                     rows.push(Row::new(What::Go(Place::Folder(path.clone())), name.clone(), glyph::LINUX, id));
                 }
@@ -407,6 +408,8 @@ impl App {
                 let real = self.names().title(&Place::at(path.clone()));
                 Rc::new(move |c, s| c.pins.iter_mut().filter(|p| p.path == path).for_each(|p| p.name = if s == real { String::new() } else { s.clone() }))
             }
+            // What a phone is called is up to the phone.
+            (What::Go(p), ..) if p.on_phone() => return None,
             (What::Go(Place::Cloud { account, .. }), ..) => {
                 let id = account.clone();
                 Rc::new(move |c, s| c.accounts.iter_mut().filter(|a| a.id == id).for_each(|a| a.name = if s == a.label { String::new() } else { s.clone() }))

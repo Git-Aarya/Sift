@@ -211,6 +211,7 @@ impl Place {
     pub fn key(&self) -> String {
         match self {
             Place::Folder(p) => p.to_string_lossy().to_lowercase(),
+            _ if self.on_phone() => "app:phone".into(),
             // The list of projects or folders at the top has little to do with what is in them.
             Place::Cloud { account, trail } => format!("app:cloud|{account}{}", if trail.is_empty() { "|" } else { "" }),
             Place::Archive { .. } if self.archive_results() => "app:archive-search".into(),
@@ -220,6 +221,13 @@ impl Place {
             Place::Twins(_) => "app:twins".into(),
             p => p.to_text(),
         }
+    }
+
+    pub fn phone(id: &str) -> Place {
+        Place::Cloud { account: format!("{PHONE}{id}"), trail: Vec::new() }
+    }
+    pub fn on_phone(&self) -> bool {
+        matches!(self, Place::Cloud { account, .. } if account.starts_with(PHONE))
     }
 
     pub fn parent(&self) -> Option<Place> {
@@ -385,6 +393,9 @@ fn shell_folder(name: &str) -> Option<PathBuf> {
 /// The account name that stands for public GitHub projects, which need no sign-in.
 pub const PUBLIC_GITHUB: &str = "github:";
 
+/// The same for a phone, camera or player on a cable. What Windows calls it follows.
+pub const PHONE: &str = "phone:";
+
 /// `github.com/owner/repo` as a place, so any public project can be browsed by pasting its link.
 /// Links to a folder or file inside lead right there.
 fn github_repo(t: &str) -> Option<Place> {
@@ -491,6 +502,9 @@ impl Names<'_> {
         if let Some(owner) = id.strip_prefix(PUBLIC_GITHUB) {
             return owner.into();
         }
+        if let Some(p) = id.strip_prefix(PHONE) {
+            return self.world.phones.iter().find(|f| f.id == p).map_or_else(|| "Phone or camera".into(), |f| f.name.clone());
+        }
         self.cfg.accounts.iter().find(|a| a.id == id).map(|a| a.title().to_string()).unwrap_or_else(|| "Account".into())
     }
 
@@ -519,6 +533,7 @@ impl Names<'_> {
             Place::Archive { .. } if p.archive_results() => glyph::SEARCH,
             Place::Archive { .. } => glyph::ZIP,
             Place::Cloud { account, .. } if account.starts_with(PUBLIC_GITHUB) => glyph::CODE,
+            Place::Cloud { account, .. } if account.starts_with(PHONE) => phone_glyph(&self.account(account)),
             Place::Cloud { account, .. } => self.cfg.accounts.iter().find(|a| a.id == *account).map(|a| service_glyph(a.service)).unwrap_or(glyph::CLOUD),
             Place::Net(_) => glyph::NETWORK,
             Place::Compare { .. } => glyph::SPLIT,
@@ -547,6 +562,12 @@ pub fn drive_glyph(k: DriveKind) -> char {
         DriveKind::Network => glyph::NETWORK,
         DriveKind::Optical => glyph::DISC,
     }
+}
+/// Only its name tells a camera from a phone before it has answered, which can take long.
+pub fn phone_glyph(name: &str) -> char {
+    const CAMERAS: [&str; 9] = ["camera", "canon", "nikon", "eos", "gopro", "lumix", "fujifilm", "olympus", "pentax"];
+    let name = name.to_lowercase();
+    if name.split(|c: char| !c.is_alphanumeric()).any(|w| CAMERAS.contains(&w)) { glyph::CAMERA } else { glyph::PHONE }
 }
 pub fn service_glyph(s: Service) -> char {
     match s {

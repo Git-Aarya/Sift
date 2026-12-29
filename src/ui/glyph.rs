@@ -38,6 +38,8 @@ glyphs! {
     UNPIN = '\u{e77a}',
     DRIVE = '\u{eda2}',
     USB = '\u{e88e}',
+    PHONE = '\u{e8ea}',
+    CAMERA = '\u{e722}',
     CLOUD = '\u{e753}',
     MAIL = '\u{e715}',
     CODE = '\u{e943}',

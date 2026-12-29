@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use gfx::Screen;
 use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Devices::PortableDevices::GUID_DEVINTERFACE_WPD;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -484,6 +485,14 @@ impl Win {
         data::OWNER.store(h.0 as isize, Ordering::Relaxed);
         let _ = AddClipboardFormatListener(h);
         let _ = drag::accept(h, Drops);
+        // Windows tells every window about drives, but about phones only those that ask.
+        let phones = DEV_BROADCAST_DEVICEINTERFACE_W {
+            dbcc_size: std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+            dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
+            dbcc_classguid: GUID_DEVINTERFACE_WPD,
+            ..Default::default()
+        };
+        let _ = RegisterDeviceNotificationW(h.into(), &phones as *const _ as *const _, DEVICE_NOTIFY_WINDOW_HANDLE);
     }
 
     /// The end of waiting: somebody wants a window.

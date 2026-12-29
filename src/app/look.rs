@@ -14,7 +14,7 @@ use gfx::{hash_of, Bitmap, Rect};
 
 use super::doc::Doc;
 use super::pane::State;
-use super::place::Place;
+use super::place::{Place, PHONE};
 use super::copies;
 use super::remote::{self, Inner};
 use super::source::{unpack, Source};
@@ -585,6 +585,8 @@ impl App {
                     _ if private => 0,
                     (Inner::Zip { .. }, false) => 8,
                     (Inner::Zip { .. }, true) => 50,
+                    // Nobody pays for what goes over a cable, and it is quick.
+                    (Inner::Cloud { account, .. }, _) if account.starts_with(PHONE) => if large { 60 } else { 16 },
                     (Inner::Cloud { .. }, false) => 1,
                     (Inner::Cloud { .. }, true) => 20,
                 };

@@ -175,6 +175,7 @@ impl Round {
         // What a window shows anyway, but which must not come up here.
         app.world.drives.retain(|d| d.root.to_string_lossy().to_uppercase().starts_with("C:"));
         app.world.linux.clear();
+        app.world.phones.clear();
         app.world.synced.clear();
         let now = app.ui.now + 0.02;
         app.check_watches();

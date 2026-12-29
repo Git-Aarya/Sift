@@ -477,8 +477,9 @@ impl App {
     pub fn look_around(&mut self) {
         self.work.run(World::look, |app, w| {
             if app.world != w {
-                app.world = w;
+                let before = std::mem::replace(&mut app.world, w);
                 app.side.stale = true;
+                app.phones_changed(&before.phones);
             }
         });
     }

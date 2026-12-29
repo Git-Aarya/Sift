@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use connect::phone::Phone;
 use connect::{Account, Cancel, Caps, Item, Provider, SecretStore, Service};
 use fileops::Progress;
 use gfx::FxMap;
@@ -15,7 +16,7 @@ use super::dialog::Dialog;
 use super::jobs::{name_of, things};
 use super::load::size_or_unknown;
 use super::pane::Pane;
-use super::place::{Place, Step, PUBLIC_GITHUB};
+use super::place::{Place, Step, PHONE, PUBLIC_GITHUB};
 use super::undo::Change;
 use super::work::Tx;
 use super::App;
@@ -171,9 +172,10 @@ impl Source {
         if let Some(p) = self.known {
             return Ok(p);
         }
-        let p = match (&self.account, self.id.strip_prefix(PUBLIC_GITHUB)) {
-            (Some(a), _) => connect::open(a, &secrets())?,
-            (None, Some(owner)) => connect::github::public(owner),
+        let p = match (&self.account, self.id.strip_prefix(PUBLIC_GITHUB), self.id.strip_prefix(PHONE)) {
+            (Some(a), ..) => connect::open(a, &secrets())?,
+            (None, Some(owner), _) => connect::github::public(owner),
+            (None, _, Some(phone)) => connect::phone::open(phone),
             _ => return Err(connect::Error::Auth("This account isn't connected any more.".into())),
         };
         let (id, keep) = (self.id, p.clone());
@@ -212,6 +214,19 @@ impl App {
             if matches!(&p.place, Place::Cloud { account: a, .. } if a == account) {
                 p.stale = Some(now);
             }
+        }
+    }
+
+    /// Phones came or went. What is open of them is read again.
+    pub fn phones_changed(&mut self, before: &[Phone]) {
+        let now = &self.world.phones;
+        let gone = before.iter().filter(|b| now.iter().all(|a| a.id != b.id));
+        let new = now.iter().filter(|a| before.iter().all(|b| b.id != a.id));
+        let all: Vec<String> = gone.chain(new).map(|p| format!("{PHONE}{}", p.id)).collect();
+        for id in all {
+            // The connection ended together with the cable.
+            self.clouds.remove(&id);
+            self.account_changed(&id);
         }
     }
 
@@ -288,7 +303,7 @@ impl App {
         self.after.insert(id, then);
         // Windows treats files from strangers with more care once they are marked.
         let service = self.cfg.accounts.iter().find(|a| a.id == account).map(|a| a.service);
-        let web = service.is_none_or(|s| s.is_mail() || s == Service::GitHub);
+        let web = !account.starts_with(PHONE) && service.is_none_or(|s| s.is_mail() || s == Service::GitHub);
         let source = self.source(&account);
         self.work.slow(move |tx| {
             let total = items.iter().filter_map(|i| i.size).fold(0, u64::saturating_add);
@@ -494,22 +509,49 @@ impl App {
             None => return,
         };
         if !can {
-            return self.warn("This account can only be read. You can allow changes in Settings.");
+            return self.warn(if p.place.on_phone() { "This device doesn\u{2019}t let anything be deleted from here." } else { "This account can only be read. You can allow changes in Settings." });
         }
         let what = Inner::Cloud { account: account.clone(), items: items.clone() }.what();
         let name = self.names().account(&account);
-        self.confirm(&format!("Delete {what}?"), &format!("It goes to the trash of {name}, and can be brought back from there on the web."), "Delete", move |app| {
-            let (items, id) = (items.clone(), account.clone());
-            app.on_account(
-                &account,
-                move |p| items.iter().try_for_each(|i| p.delete(i, &Cancel::new())),
-                move |app, r| {
-                    if let Err(e) = r {
-                        app.warn(e.to_string());
+        let (text, yes) = if p.caps.for_good {
+            (format!("There is no trash on {name}, so there is no way back."), "Delete for good")
+        } else {
+            (format!("It goes to the trash of {name}, and can be brought back from there on the web."), "Delete")
+        };
+        self.confirm(&format!("Delete {what}?"), &text, yes, move |app| {
+            let (items, account, cancel) = (items.clone(), account.clone(), Cancel::new());
+            let job = app.own_job(format!("Deleting {what}"), glyph::DELETE, cancel.clone());
+            let source = app.source(&account);
+            app.work.slow(move |tx| {
+                let mut o = Outcome::default();
+                let mut miss = |name: &str, e: connect::Error| {
+                    if e != connect::Error::Cancelled {
+                        o.failed.push(Failure { path: name.into(), text: e.to_string(), denied: false });
                     }
-                    app.account_changed(&id);
-                },
-            );
+                };
+                match source.open(&tx) {
+                    Err(e) => miss("", e),
+                    Ok(p) => {
+                        for (n, i) in items.iter().enumerate() {
+                            let (at, name) = (Progress { files: n as u64, total_files: items.len() as u64, bytes: 0, total_bytes: 0, counting: false }, i.name.clone());
+                            tx.send(move |app| app.job_progress(job, at, name));
+                            if let Err(e) = p.delete(i, &cancel) {
+                                // Without a connection the others have no chance either.
+                                let over = matches!(e, connect::Error::Cancelled | connect::Error::Offline(_) | connect::Error::Auth(_));
+                                miss(&i.name, e);
+                                if over {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                tx.send(move |app| {
+                    app.end_job(job);
+                    app.say_failures("Some of it couldn\u{2019}t be deleted", &o);
+                    app.account_changed(&account);
+                });
+            });
         });
     }
 
@@ -765,6 +807,84 @@ mod tests {
 
     fn entry(path: &str, size: u64) -> archive::Entry {
         archive::Entry { path: path.into(), is_dir: size == 0, size, ..Default::default() }
+    }
+
+    /// A folder that stands for a phone, with the camera's folder open.
+    fn phone(name: &str) -> (super::super::stage::Stage, String) {
+        const DCIM: &str = "Internal storage/DCIM";
+        let files = ["a", "b", "c", "d", "e"].map(|n| format!("{DCIM}/{n}.jpg"));
+        let mut all: Vec<&str> = files.iter().map(String::as_str).collect();
+        all.push("Internal storage/Documents/list.txt");
+        let mut s = super::super::stage::Stage::new(name, &all);
+        // What is really connected is found out in the background, and must not come later.
+        s.settle();
+        // The later in the alphabet, the older.
+        for (n, f) in files.iter().enumerate() {
+            let t = std::time::SystemTime::now() - Duration::from_secs(3600 * (n as u64 + 1));
+            std::fs::File::options().write(true).open(s.1.join(f)).unwrap().set_modified(t).unwrap();
+        }
+        let id = format!("{}{}", connect::phone::PRETEND, s.1.display());
+        s.0.world.phones = vec![Phone { id: id.clone(), name: "Pixel 9".into() }];
+        s.0.side.stale = true;
+        let step = |id: &str, name: &str| Step { id: id.into(), name: name.into() };
+        s.0.go(Place::Cloud { account: format!("{PHONE}{id}"), trail: vec![step("Internal storage", "Internal storage"), step(DCIM, "DCIM")] });
+        s.settle();
+        (s, id)
+    }
+
+    #[test]
+    fn photos_on_a_phone() {
+        let (mut s, id) = phone("phone-photos");
+        assert!(s.0.side.rows.iter().any(|r| r.title == "Pixel 9" && r.glyph == glyph::PHONE));
+        let p = s.0.here();
+        assert_eq!((p.view.mode, p.caps.for_good), (crate::config::Mode::Grid, true));
+        assert_eq!((0..p.len()).map(|i| p.list.name(p.row(i)).into_owned()).collect::<Vec<_>>(), ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"]);
+
+        // Copied to this PC, they aren't from strangers.
+        let (from, to) = (s.0.here().place.clone(), s.1.join("Internal storage/Documents"));
+        s.0.here_mut().pick_only(1);
+        s.0.bring_out(Inner::of(s.0.here()).unwrap(), to.clone());
+        s.until(|a| a.jobs.is_empty() && to.join("b.jpg").exists());
+        assert!(!std::path::PathBuf::from(format!("{}:Zone.Identifier", to.join("b.jpg").display())).exists());
+
+        // It is gone at once, so there is a question first.
+        s.0.here_mut().pick_only(0);
+        s.0.run(crate::cmd::Cmd::Delete);
+        s.dialog("Delete \u{201c}a.jpg\u{201d}?");
+        s.0.accept_dialog();
+        s.until(|a| a.here().len() == 4 && a.jobs.is_empty());
+        assert!(!s.1.join("Internal storage/DCIM/a.jpg").exists());
+
+        // Without the cable nothing of it is left, and it comes back together with it.
+        let all = std::mem::take(&mut s.0.world.phones);
+        s.0.phones_changed(&all);
+        assert!(s.0.clouds.is_empty() && s.0.here().stale.is_some());
+        std::fs::rename(s.1.join("Internal storage"), s.1.join("away")).unwrap();
+        s.until(|a| matches!(a.here().state, super::super::pane::State::Failed { .. }));
+        assert_eq!(s.0.names().title(&Place::phone(&id)), "Phone or camera");
+        std::fs::rename(s.1.join("away"), s.1.join("Internal storage")).unwrap();
+        s.0.world.phones = all;
+        s.0.phones_changed(&[]);
+        s.until(|a| a.here().len() == 4);
+        assert!(s.0.here().place == from);
+    }
+
+    #[test]
+    fn unlocking_a_phone_is_enough() {
+        let (mut s, _) = phone("phone-locked");
+        let lock = s.1.join(".locked");
+        std::fs::write(&lock, "").unwrap();
+        s.0.account_changed(&format!("{PHONE}{}{}", connect::phone::PRETEND, s.1.display()));
+        let failed = |a: &App| matches!(&a.here().state, super::super::pane::State::Failed { title, .. } if title == "The device isn\u{2019}t ready");
+        s.until(failed);
+        // It tries again by itself, and says nothing about that.
+        for _ in 0..200 {
+            s.frame();
+            assert!(failed(&s.0));
+        }
+        std::fs::remove_file(&lock).unwrap();
+        s.until(|a| a.here().len() == 5);
+        assert_eq!(s.0.here().view.mode, crate::config::Mode::Grid);
     }
 
     #[test]
