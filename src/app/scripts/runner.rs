@@ -53,7 +53,7 @@ impl Temp {
     }
 }
 impl Drop for Temp {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    fn drop(&mut self) { longpath::clear(&self.0); }
 }
 
 fn python() -> Option<PathBuf> {

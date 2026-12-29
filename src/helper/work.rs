@@ -279,7 +279,7 @@ fn job(l: &Live, ask: Ask) -> Outcome {
                 Err(e) => {
                     // The folder was made a moment ago, and only for this.
                     if let Some(d) = &new {
-                        let _ = std::fs::remove_dir_all(d);
+                        longpath::clear(d);
                     }
                     convert_error(from, e)
                 }

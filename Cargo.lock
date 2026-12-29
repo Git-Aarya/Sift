@@ -263,6 +263,7 @@ dependencies = [
  "git",
  "index",
  "integrate",
+ "longpath",
  "memchr",
  "note",
  "rename",

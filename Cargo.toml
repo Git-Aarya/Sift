@@ -139,6 +139,7 @@ gfx.workspace = true
 git.workspace = true
 index.workspace = true
 integrate.workspace = true
+longpath.workspace = true
 memchr.workspace = true
 note.workspace = true
 rename.workspace = true
