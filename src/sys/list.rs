@@ -78,6 +78,20 @@ pub struct Meta {
     pub link: bool,
 }
 
+/// Whether something is a copy, archive or download of ours that isn't finished yet. Those have such
+/// a name for as long as that takes, and would otherwise jump in and out of a list.
+fn in_the_making(name: &[u8]) -> bool {
+    let Some(rest) = name.strip_prefix(b".") else { return false };
+    let id = match rest.strip_suffix(b".part") {
+        Some(r) => r.strip_prefix(b"sift-").unwrap_or(r),
+        None => match [&b"op-"[..], b"archive-", b"converting-"].iter().find_map(|p| rest.strip_prefix(*p)) {
+            Some(r) => r,
+            None => return false,
+        },
+    };
+    id.len() >= 16 && id.iter().all(u8::is_ascii_hexdigit)
+}
+
 impl Listing {
     pub fn of(dir: PathBuf) -> Self {
         Self { dirs: vec![dir], ..Default::default() }
@@ -106,11 +120,12 @@ impl Listing {
     }
     fn add(&mut self, at: usize, m: Meta) {
         let name = &self.names[at..];
+        let attrs = if in_the_making(name) { m.attrs | HIDDEN } else { m.attrs };
         let dir = m.attrs & DIRECTORY != 0;
         let ext = if dir { &[][..] } else { extension(name) };
         let kind = if dir { Kind::Folder } else { kind::of(ext) };
         let (ext_len, name_len) = (ext.len() as u8, name.len().min(u16::MAX as usize) as u16);
-        self.entries.push(Entry { size: if dir && m.size == 0 { UNKNOWN } else { m.size }, modified: m.modified, created: m.created, attrs: m.attrs, dir: m.dir, name_at: at as u32, name_len, ext_len, kind, link: m.link });
+        self.entries.push(Entry { size: if dir && m.size == 0 { UNKNOWN } else { m.size }, modified: m.modified, created: m.created, attrs, dir: m.dir, name_at: at as u32, name_len, ext_len, kind, link: m.link });
     }
 
     /// Gives a row another name, for showing it before the folder is read again.
@@ -366,6 +381,28 @@ mod tests {
         assert_eq!((&*l.name(i), l.entries[i].kind, l.ext(i)), ("other.txt", Kind::Text, &b"txt"[..]));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(read(&dir, &mut |_| true).err(), Some(Trouble::NotFound));
+    }
+
+    #[test]
+    fn unfinished_files_are_hidden() {
+        let id = "0123456789abcdef0123456789abcdef";
+        for (name, hidden) in [
+            (format!(".op-{id}"), true),
+            (format!(".archive-{id}"), true),
+            (format!(".converting-{}", &id[16..]), true),
+            (format!(".{id}.part"), true),
+            (format!(".sift-{id}.part"), true),
+            (".op-art".into(), false),
+            (".gitignore".into(), false),
+            (format!("op-{id}"), false),
+            (format!(".{id}"), false),
+            ("film.part".into(), false),
+            (".".into(), false),
+        ] {
+            let mut l = Listing::default();
+            l.push(&name, Meta::default());
+            assert_eq!(l.entries[0].is_hidden(), hidden, "{name}");
+        }
     }
 
     #[test]
