@@ -400,7 +400,7 @@ pub fn open(path: &Path) -> io::Result<File> {
 struct Temp(PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        longpath::clear(&self.0);
     }
 }
 
