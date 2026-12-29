@@ -9,8 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{fs, io};
 
-use windows::core::HSTRING;
-use windows::Win32::Storage::FileSystem::MoveFileW;
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 
 mod bare;
@@ -364,7 +362,7 @@ fn publish(from: &Path, dir: &Path, name: &str, ext: &str) -> Result<PathBuf> {
             continue;
         }
         // Fails when something else has just taken the name, and doesn't replace it.
-        match unsafe { MoveFileW(&HSTRING::from(from.as_os_str()), &HSTRING::from(at.as_os_str())) } {
+        match longpath::move_new(from, &at) {
             Ok(()) => return Ok(at),
             Err(_) if fs::symlink_metadata(&at).is_ok() => continue,
             Err(e) => return Err(e.into()),
@@ -436,7 +434,7 @@ pub fn combine(sources: &[PathBuf], into: Combine, dest: &Path, options: &Option
         }
     }
     c.check()?;
-    unsafe { MoveFileW(&HSTRING::from(out.as_os_str()), &HSTRING::from(dest.as_os_str())) }?;
+    longpath::move_new(&out, dest)?;
     Ok(())
 }
 

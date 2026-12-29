@@ -56,7 +56,7 @@ fn class(ext: &str) -> Option<GUID> {
 }
 
 fn open(path: &Path) -> Option<IFilter> {
-    let name = HSTRING::from(path.as_os_str());
+    let name = longpath::long(path);
     let ext = path.extension()?.to_string_lossy().to_lowercase();
     unsafe {
         // The usual loader only hands over a path, which newer filters don't take.

@@ -8,6 +8,7 @@ description = "Turning files into other kinds of files for Sift"
 [dependencies]
 archive.workspace = true
 flate2.workspace = true
+longpath.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 syntax.workspace = true

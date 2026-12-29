@@ -564,7 +564,7 @@ fn sound_and_video() {
     let png = picture(&d, "p.png", 320, 180);
     let mp4 = d.file("film.mp4", b"");
     let made = (|| -> windows::core::Result<()> {
-        let file = |p: &Path| windows::Storage::StorageFile::GetFileFromPathAsync(&HSTRING::from(p.as_os_str()))?.join();
+        let file = |p: &Path| windows::Storage::StorageFile::GetFileFromPathAsync(&windows::core::HSTRING::from(p.as_os_str()))?.join();
         let clip = MediaClip::CreateFromImageFileAsync(&file(&png)?, windows::Foundation::TimeSpan { Duration: 10_000_000 })?.join()?;
         let all = MediaComposition::new()?;
         all.Clips()?.Append(&clip)?;
@@ -610,6 +610,26 @@ fn archives_and_fonts() {
     }
 }
 
+/// Programs like this one can't use long paths unless they are given in a certain form.
+#[test]
+fn far_down() {
+    let mut d = Dir::new("far-down");
+    let top = d.0.clone();
+    d.0 = (0..10).fold(top.clone(), |d, _| d.join("a folder with a long name"));
+    fs::create_dir_all(&d.0).unwrap();
+    let png = picture(&d, "red.png", 20, 10);
+    one(&png, "jpg");
+    one(&png, "pdf");
+    one(&d.file("notes.md", "# Notes"), "html");
+    one(&d.file("list.csv", "a,b\n1,2"), "xlsx");
+    let sound = silence(&d, 300);
+    assert!(media::length(&sound).is_some());
+    one(&sound, "mp3");
+    let both = d.0.join("both.pdf");
+    quiet(|c| combine(&[png.clone(), png], Combine::Pdf, &both, &Options::default(), c)).unwrap();
+    assert!(both.is_file());
+    d.0 = top;
+}
 #[test]
 fn stopping() {
     let d = Dir::new("stopping");

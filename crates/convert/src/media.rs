@@ -123,6 +123,8 @@ pub fn convert(src: &Path, out: &Path, to: &str, o: &Options, c: &Control) -> Re
     if to == "gif" {
         return animate(&file, out, o, c);
     }
+    // Windows doesn't open every file that it finds: a path can be too long for that.
+    let about = || MediaEncodingProfile::CreateFromFileAsync(&file)?.join().or_else(|_| MediaEncodingProfile::CreateFromStreamAsync(&stream::open(src, false)?)?.join());
     let q = match o.quality {
         Quality::Small => AudioEncodingQuality::Low,
         Quality::Good => AudioEncodingQuality::Medium,
@@ -142,7 +144,7 @@ pub fn convert(src: &Path, out: &Path, to: &str, o: &Options, c: &Control) -> Re
     };
     if matches!(to, "mp4" | "wmv") {
         // The same size and speed as the original, with as many bits as that needs.
-        let from = MediaEncodingProfile::CreateFromFileAsync(&file)?.join().map_err(|_| unreadable())?.Video().map_err(|_| unreadable())?;
+        let from = about().map_err(|_| unreadable())?.Video().map_err(|_| unreadable())?;
         let video = profile.Video()?;
         let (w, h) = (from.Width()?, from.Height()?);
         if w == 0 || h == 0 {
@@ -172,10 +174,11 @@ pub fn convert(src: &Path, out: &Path, to: &str, o: &Options, c: &Control) -> Re
             _ => 100_000_000.0,
         };
         video.SetBitrate((w as f64 * h as f64 * fps.clamp(10.0, 60.0) * bits).max(300_000.0).min(most) as u32)?;
-    } else if MediaEncodingProfile::CreateFromFileAsync(&file)?.join().is_ok_and(|p| p.Video().is_ok() && p.Audio().is_err()) {
+    } else if about().is_ok_and(|p| p.Video().is_ok() && p.Audio().is_err()) {
         return Err(Error::Unreadable("This video has no sound.".into()));
     }
-    let (from, target) = (file.OpenReadAsync()?.join()?, stream::open(out, true)?);
+    let from = file.OpenReadAsync()?.join().and_then(|s| s.cast()).or_else(|_| stream::open(src, false))?;
+    let target = stream::open(out, true)?;
     let engine = MediaTranscoder::new()?;
     engine.SetHardwareAccelerationEnabled(true)?;
     engine.SetAlwaysReencode(true)?;
