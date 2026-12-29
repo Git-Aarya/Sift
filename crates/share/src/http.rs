@@ -316,9 +316,9 @@ fn plainly(e: &io::Error) -> String {
             "The other device stopped the transfer.".into()
         }
         TimedOut | WouldBlock => "The other device stopped answering.".into(),
-        StorageFull => "There isn't enough space on this drive.".into(),
-        PermissionDenied => "Windows doesn't allow it.".into(),
-        NotFound => "It isn't there any more.".into(),
+        StorageFull => "There isn\u{2019}t enough space on this drive.".into(),
+        PermissionDenied => "Windows doesn\u{2019}t allow it.".into(),
+        NotFound => "It isn\u{2019}t there any more.".into(),
         _ => e.to_string(),
     }
 }
