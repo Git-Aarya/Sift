@@ -1315,8 +1315,11 @@ impl App {
             }
         } else {
             // What this is for has to stay in sight once something is typed.
-            let file = p.pick.as_ref().is_some_and(|k| !k.ends.is_empty());
-            let hint = if file { "Type part of the file\u{2019}s name, or a path." } else { "Type part of a folder\u{2019}s name to find it anywhere on this PC, or the name of a new one." };
+            let hint = match p.pick.as_ref().map(|k| k.ends) {
+                Some(PROGRAMS) => "Type part of the program\u{2019}s name, or the path of any other program.",
+                Some([_, ..]) => "Type part of the file\u{2019}s name, or a path.",
+                _ => "Type part of a folder\u{2019}s name to find it anywhere on this PC, or the name of a new one.",
+            };
             let up = row.cut_right(28.0);
             ui.icon_button(Wid::PaletteUp, Rect::new(up.x, up.y - 2.0, 28.0, 28.0), glyph::UP, 14.0, "One folder up (Shift+Tab)", true, false);
             let text = p.pick.as_ref().filter(|_| !p.field.text.is_empty()).map_or(hint, |k| &k.title);
