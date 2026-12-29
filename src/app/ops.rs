@@ -129,10 +129,10 @@ impl App {
         match self.here().place.clone() {
             Place::Folder(p) => self.paste_into(p),
             Place::Archive { file, inner } => {
-                if let Data::Files { paths, .. } = self.clip() {
-                    self.add_to_zip(file, inner, paths);
-                } else {
-                    self.warn("Only files can be added to an archive.");
+                match self.clip() {
+                    Data::Files { paths, .. } => self.add_to_zip(file, inner, paths),
+                    Data::Nothing => self.toast(glyph::PASTE, "There is nothing to paste"),
+                    _ => self.warn("Only files can be added to an archive."),
                 }
             }
             Place::Cloud { .. } if self.here().caps.upload => {
@@ -287,7 +287,7 @@ impl App {
     pub fn touch(&mut self, dirs: &[PathBuf]) {
         let keys: FxSet<String> = dirs.iter().map(|d| path_key(d)).collect();
         let now = self.ui.now;
-        let (mut counted, mut found) = (false, false);
+        let mut counted = false;
         for p in self.tabs.iter_mut().flat_map(super::Tab::lists_mut) {
             if let Place::Space(d) = &p.place {
                 counted |= dirs.iter().any(|t| t.starts_with(d));
@@ -300,13 +300,11 @@ impl App {
             };
             if hit {
                 p.stale = Some(now);
-                found |= matches!(p.place, Place::Search { .. });
             }
         }
-        // These pages show what the index says, and are read again once it is up to date.
-        if counted || found {
-            self.index.is_old();
-        }
+        // The next search is about to miss what just changed, even if the last one was a moment ago.
+        self.index.is_old();
+        // This page shows what the index says, and is read again once that is up to date.
         if counted {
             self.update_index();
         }
@@ -363,6 +361,11 @@ impl App {
         if paths.is_empty() {
             return;
         }
+        let whole = p.whole_sets();
+        if !whole.is_empty() {
+            let first = p.chosen().into_iter().filter(|&c| whole.contains(&p.row(c))).map(|c| p.path(c)).collect();
+            return self.ask_keep_one(paths, first, forever);
+        }
         if forever {
             return self.ask_erase(paths, None);
         }
@@ -372,6 +375,20 @@ impl App {
         } else {
             self.bin(paths);
         }
+    }
+
+    /// All copies of something are selected, so nothing of it would be left.
+    fn ask_keep_one(&mut self, paths: Vec<PathBuf>, first: FxSet<PathBuf>, forever: bool) {
+        let one = first.len() == 1;
+        let of = if one { "a file".to_string() } else { crate::sys::fmt::plural(first.len() as u64, "file", "files") };
+        let text = format!("Every copy of {of} is selected, so nothing of {} would be left.", if one { "it" } else { "them" });
+        let rest: Vec<PathBuf> = paths.iter().filter(|p| !first.contains(*p)).cloned().collect();
+        let go = |paths: Vec<PathBuf>| move |app: &mut App| if forever { app.ask_erase(paths.clone(), None) } else { app.bin(paths.clone()) };
+        let d = super::dialog::Dialog::new("Delete every copy?", glyph::WARNING, move |app| {
+            app.f_note(&text);
+            app.f_gap(4.0);
+        });
+        self.open_dialog(d.other("Delete all", go(paths)).ok(if one { "Keep one" } else { "Keep one of each" }, go(rest)));
     }
 
     pub fn bin(&mut self, paths: Vec<PathBuf>) {
@@ -959,6 +976,25 @@ mod tests {
         s.0.undo();
         s.settle();
         assert_eq!(s.on_disk(), ["mail.txt = mail.txt"]);
+    }
+
+    #[test]
+    fn one_of_the_copies_can_stay() {
+        let mut s = crate::app::stage::Stage::new("keep-one", &["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]);
+        s.settle();
+        let set = |start, title: &str| super::super::arrange::Section { start, title: title.into() };
+        s.0.here_mut().sets = vec![set(0, "2 copies"), set(2, "3 copies")];
+        // While one of them isn't selected there is nothing to ask.
+        s.keys("Ctrl+A Ctrl+Space");
+        assert_eq!(s.0.here().picked.count, 4);
+        assert_eq!(s.0.here().whole_sets().len(), 1);
+        s.keys("Ctrl+A");
+        s.0.delete(true);
+        assert!(s.0.dialogs.len() == 1 && s.dialog("Delete every copy?").is_empty());
+        s.0.accept_dialog();
+        s.0.accept_dialog();
+        s.settle();
+        assert_eq!(s.on_disk(), ["a.txt = a.txt", "c.txt = c.txt"]);
     }
 
     #[test]

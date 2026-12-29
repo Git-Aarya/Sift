@@ -603,6 +603,12 @@ impl Pane {
     }
 
     /// Selected positions, from top to bottom.
+    /// The first rows of the groups of copies of which every single one is selected.
+    pub fn whole_sets(&self) -> Vec<usize> {
+        let ends = self.sets.iter().skip(1).map(|s| s.start).chain([self.list.len()]);
+        self.sets.iter().zip(ends).filter(|(s, end)| s.start < *end && (s.start..*end).all(|i| self.picked.get(i))).map(|(s, _)| s.start).collect()
+    }
+
     pub fn chosen(&self) -> Vec<usize> {
         if self.picked.count == 0 {
             return Vec::new();
