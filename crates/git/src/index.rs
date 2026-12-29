@@ -4,6 +4,7 @@ const BAD: &str = "The Git index is incomplete or damaged.";
 pub struct Entry {
     pub path: PathBuf,
     pub id: Id,
+    pub mode: u32,
     pub size: u32,
     pub secs: u32,
     pub nanos: u32,
@@ -121,8 +122,9 @@ fn parse(data: &[u8], stop: &AtomicBool) -> Result<Index> {
         {
             return Err(BAD.into());
         }
-        let mode = num(meta, 24)? & 0o170000;
+        let mode = num(meta, 24)?;
         let entry = Entry {
+            mode,
             path: PathBuf::from(name.replace('/', "\\")),
             id: meta[40..60].try_into().map_err(|_| BAD)?,
             size: num(meta, 36)?,
@@ -131,9 +133,9 @@ fn parse(data: &[u8], stop: &AtomicBool) -> Result<Index> {
             skip: ext & 0x4000 != 0,
             staged: false,
             added: ext & 0x2000 != 0,
-            submodule: mode == 0o160000,
+            submodule: mode & 0o170000 == 0o160000,
             conflict: flags & 0x3000 != 0,
-            symlink: mode == 0o120000,
+            symlink: mode & 0o170000 == 0o120000,
         };
         out.files.insert(fold(name), entry);
     }

@@ -282,7 +282,15 @@ enum Tree {
     Missing,
     Same,
     Unknown,
-    Items(HashMap<String, (bool, Id)>),
+    Items(HashMap<String, (u32, Id)>),
+}
+/// The mode as Git reads it. Old trees hold other permissions, of which only one bit counts.
+fn canonical(mode: u32) -> u32 {
+    match mode & 0o170000 {
+        0o100000 if mode & 0o100 != 0 => 0o100755,
+        0o100000 => 0o100644,
+        kind => kind,
+    }
 }
 fn tree(store: &mut Store<'_>, oid: Id) -> Option<Tree> {
     let data = store.read(oid, 2)?;
@@ -295,7 +303,7 @@ fn tree(store: &mut Store<'_>, oid: Id) -> Option<Tree> {
         let end = buf.iter().take(32768).position(|&b| b == 0)?;
         let (mode, name) = std::str::from_utf8(&buf[..end]).ok()?.split_once(' ')?;
         let hash = buf.get(end + 1..end + 21)?.try_into().ok()?;
-        list.insert(fold(name), (mode == "40000", hash));
+        list.insert(fold(name), (canonical(u32::from_str_radix(mode, 8).ok()?), hash));
         buf = &buf[end + 21..]
     }
     Some(Tree::Items(list))
@@ -340,8 +348,8 @@ pub fn added(common: &Path, head: Option<Id>, index: &mut index::Index, stop: &A
                 }..i];
                 let node = match dirs.get(parent) {
                     Some(Tree::Items(items)) => match items.get(child) {
-                        Some((true, oid)) if index.trees.get(path) == Some(oid) => Tree::Same,
-                        Some((true, oid)) => tree(&mut store, *oid).unwrap_or(Tree::Unknown),
+                        Some((0o40000, oid)) if index.trees.get(path) == Some(oid) => Tree::Same,
+                        Some((0o40000, oid)) => tree(&mut store, *oid).unwrap_or(Tree::Unknown),
                         _ => Tree::Missing,
                     },
                     Some(Tree::Missing) => Tree::Missing,
@@ -357,8 +365,8 @@ pub fn added(common: &Path, head: Option<Id>, index: &mut index::Index, stop: &A
         let leaf = key.rsplit('/').next().unwrap_or_default();
         entry.added |= match dirs.get(parent) {
             Some(Tree::Items(items)) => match items.get(leaf) {
-                Some((false, oid)) => {
-                    entry.staged = *oid != entry.id;
+                Some((mode, oid)) if *mode != 0o40000 => {
+                    entry.staged = *oid != entry.id || *mode != canonical(entry.mode);
                     false
                 }
                 _ => true,
@@ -377,6 +385,40 @@ mod tests {
         let mut writer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         writer.write_all(data).unwrap();
         writer.finish().unwrap()
+    }
+    #[test]
+    fn staged_executable_bit() {
+        let dir = std::env::temp_dir().join(format!("sift-mode-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let git = dir.join(".git");
+        let object = |id: Id, kind: &str, data: &[u8]| {
+            let name = hex(&id);
+            let folder = git.join("objects").join(&name[..2]);
+            fs::create_dir_all(&folder).unwrap();
+            let mut bytes = format!("{kind} {}\0", data.len()).into_bytes();
+            bytes.extend(data);
+            fs::write(folder.join(&name[2..]), compress(&bytes)).unwrap();
+        };
+        object([1; 20], "commit", format!("tree {}\n\nsample\n", hex(&[2; 20])).as_bytes());
+        // In the last commit, and in what is about to be the next one. Old programs wrote 664.
+        let cases = [("100644", 0o100755u32, true), ("100755", 0o100644, true), ("100664", 0o100644, false), ("100775", 0o100755, false), ("120000", 0o120000, false)];
+        for (was, is, staged) in cases {
+            let mut tree = format!("{was} x\0").into_bytes();
+            tree.extend([3; 20]);
+            object([2; 20], "tree", &tree);
+            let mut data = b"DIRC\0\0\0\x02\0\0\0\x01".to_vec();
+            data.resize(12 + 64 + 20, 0);
+            data[36..40].copy_from_slice(&is.to_be_bytes());
+            data[52..72].copy_from_slice(&[3; 20]);
+            data[73] = 1;
+            data[74] = b'x';
+            fs::write(git.join("index"), data).unwrap();
+            let stop = AtomicBool::new(false);
+            let mut index = index::read(&git, &stop).unwrap();
+            added(&git, Some([1; 20]), &mut index, &stop);
+            assert_eq!(index.files["X"].staged, staged, "{was}");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn delta_chains() {
