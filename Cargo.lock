@@ -15,6 +15,7 @@ name = "archive"
 version = "1.0.0"
 dependencies = [
  "flate2",
+ "longpath",
  "serde",
  "windows",
 ]
@@ -23,6 +24,7 @@ dependencies = [
 name = "connect"
 version = "1.0.0"
 dependencies = [
+ "longpath",
  "schannel",
  "serde",
  "serde_json",
@@ -35,6 +37,7 @@ version = "1.0.0"
 dependencies = [
  "archive",
  "flate2",
+ "longpath",
  "serde",
  "serde_json",
  "syntax",
@@ -136,6 +139,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "longpath"
+version = "1.0.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -234,6 +244,7 @@ name = "share"
 version = "1.0.0"
 dependencies = [
  "flate2",
+ "longpath",
  "windows",
 ]
 

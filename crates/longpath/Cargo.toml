@@ -1,0 +1,9 @@
+[package]
+name = "longpath"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Paths past 260 characters for Sift"
+
+[dependencies]
+windows.workspace = true

@@ -30,6 +30,7 @@ git = { path = "crates/git" }
 diff = { path = "crates/diff" }
 index = { path = "crates/index" }
 integrate = { path = "crates/integrate" }
+longpath = { path = "crates/longpath" }
 note = { path = "crates/note" }
 rename = { path = "crates/rename" }
 share = { path = "crates/share" }
