@@ -4,7 +4,7 @@ A file explorer for Windows that opens at once, stays out of the way and does mo
 
 ![Sift with a folder and the preview of a picture](docs/pictures/folder.png)
 
-- **Light.** One program of about 10 MB. A window with a folder open takes 4 to 5 MB of memory and no processor time while it waits.
+- **Light.** One program of about 10 MB. A window with a folder open takes 5 to 7 MB of memory and no processor time while it waits.
 - **Quick.** It opens in about 0.15 seconds and finds a name among 1.5 million files in a few hundredths of a second.
 - **Made for the keyboard.** Tap Alt and everything you can click gets a letter. Every shortcut can be changed.
 - **Yours.** 11 themes and an editor for more; put the toolbar, the sidebar, the columns and the start page in the order you like.

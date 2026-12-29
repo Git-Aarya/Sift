@@ -5,7 +5,7 @@ Everything here is built. ★ marks ideas that weren't asked for. The [last part
 ## Speed and memory
 
 - Opens in about 0.15 seconds
-- Uses 4 to 5 MB of memory with a folder open, and no processor time while idle
+- Uses 5 to 7 MB of memory with a folder open, and no processor time while idle
 - One program file of about 10 MB. No graphics driver, browser engine or background service
 - Copying, converting and previews run in small processes of their own. They close when they're done, so their memory is given back and a crash can't take the window down
 - Finds a name among 1.5 million files in 9 to 40 milliseconds
