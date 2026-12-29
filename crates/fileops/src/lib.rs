@@ -512,6 +512,16 @@ fn delete_open(f: &File) -> windows::core::Result<()> {
         )
     }
 }
+/// A failed write must remove only the file we opened, even if its name has changed.
+pub fn create_file<E: From<io::Error>>(p: &Path, write: impl FnOnce(&mut File) -> Result<(), E>) -> Result<(), E> {
+    const WRITE_AND_DELETE: u32 = 0x40000000 | 0x10000;
+    let mut f = File::options().access_mode(WRITE_AND_DELETE).write(true).create_new(true).open(p)?;
+    let result = write(&mut f);
+    if result.is_err() {
+        let _ = release(&f);
+    }
+    result
+}
 /// Opens something that is being moved to another drive, until the end. Nobody can write to it
 /// meanwhile, and what gets deleted is this very file, even if another one has its name by then.
 /// When it can't be deleted, this fails before anything was copied.
@@ -760,6 +770,7 @@ struct Job<'a> {
     stop: AtomicBool,
     ask: Mutex<()>,
     report: Mutex<Report>,
+    replaced: Mutex<HashSet<String>>,
     tally: Mutex<Tally>,
     /// What stayed where it is because someone said so.
     skipped: Mutex<Vec<PathBuf>>,
@@ -774,6 +785,7 @@ impl<'a> Job<'a> {
             stop: AtomicBool::new(false),
             ask: Mutex::new(()),
             report: Mutex::default(),
+            replaced: Mutex::default(),
             tally: Mutex::default(),
             skipped: Mutex::default(),
         }
@@ -816,6 +828,9 @@ impl<'a> Job<'a> {
         let mut t = lock(&self.tally);
         t.counting = if on { t.counting + 1 } else { t.counting.saturating_sub(1) }
     }
+    fn replaced(&self, dst: &Path) {
+        lock(&self.replaced).insert(plain(dst).to_string_lossy().to_lowercase());
+    }
     fn fail(&self, p: &Path, e: Error) {
         lock(&self.report).failed.push((plain(p), e))
     }
@@ -845,6 +860,13 @@ impl<'a> Job<'a> {
     }
     fn finish(self) -> Report {
         let mut r = self.report.into_inner().unwrap_or_default();
+        // Undo must never take a replacement back to the earlier file's home.
+        let replaced = self.replaced.into_inner().unwrap_or_default();
+        if !replaced.is_empty() {
+            let kept = |(_, p): &(PathBuf, PathBuf)| !replaced.contains(&p.to_string_lossy().to_lowercase());
+            r.done.retain(kept);
+            r.merged.retain(kept);
+        }
         r.stopped = self.stop.load(Ordering::Relaxed);
         let p = Progress {
             counting: false,
@@ -924,6 +946,7 @@ impl Drop for Turn<'_> {
 /// What there is to know about a drive before writing to it or reading from it.
 #[derive(Clone, Copy)]
 struct Drive {
+    id: usize,
     /// How many files at once it can handle well.
     hands: usize,
     network: bool,
@@ -949,7 +972,9 @@ impl Known {
     fn drive(&mut self, folder: &Path) -> (String, Drive) {
         let place = self.real(folder).unwrap_or_else(|_| folder.into());
         let root = volume(&place).map(|v| v.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let id = self.drives.len();
         let drive = *self.drives.entry(root.clone()).or_insert_with(|| Drive {
+            id,
             hands: threads(&place),
             network: on_remote(&place),
             fat: fat32(&place),
@@ -1009,6 +1034,7 @@ unsafe extern "system" fn notify(
     }
 }
 struct Task {
+    drive: usize,
     src: PathBuf,
     dst: PathBuf,
     replace: bool,
@@ -1032,8 +1058,18 @@ fn cache_pressure(n: u64) -> bool {
 /// as the copies are safe, and making sure of that is a lot quicker for many at once.
 #[derive(Default)]
 struct Batch {
+    several_drives: bool,
     files: Vec<(Task, File)>,
     bytes: u64,
+}
+fn last_files(drives: impl Iterator<Item = Option<usize>>) -> HashMap<usize, usize> {
+    let mut last = HashMap::new();
+    for (i, drive) in drives.enumerate() {
+        if let Some(d) = drive {
+            last.insert(d, i);
+        }
+    }
+    last
 }
 impl Batch {
     const BYTES: u64 = 64 << 20;
@@ -1047,12 +1083,16 @@ impl Batch {
     fn finish(&mut self, j: &Job) {
         self.bytes = 0;
         let files = std::mem::take(&mut self.files);
-        let last = files.iter().rposition(|(t, _)| !t.link && !t.is_dir);
+        let mut drives = files.iter().map(|(t, _)| (!t.link && !t.is_dir).then_some(t.drive));
+        let single = if self.several_drives { None } else { drives.rposition(|d| d.is_some()) };
+        let all = self.several_drives.then(|| last_files(drives));
+        let last = |drive| all.as_ref().map_or(single, |m| m.get(&drive).copied());
         // All of them first. Whatever fails here still has its original.
         let safe: Vec<bool> = (files.iter().enumerate())
             .map(|(i, (t, _))| {
-                let r = if t.link || t.is_dir { Ok(()) } else { settle(&t.dst, Some(i) == last) };
+                let r = if t.link || t.is_dir { Ok(()) } else { settle(&t.dst, Some(i) == last(t.drive)) };
                 r.map_err(|e| {
+                    // Nothing else can have the name yet: what replaces it waits until this is over.
                     if !t.replace {
                         let _ = dispose(&t.dst, t.is_dir);
                     }
@@ -1061,13 +1101,12 @@ impl Batch {
                 .is_ok()
             })
             .collect();
-        // The last one speaks for the drive.
-        let sure = last.is_none_or(|i| safe[i]);
-        for ((t, held), safe) in files.into_iter().zip(safe) {
-            if !safe {
+        for (i, (t, held)) in files.into_iter().enumerate() {
+            if !safe[i] {
                 continue;
             }
-            if !sure && settle(&t.dst, true).is_err() {
+            let sure = last(t.drive).is_none_or(|i| safe[i]);
+            if !sure && (t.link || t.is_dir || settle(&t.dst, true).is_err()) {
                 j.fail(&t.src, Error::Offline);
                 continue;
             }
@@ -1142,7 +1181,11 @@ fn copy_file(t: &Task, j: &Job) -> Result<Option<File>, Error> {
         if !t.link && fs::metadata(&tmp)?.len() != t.size {
             return Err(Error::Other("The copy is incomplete.".into()));
         }
-        rename(&tmp, &t.dst, t.replace)
+        rename(&tmp, &t.dst, t.replace)?;
+        if t.replace {
+            j.replaced(&t.dst)
+        }
+        Ok(())
     })();
     if committed.is_err() {
         let _ = dispose(&tmp, t.is_dir);
@@ -1183,14 +1226,15 @@ fn allowed(p: &Path) -> Result<(), Error> {
     }
     Ok(())
 }
-fn check_pair(a: &Path, b: &Path, moving: bool, known: &mut Known) -> Result<(), Error> {
+fn check_pair(a: &Path, b: &Path, moving: bool, known: &mut Known) -> Result<bool, Error> {
     allowed(a)?;
     allowed(b)?;
     if moving {
         safe_root(a)?
     }
     let m = fs::symlink_metadata(a)?;
-    if m.is_dir() && !surrogate(a, &m)? {
+    let folder = m.is_dir() && !surrogate(a, &m)?;
+    if folder {
         let actual = real(a)?;
         if known.real(parent(b))?.ancestors().any(|v| same(v, &actual)) || same(&real(b)?, &actual) {
             return Err(Error::IntoItself);
@@ -1202,7 +1246,7 @@ fn check_pair(a: &Path, b: &Path, moving: bool, known: &mut Known) -> Result<(),
     {
         return Err(Error::IntoItself);
     }
-    Ok(())
+    Ok(folder)
 }
 struct Folder {
     src: PathBuf,
@@ -1257,6 +1301,7 @@ fn prepare(item: &Item, moving: bool, taken: &HashSet<u64>, j: &Job) -> Result<O
         }
     }
     Ok(Some(Task {
+        drive: 0,
         src: src.into(),
         dst: target,
         merged: item.merged,
@@ -1307,14 +1352,40 @@ struct Level {
 fn run(pairs: &[(PathBuf, PathBuf)], moving: bool, apart: bool, w: &dyn Watcher) -> Report {
     let j = Job::new(w);
     let mut known = Known::default();
+    let mut has_folder = false;
     for (src, dst) in pairs {
-        if let Err(e) = check_pair(src, dst, moving, &mut known) {
-            j.fail(src, e)
+        match check_pair(src, dst, moving, &mut known) {
+            Ok(folder) => has_folder |= folder,
+            Err(e) => j.fail(src, e),
         }
     }
     if !lock(&j.report).failed.is_empty() {
         return j.finish();
     }
+    // Undo must finish moving children out before moving their folder. On redo, planning
+    // the children too soon would create the folder before it can be moved into place.
+    let mut start = 0;
+    if moving && has_folder && pairs.len() > 1 {
+        let mut parents: HashSet<&Path> = HashSet::new();
+        let mut targets = HashSet::new();
+        for (i, (src, dst)) in pairs.iter().enumerate() {
+            if parents.contains(src.as_path()) || parent(dst).ancestors().any(|p| targets.contains(p)) {
+                carry(&pairs[start..i], moving, apart, &j, &mut known);
+                if !j.active() || !lock(&j.report).failed.is_empty() || !lock(&j.skipped).is_empty() {
+                    return j.finish();
+                }
+                start = i;
+                parents.clear();
+                targets.clear();
+            }
+            parents.extend(parent(src).ancestors());
+            targets.insert(dst.as_path());
+        }
+    }
+    carry(&pairs[start..], moving, apart, &j, &mut known);
+    j.finish()
+}
+fn carry(pairs: &[(PathBuf, PathBuf)], moving: bool, apart: bool, j: &Job, known: &mut Known) {
     let mut ways: HashMap<(&Path, &Path), Way> = HashMap::new();
     let mut plan = vec![];
     for (src, dst) in pairs {
@@ -1328,6 +1399,7 @@ fn run(pairs: &[(PathBuf, PathBuf)], moving: bool, apart: bool, w: &dyn Watcher)
                 }
                 let ((a, from_drive), (b, to_drive)) = (known.drive(from), known.drive(to));
                 let drive = Drive {
+                    id: to_drive.id,
                     hands: from_drive.hands.min(to_drive.hands),
                     network: from_drive.network || to_drive.network,
                     fat: to_drive.fat,
@@ -1343,6 +1415,7 @@ fn run(pairs: &[(PathBuf, PathBuf)], moving: bool, apart: bool, w: &dyn Watcher)
         }
         plan.push((src, dst, way))
     }
+    let several_drives = plan.first().is_some_and(|p| ways.values().any(|w| w.drive.id != p.2.drive.id));
     let hands = plan.iter().map(|p| p.2.drive.hands).min().unwrap_or(1);
     let mut folders: Vec<Folder> = vec![];
     let (tx, rx) = sync_channel::<Task>(64);
@@ -1350,22 +1423,22 @@ fn run(pairs: &[(PathBuf, PathBuf)], moving: bool, apart: bool, w: &dyn Watcher)
     let busy = Busy::default();
     let over = AtomicBool::new(false);
     // Each worker owns its temporary file. Collision decisions stay on the walker.
-    let work = || {
-        let mut batch = Batch::default();
+    let batches: Vec<_> = (0..hands).map(|_| Mutex::new(Batch { several_drives, ..Batch::default() })).collect();
+    let work = |batch: &Mutex<Batch>| {
         loop {
             let Ok(t) = lock(&rx).recv() else { break };
             let _turn = busy.turn();
             if t.size >= Batch::BYTES {
                 // Those shouldn't have to wait for a large one.
-                batch.finish(&j)
+                lock(batch).finish(j)
             }
             while j.active() {
-                match copy_file(&t, &j) {
+                match copy_file(&t, j) {
                     Ok(held) => {
                         j.progress(&t.src, 0, 1);
                         match held {
-                            Some(f) => batch.add(t, f, &j),
-                            None => completed(t, &j, true),
+                            Some(f) => lock(batch).add(t, f, j),
+                            None => completed(t, j, true),
                         }
                         break;
                     }
@@ -1379,7 +1452,7 @@ fn run(pairs: &[(PathBuf, PathBuf)], moving: bool, apart: bool, w: &dyn Watcher)
             }
         }
         // Also when it was stopped: these are copied, so their move gets finished.
-        batch.finish(&j)
+        lock(batch).finish(j)
     };
     thread::scope(|scope| {
         if plan.iter().any(|p| p.2.far) {
@@ -1397,8 +1470,9 @@ fn run(pairs: &[(PathBuf, PathBuf)], moving: bool, apart: bool, w: &dyn Watcher)
             let mut started = 0;
             let mut give = |t: Task| {
                 if started < hands {
+                    let batch = &batches[started];
                     started += 1;
-                    workers.spawn(work);
+                    workers.spawn(move || work(batch));
                 }
                 busy.more();
                 let _ = tx.send(t);
@@ -1435,18 +1509,24 @@ fn run(pairs: &[(PathBuf, PathBuf)], moving: bool, apart: bool, w: &dyn Watcher)
                         },
                     };
                     if taken.contains(&name_key(&item.dst)) {
-                        // Someone may have to be asked about that one, so it has to be there.
-                        busy.wait()
+                        // A worker can be idle with originals still waiting to be deleted.
+                        busy.wait();
+                        for batch in &batches {
+                            lock(batch).finish(j)
+                        }
                     }
                     let done = (|| -> Result<bool, Error> {
-                        let Some(mut t) = prepare(&item, moving, &taken, &j)? else { return Ok(false) };
+                        let Some(mut t) = prepare(&item, moving, &taken, j)? else { return Ok(false) };
                         let existing = fs::symlink_metadata(&t.dst).is_ok();
                         if !way.far && (!existing || t.replace) && rename_near(&t.src, &t.dst, t.replace)? {
+                            if t.replace {
+                                j.replaced(&t.dst)
+                            }
                             if !t.top {
                                 j.expect(0, 1)
                             }
                             j.progress(&t.src, 0, 1);
-                            completed(t, &j, true);
+                            completed(t, j, true);
                             return Ok(true);
                         }
                         if t.is_dir && !t.link {
@@ -1485,6 +1565,7 @@ fn run(pairs: &[(PathBuf, PathBuf)], moving: bool, apart: bool, w: &dyn Watcher)
                             return Err(Error::DiskFull);
                         }
                         taken.insert(name_key(&t.dst));
+                        t.drive = way.drive.id;
                         t.network = way.drive.network;
                         if !way.far {
                             j.expect(t.size, u64::from(!t.top))
@@ -1566,7 +1647,6 @@ fn run(pairs: &[(PathBuf, PathBuf)], moving: bool, apart: bool, w: &dyn Watcher)
         let order: HashMap<PathBuf, usize> = pairs.iter().enumerate().map(|(i, p)| (plain(&p.0), i)).collect();
         lock(&j.report).done.sort_by_cached_key(|(from, _)| order.get(from).copied().unwrap_or(usize::MAX))
     }
-    j.finish()
 }
 /// Stands for a name in a folder, however it is written.
 fn name_key(p: &Path) -> u64 {
@@ -1821,6 +1901,35 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn replacing_a_move_waits_for_the_original_to_go() {
+        struct Replace(PathBuf);
+        impl Watcher for Replace {
+            fn go_on(&self) -> bool { true }
+            fn progress(&self, _: Progress, _: &Path) {}
+            fn trouble(&self, _: &Path, _: &Error) -> Retry { Retry::Skip }
+            fn clash(&self, _: &Clash) -> Answer {
+                assert!(!self.0.exists());
+                Answer::Replace
+            }
+        }
+        let d = Tmp::new();
+        let (a, b, to) = (d.0.join("a"), d.0.join("b"), d.0.join("out"));
+        fs::write(&a, "first").unwrap();
+        fs::write(&b, "second").unwrap();
+        let r = run(&[(a.clone(), to.clone()), (b.clone(), to.clone())], true, true, &Replace(a));
+        assert!(r.failed.is_empty() && !b.exists(), "{r:?}");
+        assert_eq!(fs::read(to).unwrap(), b"second");
+        assert!(r.done.is_empty() && r.merged.is_empty());
+        assert_eq!(r.replaced, 1);
+    }
+
+    #[test]
+    fn last_regular_file_on_each_drive() {
+        let drives = [Some(1), Some(2), Some(1), None, Some(3), None];
+        assert_eq!(last_files(drives.into_iter()), HashMap::from([(1, 2), (2, 1), (3, 4)]));
     }
 
     #[test]
