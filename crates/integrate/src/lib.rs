@@ -158,9 +158,9 @@ pub struct State {
 }
 
 pub fn state(p: &Places) -> State {
-    let dir_verb_ok = has_nonempty_string(p, DIR_VERB_CMD_KEY, "");
-    let drive_verb_ok = has_nonempty_string(p, DRIVE_VERB_CMD_KEY, "");
-    let bg_verb_ok = has_nonempty_string(p, BG_VERB_CMD_KEY, "");
+    let dir_verb_ok = our_verb(p, DIR_VERB_KEY, DIR_VERB_CMD_KEY).unwrap_or(false);
+    let drive_verb_ok = our_verb(p, DRIVE_VERB_KEY, DRIVE_VERB_CMD_KEY).unwrap_or(false);
+    let bg_verb_ok = our_verb(p, BG_VERB_KEY, BG_VERB_CMD_KEY).unwrap_or(false);
     let dir_hidden = reg_value_exists(p, DIR_VERB_KEY, "ProgrammaticAccessOnly");
     let drive_hidden = reg_value_exists(p, DRIVE_VERB_KEY, "ProgrammaticAccessOnly");
     let dir_default_ours = is_sift_shell_default(p, DIR_SHELL_KEY);
@@ -168,13 +168,10 @@ pub fn state(p: &Places) -> State {
 
     let start_menu_lnk = p.start_menu.join(SHORTCUT_FILE);
     let desktop_lnk = p.desktop.join(SHORTCUT_FILE);
-    let start_menu = start_menu_lnk.is_file();
-    let desktop = desktop_lnk.is_file();
-    let hotkey = if start_menu {
-        read_shortcut_hotkey(&start_menu_lnk).unwrap_or(0)
-    } else {
-        0
-    };
+    let keys = read_shortcut_hotkey(&start_menu_lnk).ok();
+    let start_menu = keys.is_some();
+    let desktop = read_shortcut_hotkey(&desktop_lnk).is_ok();
+    let hotkey = keys.unwrap_or(0);
 
     let installed_exe = installed_exe_path(p);
     let installed = if installed_exe.is_file() {
@@ -221,6 +218,7 @@ pub fn turn(p: &Places, way: Way, on: bool, exe: &Path) -> Result<()> {
 pub fn set_hotkey(p: &Places, keys: u16, exe: &Path) -> Result<()> {
     let lnk_path = p.start_menu.join(SHORTCUT_FILE);
     if lnk_path.is_file() {
+        read_shortcut_hotkey(&lnk_path)?;
         update_shortcut_hotkey(&lnk_path, keys)
     } else {
         write_shortcut(&lnk_path, exe, Some(keys))
@@ -240,7 +238,11 @@ pub fn install(p: &Places, from: &Path, version: &str) -> Result<PathBuf> {
         replace_installed_exe(from, &install_dir, &target_exe)?;
     }
 
-    turn(p, Way::StartMenu, true, &target_exe)?;
+    // Somebody else's shortcut with this name stays. Sift works without its own.
+    let shortcut = p.start_menu.join(SHORTCUT_FILE);
+    if !shortcut.exists() || read_shortcut_hotkey(&shortcut).is_ok() {
+        turn(p, Way::StartMenu, true, &target_exe)?;
+    }
     write_install_registry(p, &install_dir, &target_exe, version)?;
     repair(p, &target_exe)?;
 
@@ -448,15 +450,20 @@ fn is_our_wine_command(p: &Places, cmd: &str) -> bool {
 }
 
 fn set_wine(p: &Places, on: bool, exe: &Path) -> Result<()> {
+    let prev_cmd = reg_get_raw(p, WINE_CMD_KEY, "")?;
+    let prev_ours = reg_get_string(p, BEFORE_KEY, "WinE_Ours")?;
+    let empty = reg_get_string(p, WINE_CMD_KEY, "DelegateExecute")?.as_deref() == Some("");
+    let ours = (empty || prev_ours.is_some()) && reg_get_string(p, WINE_CMD_KEY, "")?.is_some_and(|s| is_our_wine_command(p, &s));
+    // The command may already be back after an interrupted restore.
+    let restoring = prev_ours.is_some() && prev_cmd == reg_get_raw(p, BEFORE_KEY, "WinE_Command_Value")?;
     if on {
         let cmd_val = quoted_exe(exe);
-        let already_ours = is_wine_ours(p);
-        let prev_cmd = reg_get_raw(p, WINE_CMD_KEY, "")?;
         let prev_del = reg_get_raw(p, WINE_CMD_KEY, "DelegateExecute")?;
-        let prev_ours = reg_get_string(p, BEFORE_KEY, "WinE_Ours")?;
 
-        if !already_ours {
+        if !ours {
             save_backup(p, "WinE_Command", prev_cmd.as_ref())?;
+        }
+        if !(empty && (ours || restoring)) {
             save_backup(p, "WinE_Delegate", prev_del.as_ref())?;
         }
 
@@ -471,10 +478,8 @@ fn set_wine(p: &Places, on: bool, exe: &Path) -> Result<()> {
         if let Err(err) = write_res {
             let _ = restore_raw_value(p, WINE_CMD_KEY, "", prev_cmd.as_ref());
             let _ = restore_raw_value(p, WINE_CMD_KEY, "DelegateExecute", prev_del.as_ref());
-            if already_ours {
-                if let Some(old_ours) = prev_ours {
-                    let _ = reg_set_string(p, BEFORE_KEY, "WinE_Ours", &old_ours);
-                }
+            if let Some(old_ours) = prev_ours {
+                let _ = reg_set_string(p, BEFORE_KEY, "WinE_Ours", &old_ours);
             } else {
                 let _ = clear_backup(p, "WinE_Command");
                 let _ = clear_backup(p, "WinE_Delegate");
@@ -485,11 +490,13 @@ fn set_wine(p: &Places, on: bool, exe: &Path) -> Result<()> {
         }
         Ok(())
     } else {
-        if is_wine_ours(p) {
+        if ours {
             restore_backup_to(p, "WinE_Command", WINE_CMD_KEY, "")?;
-            restore_backup_to(p, "WinE_Delegate", WINE_CMD_KEY, "DelegateExecute")?;
-            prune_empty_keys(p, WINE_CMD_KEY);
         }
+        if empty && (ours || restoring) {
+            restore_backup_to(p, "WinE_Delegate", WINE_CMD_KEY, "DelegateExecute")?;
+        }
+        prune_empty_keys(p, WINE_CMD_KEY);
         clear_backup(p, "WinE_Command")?;
         clear_backup(p, "WinE_Delegate")?;
         reg_delete_value_and_prune(p, BEFORE_KEY, "WinE_Ours")?;
@@ -504,6 +511,59 @@ fn is_sift_shell_default(p: &Places, shell_key: &str) -> bool {
         reg_get_string(p, shell_key, ""),
         Ok(Some(v)) if v.eq_ignore_ascii_case("Sift")
     )
+}
+
+/// Whether an entry is ours, and complete.
+fn our_verb(p: &Places, key: &str, command: &str) -> Result<bool> {
+    Ok(verb_exes(p, key, command)?.is_some_and(|(icon, run)| icon.is_some() && icon == run))
+}
+
+/// The programs that an entry of ours names for its icon and to be started. They differ, or one is
+/// missing, when the computer was turned off while it was written. Nothing if the entry isn't ours.
+#[allow(clippy::type_complexity)]
+fn verb_exes(p: &Places, key: &str, command: &str) -> Result<Option<(Option<String>, Option<String>)>> {
+    if reg_get_string(p, key, "")?.as_deref() != Some(VERB_LABEL) {
+        return Ok(None);
+    }
+    let end = if key == BG_VERB_KEY { " \"%V\"" } else { " \"%1\"" };
+    let mut found = [None, None];
+    for (found, (key, name, end)) in found.iter_mut().zip([(key, "Icon", ",0"), (command, "", end)]) {
+        if reg_get_raw(p, key, name)?.is_some() {
+            let text = reg_get_string(p, key, name)?.unwrap_or_default();
+            let Some(exe) = text.strip_suffix(end).filter(|s| s.len() > 2 && s.starts_with('"') && s.ends_with('"')) else { return Ok(None) };
+            *found = Some(exe.to_string());
+        }
+    }
+    let [icon, run] = found;
+    Ok(Some((icon, run)))
+}
+
+fn remove_verb(p: &Places, key: &str, command: &str) -> Result<()> {
+    if verb_exes(p, key, command)?.is_some() {
+        reg_delete_value_and_prune(p, command, "")?;
+        reg_delete_value(p, key, "Icon")?;
+        reg_delete_value(p, key, "")?;
+        if reg_get_string(p, key, "ProgrammaticAccessOnly")?.as_deref() == Some("") {
+            reg_delete_value(p, key, "ProgrammaticAccessOnly")?;
+        }
+        prune_empty_keys(p, key);
+    }
+    Ok(())
+}
+
+fn check_verbs(p: &Places, background: bool) -> Result<()> {
+    for (key, command) in [(DIR_VERB_KEY, DIR_VERB_CMD_KEY), (DRIVE_VERB_KEY, DRIVE_VERB_CMD_KEY), (BG_VERB_KEY, BG_VERB_CMD_KEY)] {
+        if !background && key == BG_VERB_KEY {
+            continue;
+        }
+        if verb_exes(p, key, command)?.is_none() && (reg_get_raw(p, command, "")?.is_some()
+            || reg_get_raw(p, key, "")?.is_some() || reg_get_raw(p, key, "Icon")?.is_some()
+            || reg_get_raw(p, key, "ProgrammaticAccessOnly")?.is_some())
+        {
+            return Err("Another program is using the Sift menu entry.".into());
+        }
+    }
+    Ok(())
 }
 
 fn write_verb(p: &Places, verb_key: &str, cmd_key: &str, exe: &Path, arg: &str, hidden: bool) -> Result<()> {
@@ -522,6 +582,7 @@ fn write_verb(p: &Places, verb_key: &str, cmd_key: &str, exe: &Path, arg: &str, 
 
 fn set_folders(p: &Places, on: bool, exe: &Path) -> Result<()> {
     if on {
+        check_verbs(p, false)?;
         let menu_on = state(p).menu;
         let hidden = !menu_on;
 
@@ -580,8 +641,8 @@ fn set_folders(p: &Places, on: bool, exe: &Path) -> Result<()> {
         clear_backup(p, "DriveShell")?;
 
         if !menu_on {
-            reg_delete_tree_and_prune(p, DIR_VERB_KEY)?;
-            reg_delete_tree_and_prune(p, DRIVE_VERB_KEY)?;
+            remove_verb(p, DIR_VERB_KEY, DIR_VERB_CMD_KEY)?;
+            remove_verb(p, DRIVE_VERB_KEY, DRIVE_VERB_CMD_KEY)?;
         }
         prune_empty_keys(p, DIR_SHELL_KEY);
         prune_empty_keys(p, DRIVE_SHELL_KEY);
@@ -591,6 +652,7 @@ fn set_folders(p: &Places, on: bool, exe: &Path) -> Result<()> {
 
 fn set_menu(p: &Places, on: bool, exe: &Path) -> Result<()> {
     if on {
+        check_verbs(p, true)?;
         let had_dir_verb = reg_key_exists(p, DIR_VERB_KEY);
         let had_drive_verb = reg_key_exists(p, DRIVE_VERB_KEY);
         let had_bg_verb = reg_key_exists(p, BG_VERB_KEY);
@@ -622,22 +684,22 @@ fn set_menu(p: &Places, on: bool, exe: &Path) -> Result<()> {
         }
         Ok(())
     } else {
-        reg_delete_tree_and_prune(p, BG_VERB_KEY)?;
+        remove_verb(p, BG_VERB_KEY, BG_VERB_CMD_KEY)?;
 
         if is_sift_shell_default(p, DIR_SHELL_KEY) {
-            if reg_key_exists(p, DIR_VERB_KEY) {
+            if our_verb(p, DIR_VERB_KEY, DIR_VERB_CMD_KEY)? {
                 reg_set_string(p, DIR_VERB_KEY, "ProgrammaticAccessOnly", "")?;
             }
         } else {
-            reg_delete_tree_and_prune(p, DIR_VERB_KEY)?;
+            remove_verb(p, DIR_VERB_KEY, DIR_VERB_CMD_KEY)?;
         }
 
         if is_sift_shell_default(p, DRIVE_SHELL_KEY) {
-            if reg_key_exists(p, DRIVE_VERB_KEY) {
+            if our_verb(p, DRIVE_VERB_KEY, DRIVE_VERB_CMD_KEY)? {
                 reg_set_string(p, DRIVE_VERB_KEY, "ProgrammaticAccessOnly", "")?;
             }
         } else {
-            reg_delete_tree_and_prune(p, DRIVE_VERB_KEY)?;
+            remove_verb(p, DRIVE_VERB_KEY, DRIVE_VERB_CMD_KEY)?;
         }
         Ok(())
     }
@@ -747,11 +809,13 @@ fn set_shortcut(p: &Places, folder: &Path, on: bool, exe: &Path) -> Result<()> {
     let lnk_path = folder.join(SHORTCUT_FILE);
     if on {
         let existing_hotkey = if lnk_path.is_file() {
-            read_shortcut_hotkey(&lnk_path).ok()
+            Some(read_shortcut_hotkey(&lnk_path)?)
         } else {
             None
         };
         write_shortcut(&lnk_path, exe, existing_hotkey)
+    } else if read_shortcut_hotkey(&lnk_path).is_err() {
+        Ok(())
     } else {
         match fs::remove_file(&lnk_path) {
             Ok(()) => Ok(()),
@@ -762,6 +826,9 @@ fn set_shortcut(p: &Places, folder: &Path, on: bool, exe: &Path) -> Result<()> {
 }
 
 fn read_shortcut_hotkey(lnk_path: &Path) -> Result<u16> {
+    if !lnk_path.is_file() {
+        return Err("The shortcut is missing.".into());
+    }
     let _com = ComGuard::init()?;
     let link: IShellLinkW =
         unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
@@ -772,6 +839,12 @@ fn read_shortcut_hotkey(lnk_path: &Path) -> Result<u16> {
     let wide_lnk = to_wide(lnk_path.as_os_str());
     unsafe { persist.Load(PCWSTR(wide_lnk.as_ptr()), STGM_READ) }
         .map_err(|_| format!("Could not read shortcut {}.", lnk_path.display()))?;
+    let mut description = [0u16; 256];
+    if unsafe { link.GetDescription(&mut description) }.is_err()
+        || !description.starts_with(&str_to_wide(SHORTCUT_DESCRIPTION))
+    {
+        return Err(format!("Another shortcut already exists at {}.", lnk_path.display()));
+    }
     unsafe { link.GetHotkey() }
         .map_err(|_| format!("Could not read the hotkey from {}.", lnk_path.display()))
 }
@@ -831,17 +904,22 @@ fn update_shortcut_hotkey(lnk_path: &Path, keys: u16) -> Result<()> {
 
 // --- Install & Remove helpers ---
 
-fn clean_old_update_files(install_dir: &Path) {
+fn clean_old_update_files(install_dir: &Path) -> String {
+    let mut busy = String::new();
     let entries = match fs::read_dir(install_dir) {
         Ok(it) => it,
-        Err(_) => return,
+        Err(_) => return busy,
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if name.starts_with("sift.old") && name.ends_with(".exe") {
-            let _ = fs::remove_file(entry.path());
+        let Some(digits) = name.strip_prefix("sift.old").and_then(|s| s.strip_suffix(".exe")) else { continue };
+        let Ok(n @ 1..=10_000) = digits.parse::<u32>() else { continue };
+        if digits == n.to_string() && entry.file_type().is_ok_and(|t| t.is_file()) && fs::remove_file(entry.path()).is_err() {
+            // Only names made by next_old_exe_path can go into the cleanup command.
+            busy.push_str(&format!(" Sift.old{n}.exe"));
         }
     }
+    busy
 }
 
 fn replace_installed_exe(from: &Path, install_dir: &Path, target_exe: &Path) -> Result<()> {
@@ -967,20 +1045,18 @@ fn spawn_deferred_cleanup(install_dir: &Path) -> Result<()> {
     const SCRIPT: &str = concat!(
         r#""for /l %i in (1,1,60) do ("#,
         r#""!SystemRoot!\System32\ping.exe" -n 2 127.0.0.1 >nul & "#,
-        r#"del /f /q "!SIFT_REMOVE_DIR!\Sift.exe" >nul 2>&1 & "#,
-        r#"del /f /q "!SIFT_REMOVE_DIR!\Sift.old*.exe" >nul 2>&1 & "#,
-        r#"if not exist "!SIFT_REMOVE_DIR!\Sift.exe" ("#,
-        r#"if not exist "!SIFT_REMOVE_DIR!\Sift.old*.exe" ("#,
-        r#"rd "!SIFT_REMOVE_DIR!" >nul 2>&1 & "#,
-        r#"if not exist "!SIFT_REMOVE_DIR!\" exit"#,
-        r#")))""#,
+        r#"set "busy=" & for %j in (Sift.exe{old}) do ("#,
+        r#"if not exist "!SIFT_REMOVE_DIR!\%j\" ("#,
+        r#"del /f /q "!SIFT_REMOVE_DIR!\%j" >nul 2>&1 & "#,
+        r#"if exist "!SIFT_REMOVE_DIR!\%j" set "busy=1")) & "#,
+        r#"if not defined busy (rd "!SIFT_REMOVE_DIR!" >nul 2>&1 & exit))""#,
     );
 
     let comspec = std::env::var_os("COMSPEC").unwrap_or_else(|| OsString::from("cmd.exe"));
     // Run from temp so cmd.exe itself never holds a handle on install_dir when rd executes.
     Command::new(comspec)
         .args(["/d", "/v:on", "/c"])
-        .raw_arg(SCRIPT)
+        .raw_arg(SCRIPT.replace("{old}", &clean_old_update_files(install_dir)))
         .env("SIFT_REMOVE_DIR", install_dir)
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
@@ -1131,10 +1207,6 @@ fn reg_key_exists(p: &Places, rel: &str) -> bool {
 
 fn reg_value_exists(p: &Places, rel: &str, name: &str) -> bool {
     matches!(reg_get_raw(p, rel, name), Ok(Some(_)))
-}
-
-fn has_nonempty_string(p: &Places, rel: &str, name: &str) -> bool {
-    matches!(reg_get_string(p, rel, name), Ok(Some(v)) if !v.is_empty())
 }
 
 fn reg_get_raw(p: &Places, rel: &str, name: &str) -> Result<Option<RawRegValue>> {
@@ -1502,6 +1574,116 @@ mod tests {
     fn system_ping_exe() -> PathBuf {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
         PathBuf::from(root).join("System32").join("PING.EXE")
+    }
+
+    #[test]
+    fn only_numbered_backups() {
+        let env = TestEnv::new("");
+        let keep = env.make_dummy_exe("Sift.old-personal.exe");
+        let old = env.make_dummy_exe("Sift.old12.exe");
+        clean_old_update_files(&env.root_dir);
+        assert!(keep.is_file());
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn unrelated_shortcut_survives() {
+        let env = TestEnv::new("");
+        let p = &env.places;
+        let exe = env.make_dummy_exe("Sift.exe");
+        let file = p.desktop.join(SHORTCUT_FILE);
+        fs::write(&file, b"another shortcut").unwrap();
+        repair(p, &exe).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"another shortcut");
+        set_shortcut(p, &p.desktop, false, &exe).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"another shortcut");
+        assert!(set_shortcut(p, &p.desktop, true, &exe).is_err());
+    }
+
+    #[test]
+    fn half_written_entry_is_ours() {
+        let env = TestEnv::new("");
+        let p = &env.places;
+        let exe = env.make_dummy_exe("Sift.exe");
+        // The computer was turned off after the first two values.
+        reg_set_string(p, DIR_VERB_KEY, "", VERB_LABEL).unwrap();
+        reg_set_string(p, DIR_VERB_KEY, "Icon", &icon_spec(&exe)).unwrap();
+        assert!(!state(p).menu);
+        set_menu(p, true, &exe).unwrap();
+        assert!(state(p).menu);
+        // The same while it was pointed at another place.
+        reg_set_string(p, DIR_VERB_KEY, "Icon", &icon_spec(&env.make_dummy_exe("new/Sift.exe"))).unwrap();
+        assert!(!state(p).menu);
+        set_menu(p, false, &exe).unwrap();
+        assert!(!reg_key_exists(p, DIR_VERB_KEY) && !reg_key_exists(p, BG_VERB_KEY));
+    }
+
+    #[test]
+    fn installs_next_to_another_shortcut() {
+        let env = TestEnv::new("");
+        let p = &env.places;
+        let file = p.start_menu.join(SHORTCUT_FILE);
+        fs::create_dir_all(&p.start_menu).unwrap();
+        fs::write(&file, b"another shortcut").unwrap();
+        let installed = install(p, &env.make_dummy_exe("Sift.exe"), "1.0").unwrap();
+        assert!(installed.is_file() && reg_key_exists(p, UNINSTALL_KEY));
+        assert_eq!(fs::read(&file).unwrap(), b"another shortcut");
+    }
+
+    #[test]
+    fn existing_menu_command_is_reserved() {
+        let env = TestEnv::new("");
+        let p = &env.places;
+        let exe = env.make_dummy_exe("Sift.exe");
+        reg_set_string(p, BG_VERB_CMD_KEY, "", "Other.exe").unwrap();
+        set_folders(p, true, &exe).unwrap();
+        let moved = env.make_dummy_exe("new/Sift.exe");
+        assert!(set_menu(p, true, &moved).is_err());
+        assert_eq!(reg_get_string(p, DIR_VERB_KEY, "Icon").unwrap(), Some(icon_spec(&exe)));
+        assert_eq!(reg_get_string(p, BG_VERB_CMD_KEY, "").unwrap().as_deref(), Some("Other.exe"));
+    }
+
+    #[test]
+    fn changed_delegate_keeps_original_command_backup() {
+        for again in [false, true] {
+            let env = TestEnv::new("");
+            let p = &env.places;
+            let exe = env.make_dummy_exe("Sift.exe");
+            reg_set_string(p, WINE_CMD_KEY, "", "Previous.exe").unwrap();
+            set_wine(p, true, &exe).unwrap();
+            reg_set_string(p, WINE_CMD_KEY, "DelegateExecute", "New").unwrap();
+            if again {
+                set_wine(p, true, &exe).unwrap();
+            }
+            set_wine(p, false, &exe).unwrap();
+            assert_eq!(reg_get_string(p, WINE_CMD_KEY, "").unwrap().as_deref(), Some("Previous.exe"));
+            assert_eq!(reg_get_string(p, WINE_CMD_KEY, "DelegateExecute").unwrap().as_deref(), Some("New"));
+        }
+    }
+
+    #[test]
+    fn retry_win_e_restore() {
+        let env = TestEnv::new("");
+        let p = &env.places;
+        reg_set_string(p, WINE_CMD_KEY, "DelegateExecute", "Previous").unwrap();
+        set_wine(p, true, &env.make_dummy_exe("Sift.exe")).unwrap();
+        restore_backup_to(p, "WinE_Command", WINE_CMD_KEY, "").unwrap();
+        set_wine(p, false, Path::new("")).unwrap();
+        assert_eq!(reg_get_string(p, WINE_CMD_KEY, "DelegateExecute").unwrap().as_deref(), Some("Previous"));
+    }
+
+    #[test]
+    fn changed_folder_verb_survives() {
+        let env = TestEnv::new("");
+        let p = &env.places;
+        set_folders(p, true, &env.make_dummy_exe("Sift.exe")).unwrap();
+        reg_set_string(p, DIR_VERB_CMD_KEY, "", "Other.exe").unwrap();
+        reg_set_string(p, DRIVE_VERB_KEY, "Extra", "Keep").unwrap();
+        repair(p, &env.make_dummy_exe(r"Moved\Sift.exe")).unwrap();
+        assert_eq!(reg_get_string(p, DIR_VERB_CMD_KEY, "").unwrap().as_deref(), Some("Other.exe"));
+        set_folders(p, false, Path::new("")).unwrap();
+        assert_eq!(reg_get_string(p, DIR_VERB_CMD_KEY, "").unwrap().as_deref(), Some("Other.exe"));
+        assert_eq!(reg_get_string(p, DRIVE_VERB_KEY, "Extra").unwrap().as_deref(), Some("Keep"));
     }
 
     #[test]
@@ -1940,6 +2122,8 @@ mod tests {
         fs::write(&old_leftover, b"old").expect("seed old1");
         let extra_file = install_dir.join("notes.txt");
         fs::write(&extra_file, b"keep me").expect("seed extra file");
+        let personal = install_dir.join("Sift.old-personal.exe");
+        fs::write(&personal, b"keep me too").unwrap();
 
         fs::create_dir_all(&env.places.settings).expect("create settings");
         fs::write(env.places.settings.join("prefs.json"), b"{}").expect("seed settings");
@@ -1963,6 +2147,7 @@ mod tests {
         assert!(!installed.exists(), "Sift.exe should be deleted");
         assert!(!old_leftover.exists(), "Sift.old1.exe should be deleted");
         assert!(extra_file.is_file(), "unknown file in Sift folder must survive");
+        assert!(personal.is_file());
     }
 
     #[test]

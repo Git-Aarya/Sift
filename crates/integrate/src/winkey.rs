@@ -81,6 +81,11 @@ impl Guard {
         if !is_wine_ours(&places) || !reg_key_exists(&places, parent_rel_key(&key)?) {
             return None;
         }
+        // A portable copy may start after the registered copy was deleted.
+        let command = super::reg_get_string(&places, super::WINE_CMD_KEY, "").ok()??;
+        if !std::path::Path::new(command.trim_matches('"')).is_file() {
+            return None;
+        }
         let wide = str_to_wide(&full_key(&places, &key));
         let mut handle = HKEY::default();
         // Should we be here before Explorer, it is made the way Explorer makes it: only until the
@@ -155,6 +160,18 @@ mod tests {
     use super::super::tests::TestEnv;
     use super::super::{reg_set_dword, state, turn, Way};
     use super::*;
+
+    #[test]
+    fn missing_target_leaves_explorer_ready() {
+        let env = TestEnv::new("");
+        let p = &env.places;
+        let exe = env.make_dummy_exe("Sift.exe");
+        turn(p, Way::WinE, true, &exe).unwrap();
+        std::fs::remove_file(exe).unwrap();
+        reg_set_dword(p, &key(), ENTRY, 17).unwrap();
+        let _guard = Guard::at(p.clone());
+        assert!(reg_value_exists(p, &key(), ENTRY));
+    }
 
     #[test]
     fn explorer_does_not_get_it_back() {
