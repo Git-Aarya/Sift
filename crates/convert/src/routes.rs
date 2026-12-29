@@ -175,6 +175,7 @@ fn steps(a: &str, t: &Tools) -> Vec<Step> {
         "md" => add(Engine::Data, 1, &["html"]),
         // Good enough for the words and their structure, and it needs no Word.
         "docx" | "docm" | "dotx" => add(Engine::Data, 3, &["md", "html", "txt"]),
+        "rtf" => add(Engine::Data, 3, &["txt"]),
         "html" => add(Engine::Data, 1, &["md", "txt"]),
         "svg" => add(Engine::Svg, 2, &["png"]),
         "ttf" | "otf" => add(Engine::Font, 1, &["woff"]),

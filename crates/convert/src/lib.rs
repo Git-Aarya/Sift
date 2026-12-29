@@ -27,6 +27,7 @@ mod pdf;
 mod peek;
 mod programs;
 mod routes;
+mod rtf;
 mod sheet;
 mod stream;
 mod svg;

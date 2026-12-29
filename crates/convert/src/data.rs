@@ -72,6 +72,7 @@ pub fn convert(src: &Path, from: &str, dir: &Path, to: &str, c: &Control) -> Res
             one(s)
         }
         ("ipynb", _) => one(notebook(&text(src)?, to, &title)?),
+        ("rtf", _) => one(super::words::rich(src, usize::MAX, &|| c.check().is_err()).ok_or_else(super::bad)?),
         ("srt" | "vtt", _) => one(subtitles(&text(src)?, to)),
         ("md", "html") => one(markup::markdown(&text(src)?, &title, src.parent())),
         ("html" | "docx" | "docm" | "dotx", _) => {

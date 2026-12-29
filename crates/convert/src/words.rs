@@ -15,6 +15,12 @@ use super::programs::text as value;
 /// The words in a document, a paragraph per line, up to about `most` bytes. Nothing if it can't be
 /// read, or if `stop` says so.
 pub fn words(path: &Path, most: usize, stop: &(dyn Fn() -> bool + Sync)) -> Option<String> {
+    // Some old documents are rich text inside, whatever their name says.
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rtf") || e.eq_ignore_ascii_case("doc")) {
+        if let Some(s) = rich(path, most, stop) {
+            return Some(s);
+        }
+    }
     // Some filters only work on threads of the old kind.
     let run = || unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
@@ -23,6 +29,19 @@ pub fn words(path: &Path, most: usize, stop: &(dyn Fn() -> bool + Sync)) -> Opti
         r
     };
     std::thread::scope(|s| s.spawn(run).join().ok().flatten())
+}
+
+/// The words of rich text, if that is what is in a file.
+pub fn rich(path: &Path, most: usize, stop: &dyn Fn() -> bool) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = Vec::new();
+    (&mut file).take(64).read_to_end(&mut head).ok()?;
+    if !super::rtf::is_rich(&head) || file.metadata().ok()?.len() > 256 << 20 {
+        return None;
+    }
+    file.read_to_end(&mut head).ok()?;
+    super::rtf::text(&head, most, stop)
 }
 
 /// The class of the filter for a type of file.
