@@ -102,7 +102,8 @@ impl App {
             }
         });
         let title = PAGES.iter().find(|p| p.0 == n).map_or("Settings", |p| p.1);
-        if r.w > 700.0 {
+        // The list of pages needs room for all of them.
+        if r.w > 700.0 && r.h >= 76.0 + 35.0 * PAGES.len() as f32 {
             let mut nav = r.cut_left(226.0);
             let c = self.ui.t.border;
             self.ui.c.line_v(nav.right(), nav.y, nav.h, c);
