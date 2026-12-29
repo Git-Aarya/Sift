@@ -1,0 +1,15 @@
+name: An idea
+description: Something you miss in Sift
+labels: [enhancement]
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: What do you want to get done?
+      description: Tell us about the task. The best way to solve it can come later.
+    validations:
+      required: true
+  - type: textarea
+    id: now
+    attributes:
+      label: How do you do it today?

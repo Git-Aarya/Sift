@@ -1,0 +1,33 @@
+name: Something doesn't work
+description: Tell us what went wrong
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+      placeholder: |
+        1. I opened a folder with…
+        2. I pressed…
+        3. I expected…, but…
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Version of Windows
+      placeholder: Windows 11, 25H2
+  - type: dropdown
+    id: often
+    attributes:
+      label: Does it happen again?
+      options:
+        - Every time
+        - Sometimes
+        - Only once so far
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: A picture helps. Look for private names in it before you send it.
