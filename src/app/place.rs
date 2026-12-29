@@ -211,7 +211,11 @@ impl Place {
     pub fn key(&self) -> String {
         match self {
             Place::Folder(p) => p.to_string_lossy().to_lowercase(),
-            _ if self.on_phone() => "app:phone".into(),
+            // Phones have much the same folders, and one of them may show photos and another one music.
+            Place::Cloud { trail, .. } if self.on_phone() => match trail.last() {
+                Some(s) if s.id.starts_with(super::remote::FIND) => "app:phone-search".into(),
+                s => format!("app:phone|{}", s.map_or("", |s| s.id.as_str())),
+            },
             // The list of projects or folders at the top has little to do with what is in them.
             Place::Cloud { account, trail } => format!("app:cloud|{account}{}", if trail.is_empty() { "|" } else { "" }),
             Place::Archive { .. } if self.archive_results() => "app:archive-search".into(),
