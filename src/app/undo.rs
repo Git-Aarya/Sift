@@ -381,10 +381,18 @@ impl App {
                     if o.no_bin && o.binned.is_empty() {
                         // It was put there a moment ago, but someone may have worked on it since.
                         let n = things(&paths);
-                        app.confirm("There is no Recycle Bin here", &format!("Undoing this means deleting {n} for good, because this drive has no Recycle Bin."), "Delete for good", move |app| {
+                        let text = format!("Undoing this means deleting {n} for good, because this drive has no Recycle Bin.");
+                        let keep = Past { made, ..app.past(what, Change::New(paths.clone())) };
+                        let d = Dialog::new("There is no Recycle Bin here", glyph::WARNING, move |app| {
+                            app.f_note(&text);
+                            app.f_gap(4.0);
+                        })
+                        .dismissed(move |app| app.put_back(keep.clone(), redo))
+                        .ok("Delete for good", move |app| {
                             app.start("Deleting", glyph::DELETE, Ask::Erase(paths.clone()), |app, o| app.say_failures("Some files couldn't be deleted", &o));
-                        });
-                        return;
+                        })
+                        .danger();
+                        return app.queue_dialog(d);
                     }
                     app.say_failures("Some of it couldn't be undone", &o);
                     app.reverted(what, Change::Gone(o.binned), made, redo);
