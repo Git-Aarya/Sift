@@ -248,10 +248,17 @@ impl Ui {
         }
     }
     pub fn focus_ring(&mut self, id: Wid, r: Rect, radius: f32) {
+        self.ring(id, r, radius, 2.0);
+    }
+    /// The same around something that is filled with a colour, with a gap between the two.
+    pub fn focus_ring_apart(&mut self, id: Wid, r: Rect, radius: f32) {
+        self.ring(id, r, radius, 4.0);
+    }
+    fn ring(&mut self, id: Wid, r: Rect, radius: f32, out: f32) {
         self.stop(id, r);
         if self.focus == id && self.show_focus {
             let c = self.t.link;
-            self.c.stroke_w(r.inset(-2.0, -2.0), radius + 2.0, 2.0, Corners::ALL, c);
+            self.c.stroke_w(r.inset(-out, -out), radius + out, 2.0, Corners::ALL, c);
         }
     }
 
@@ -329,7 +336,7 @@ impl Ui {
         if enabled {
             self.describe(id, |n| n.name = label.into());
             self.hit_with(id, r, Cursor::Arrow, None);
-            self.focus_ring(id, r, 7.0);
+            self.focus_ring_apart(id, r, 7.0);
         } else {
             self.disabled_button(id, r, label);
         }
@@ -363,7 +370,7 @@ impl Ui {
     pub fn switch(&mut self, id: Wid, r: Rect, on: bool) {
         self.describe(id, |n| { n.role = access::Role::Check; n.checked = Some(on); });
         let b = Rect::new(r.right() - 38.0, r.cy() - 10.0, 38.0, 20.0);
-        self.focus_ring(id, b, 10.0);
+        self.focus_ring_apart(id, b, 10.0);
         let v = self.ease(hash_of(&(2u8, id)), on as u8 as f32, on as u8 as f32, 0.05);
         let g = self.glow(id);
         let off = self.t.text3.a(0.35 + 0.15 * g);
