@@ -27,6 +27,17 @@ fn meant(typed: &str) -> &str {
     typed.trim_end_matches([' ', '.']).trim_start()
 }
 
+/// Only the name is marked when it is about to be changed. Someone who types the ending as well
+/// doesn't want it twice.
+fn once(new: &mut String, old: &str) {
+    let Some(dot) = old.rfind('.').filter(|&d| d > 0 && old.is_ascii()) else { return };
+    let ending = &old[dot..];
+    let twice = |s: &str| s.len() > 2 * ending.len() && s.get(s.len() - 2 * ending.len()..).is_some_and(|t| t.eq_ignore_ascii_case(&ending.repeat(2)));
+    if ending.len() > 1 && twice(new) && !twice(old) {
+        new.truncate(new.len() - ending.len());
+    }
+}
+
 /// Text files larger than this aren't put on the clipboard whole.
 const MOST_TEXT: u64 = 8 << 20;
 
@@ -532,8 +543,11 @@ impl App {
         if self.focus == Focus::Rename {
             self.focus = Focus::Files;
         }
-        let new = meant(&r.field.text).to_string();
+        let mut new = meant(&r.field.text).to_string();
         let Some(p) = self.pane_by_id(r.pane) else { return };
+        if r.row < p.list.len() && !p.list.entries[r.row].is_dir() {
+            once(&mut new, &p.list.name(r.row));
+        }
         if !save || r.row >= p.list.len() || p.list.name(r.row) == new.as_str() || new.is_empty() {
             return;
         }
@@ -976,6 +990,20 @@ mod tests {
         s.0.undo();
         s.settle();
         assert_eq!(s.on_disk(), ["mail.txt = mail.txt"]);
+    }
+
+    #[test]
+    fn an_ending_is_not_doubled() {
+        let said = |new: &str, old: &str| {
+            let mut new = new.to_string();
+            once(&mut new, old);
+            new
+        };
+        assert_eq!(said("notes.txt.txt", "New text file.txt"), "notes.txt");
+        assert_eq!(said("notes.TXT.txt", "New text file.txt"), "notes.TXT");
+        for (new, old) in [("notes.md.txt", "a.txt"), ("a.txt", "b.txt"), ("b.txt.txt", "a.txt.txt"), (".txt.txt", "a.txt"), ("x.y", "folder"), ("a..", "a."), ("\u{e9}.txt", "a.txt")] {
+            assert_eq!(said(new, old), new);
+        }
     }
 
     #[test]
