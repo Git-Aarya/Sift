@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use windows::{core::HSTRING, Win32::Storage::FileSystem::*};
+use windows::Win32::Storage::FileSystem::*;
 
 const LIMIT: usize = 16384;
 const TIMEOUT: Duration = Duration::from_secs(20);
