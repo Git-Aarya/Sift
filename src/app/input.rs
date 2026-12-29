@@ -55,6 +55,15 @@ impl App {
         }
     }
 
+    /// What is under the mouse. The picture may still show a side that was just closed.
+    pub fn under(&self, x: f32, y: f32) -> Wid {
+        let id = self.ui.at(x, y);
+        if self.is_there(id) { id } else { Wid::None }
+    }
+    fn is_there(&self, id: Wid) -> bool {
+        id.side().is_none_or(|s| (s as usize) < self.tabs[self.tab].panes.len())
+    }
+
     /// Finishes whatever was being typed when attention moves elsewhere.
     pub fn leave_fields(&mut self) {
         // A dialog keeps the keyboard until it is closed.
@@ -296,7 +305,7 @@ impl App {
         self.letters = None;
         self.ui.mouse = Some((x, y));
         (self.ui.show_focus, self.ui.by_key) = (false, false);
-        let mut id = self.ui.at(x, y);
+        let mut id = self.under(x, y);
         if self.menu.is_some() && !matches!(id, Wid::Menu(..) | Wid::Swatch(..) | Wid::Solid | Wid::Bar(Bar::Menu(_))) {
             // Clicking outside closes the menu, and then acts on whatever is there. Clicking the
             // button that opened it only closes it.
@@ -305,7 +314,7 @@ impl App {
             // A dialog below the menu has one of these too.
             let cut = self.ui.hits.iter().rposition(|h| h.id == Wid::Scrim).unwrap_or(self.ui.hits.len());
             self.ui.hits.truncate(cut);
-            id = self.ui.at(x, y);
+            id = self.under(x, y);
             if owner != Wid::None && id == owner {
                 return;
             }
@@ -520,7 +529,7 @@ impl App {
 
     pub fn mouse_up(&mut self, b: Mouse, x: f32, y: f32, m: Mods) {
         self.ui.mouse = Some((x, y));
-        let id = self.ui.at(x, y);
+        let id = self.under(x, y);
         let down = std::mem::take(&mut self.ui.down);
         let grab = std::mem::take(&mut self.grab);
         self.ui.hot = id;
@@ -637,6 +646,9 @@ impl App {
     }
 
     pub fn click(&mut self, id: Wid, m: Mods) {
+        if !self.is_there(id) {
+            return;
+        }
         match id {
             Wid::Do(c) => self.run_from(c, id),
             Wid::Overflow => {
@@ -1259,6 +1271,38 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key and a click can come so quickly that nothing is drawn in between.
+    #[test]
+    fn clicks_on_a_side_that_was_just_closed() {
+        let mut s = super::super::stage::Stage::new("closed-side", &["a", "b", "Inner/c"]);
+        let two = |s: &mut super::super::stage::Stage| {
+            s.0.run(Cmd::Split);
+            s.0.tabs[0].panes[1].view.mode = Mode::Details;
+            s.until(|a| a.tabs[0].panes[1].len() == 3);
+            s.frame();
+        };
+        two(&mut s);
+        let mut ids: Vec<(Wid, Rect)> = Vec::new();
+        for h in s.0.ui.hits.iter().filter(|h| h.id.side() == Some(1)) {
+            if !ids.iter().any(|(id, _)| std::mem::discriminant(id) == std::mem::discriminant(&h.id)) {
+                ids.push((h.id, h.r));
+            }
+        }
+        assert!(ids.iter().any(|h| matches!(h.0, Wid::HeadEdge(..))) && ids.len() > 5, "{ids:?}");
+        s.0.run(Cmd::Split);
+        for (id, r) in ids {
+            for b in [Mouse::Left, Mouse::Right, Mouse::Middle] {
+                two(&mut s);
+                s.0.run(Cmd::Split);
+                s.0.mouse_down(b, r.cx(), r.cy(), 1, Mods::default());
+                s.0.mouse_up(b, r.cx(), r.cy(), Mods::default());
+                s.0.click(id, Mods::default());
+                s.frame();
+                assert_eq!((s.0.tabs.len(), s.0.tabs[0].panes.len()), (1, 1), "{id:?}");
+            }
+        }
+    }
 
     #[test]
     fn release_after_sort() {

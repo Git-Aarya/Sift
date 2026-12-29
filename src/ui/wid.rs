@@ -101,6 +101,17 @@ pub enum Wid {
     Zoom,
 }
 
+impl Wid {
+    /// Which side of a split view it is on.
+    pub fn side(self) -> Option<u8> {
+        match self {
+            Wid::Crumb(s, _) | Wid::CrumbNext(s, _) | Wid::PathBlank(s) | Wid::Row(s, _) | Wid::RowCheck(s, _) | Wid::Group(s, _) | Wid::Head(s, _) => Some(s),
+            Wid::HeadEdge(s, _) | Wid::Blank(s) | Wid::Strip(s, ..) | Wid::StripBlank(s, _) | Wid::StripEdge(s, _) | Wid::FilterClear(s) | Wid::PageButton(s, _) => Some(s),
+            _ => None,
+        }
+    }
+}
+
 /// Which scrolling area a scroll bar belongs to.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Bar {

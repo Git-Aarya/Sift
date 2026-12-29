@@ -170,7 +170,7 @@ impl App {
 
     /// Finds what is under the mouse, and where in it things would go.
     fn target_at(&self, x: f32, y: f32, paths: &[PathBuf]) -> (Wid, Target) {
-        let id = self.ui.at(x, y);
+        let id = self.under(x, y);
         let panes = &self.tabs[self.tab].panes;
         // Folders can be pinned by dropping them between two pins.
         if let (Wid::Side(_) | Wid::SideBlank | Wid::SideFold(_), Some((at, line))) = (id, gap_at(&self.side, "pinned", y)) {
