@@ -340,7 +340,7 @@ impl Taker for Drops {
 
 /// The tabs a new window starts with.
 fn open_first(app: &mut App, s: &Start) {
-    let asked: Vec<Place> = s.places.iter().filter_map(|p| Place::typed(p, None)).collect();
+    let asked: Vec<Place> = s.places.iter().filter_map(|p| Place::given(p)).collect();
     if asked.is_empty() && app.cfg.restore_tabs {
         let (tabs, active) = (app.cfg.tabs.clone(), app.cfg.active_tab);
         for t in tabs.iter().take(30) {
@@ -1124,7 +1124,7 @@ impl Win {
                         a.open_settings(7);
                         return a.ask_to_remove();
                     }
-                    let asked = s.places.iter().filter_map(|p| Place::typed(p, None)).collect::<Vec<_>>();
+                    let asked = s.places.iter().filter_map(|p| Place::given(p)).collect::<Vec<_>>();
                     let asked = if asked.is_empty() { vec![a.start_place()] } else { asked };
                     open_all(a, asked);
                 });
@@ -1237,6 +1237,14 @@ mod tests {
     use super::*;
     use crate::cmd::Cmd;
     use crate::config::WindowPlace;
+
+    #[test]
+    fn literal_launch_path() {
+        let mut app = App::new(Config::default(), || {}, true);
+        let dir = std::env::temp_dir().join("%TEMP%");
+        open_first(&mut app, &Start { places: vec![format!("{}\\", dir.display())], ..Default::default() });
+        assert_eq!(app.here().place, Place::Folder(dir));
+    }
 
     /// A real window that nobody gets to see, driven by the messages Windows sends to one.
     struct Hidden {

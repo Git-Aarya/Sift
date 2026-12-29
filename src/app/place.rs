@@ -125,6 +125,14 @@ impl Place {
         })
     }
 
+    /// Reads what Windows or another program wants to have opened. They mean a folder that is really
+    /// called `%TEMP%`.
+    pub fn given(text: &str) -> Option<Place> {
+        let t = text.trim().trim_matches('"');
+        let p = Path::new(t);
+        if t.contains('%') && p.is_absolute() { Some(Place::at(tidy(p))) } else { Place::typed(text, None) }
+    }
+
     /// Reads what someone typed in the address bar. Understands `%TEMP%`, `~`, `shell:startup`,
     /// `file:///` links, forward slashes and paths relative to the current folder.
     pub fn typed(text: &str, here: Option<&Path>) -> Option<Place> {
