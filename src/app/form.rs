@@ -74,6 +74,8 @@ pub struct Form {
     menus: Vec<(u16, Items)>,
     /// Controls that belong together. Arrow keys move within a group and Tab leaves it.
     groups: Vec<Range<u16>>,
+    /// The names of all pages, beside a page. Up and down turn them right away.
+    pub pages: Range<u16>,
     /// Boxes to tick. Enter doesn't work them, as it says yes to the dialog they are in.
     checks: Vec<Wid>,
     /// The long list in a dialog: how many rows it has, and what they do.
@@ -127,6 +129,7 @@ impl Form {
         self.head.clear();
         self.head_waits = false;
         self.groups.clear();
+        self.pages = 0..0;
         self.checks.clear();
         self.lines = None;
         self.edits.clear();
@@ -1052,6 +1055,15 @@ impl App {
             (Wid::Field(_), 0x0d) if mine => return false,
             (Wid::Act(i), 0x0d) if mine && (self.form.checks.contains(&id) || self.takes_enter() && self.form.groups.iter().any(|g| g.contains(&i))) => return false,
             (Wid::Act(_), 0x0d | 0x20) if mine => self.form_click(id),
+            (Wid::Act(i), 0x26 | 0x28) if self.form.pages.contains(&i) => {
+                let g = self.form.pages.clone();
+                let to = if k.code == 0x26 { i.max(g.start + 1) - 1 } else { (i + 1).min(g.end - 1) };
+                self.ui.show_focus = true;
+                if to != i {
+                    self.ui.focus = Wid::Act(to);
+                    self.form_click(Wid::Act(to));
+                }
+            }
             (Wid::Act(i), 0x25..=0x28) if (sideways || !page) && self.form.groups.iter().any(|g| g.contains(&i)) => {
                 let Some(g) = self.form.groups.iter().find(|g| g.contains(&i)).cloned() else { return false };
                 let to = if matches!(k.code, 0x25 | 0x26) { i.max(g.start + 1) - 1 } else { (i + 1).min(g.end - 1) };

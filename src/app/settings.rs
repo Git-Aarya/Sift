@@ -18,7 +18,7 @@ use crate::config::{Column, Config, Group, Mode, Opener, Script, Tidied, Typing,
 use crate::store;
 use crate::sys::drives::DriveKind;
 use crate::sys::fmt;
-use crate::ui::{glyph, Button, Scroll};
+use crate::ui::{glyph, Button, Scroll, Wid};
 
 /// Every topic: its number in a path, its name and its symbol.
 pub const PAGES: [(u8, &str, char); 11] = [
@@ -73,6 +73,7 @@ impl App {
             let f = nav.cut_top(34.0);
             self.field_in(f, "find", "Find a setting");
             nav.cut_top(10.0);
+            let first = self.form.next();
             for (i, name, ch) in PAGES {
                 let b = nav.cut_top(35.0);
                 let b = Rect::new(b.x, b.y, b.w, 33.0);
@@ -87,12 +88,16 @@ impl App {
                 } else {
                     ui.wash(id, b, 7.0);
                 }
-                ui.focus_ring(id, b, 7.0);
+                // The arrow keys turn the pages, so Tab goes on to what is on this one.
+                if on || ui.focus == id || !seek.is_empty() && id == Wid::Act(first) {
+                    ui.focus_ring(id, b, 7.0);
+                }
                 let g = ui.glow(id);
                 let (mark, ink) = if on { (ui.t.link, ui.t.text) } else { (ui.t.text2, ui.t.text2.mix(ui.t.text, 0.4 + 0.6 * g)) };
                 ui.c.icon(ch, Rect::new(b.x + 11.0, b.y, 16.0, b.h), 14.5, mark);
                 ui.text(name, Rect::new(b.x + 37.0, b.y, b.w - 44.0, b.h), ink);
             }
+            self.form.pages = first..self.form.next();
         } else {
             let mut top = r.cut_top(56.0).inset(16.0, 11.0);
             let w = (top.w * 0.46).min(240.0);
@@ -826,6 +831,23 @@ mod tests {
         s.0.use_config(Config::default(), "Reset");
         s.settle();
         assert_eq!(s.0.cfg.zoom, 1.0);
+    }
+
+    #[test]
+    fn arrow_keys_turn_the_pages() {
+        let mut s = Stage::new("settings-pages", &[]);
+        s.0.open_settings(0);
+        s.frame();
+        s.keys("Tab Tab Down");
+        assert_eq!(s.0.here().place, Place::Settings(1));
+        s.keys("Down Down Up");
+        assert_eq!(s.0.here().place, Place::Settings(2));
+        // One more leaves the names of the pages for what is on this one.
+        s.keys("Tab");
+        let on = s.0.ui.focus;
+        assert!(matches!(on, Wid::Act(i) if !s.0.form.pages.contains(&i)), "{on:?}");
+        s.keys("Shift+Tab Up Up Up");
+        assert_eq!(s.0.here().place, Place::Settings(0));
     }
 
     #[test]
