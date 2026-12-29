@@ -108,7 +108,7 @@ impl Space {
         let got = ix.contents(top, &parts, ROWS, |e| class_of(kind::of(e)), stop);
         let mut all = parts.iter().zip(&got.parts).map(|(&id, (sum, class))| {
             let i = ix.info(id)?;
-            Some(Block { dir: i.attrs & list::DIRECTORY != 0, path: i.path, size: sum.size, files: sum.files, class: *class, kids: Vec::new() })
+            Some(Block { dir: i.attrs & list::DIRECTORY != 0, path: i.path, size: sum.size, files: sum.files, class: (*class).min(CLASSES.len() as u8 - 1), kids: Vec::new() })
         });
         let mut blocks: Vec<Block> = all.by_ref().take(tops).map(Option::unwrap_or_default).collect();
         for (k, i) in all.zip(owner) {
@@ -743,6 +743,24 @@ mod tests {
         assert_eq!(s.largest[0], (root.join("films\\a.mp4"), 500));
         assert_eq!(s.largest.len(), 6);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_index_says_the_same_as_counting() {
+        let home = std::env::temp_dir().join(format!("space-index-test-{}", std::process::id()));
+        let root = home.join("root");
+        // One of them has nothing but folders in it, and one only an empty file.
+        for (f, n) in [("only/folders/film.mp4", 500), ("only/more/deeper/song.mp3", 80), ("texts/d.txt", 40), ("texts/old/e.txt", 5), ("none/empty.txt", 0), ("e.zip", 60)] {
+            std::fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            std::fs::write(root.join(f), vec![0u8; n]).unwrap();
+        }
+        let o = index::Options { dir: home.join("index"), drives: vec![root.clone()], skip: vec![] };
+        index::update(&o, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let known = Space::from_index(&index::Index::open(&o.dir), &root, &AtomicBool::new(false)).unwrap();
+        let counted = count(&root, &Cancel::new(), &mut |_| {});
+        assert_eq!(known.blocks.iter().map(|b| (b.name(), b.size, b.files)).collect::<Vec<_>>(), [("only".into(), 580, 2), ("e.zip".into(), 60, 1), ("texts".into(), 45, 2)]);
+        assert_eq!((&known.blocks, known.total, known.files, known.classes), (&counted.blocks, counted.total, counted.files, counted.classes));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

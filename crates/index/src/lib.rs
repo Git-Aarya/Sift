@@ -1868,7 +1868,8 @@ impl Index {
             }
         }
         let mut all = sums.into_iter().map(|kinds| {
-            let main = (0..KINDS).max_by_key(|&k| kinds[k].size).unwrap_or(0);
+            // The first of equal ones, so nothing at all doesn't count as the very last kind.
+            let main = (0..KINDS).rev().max_by_key(|&k| kinds[k].size).unwrap_or(0);
             let sum = kinds.iter().fold(Sum::default(), |a, b| Sum {
                 size: a.size + b.size,
                 files: a.files + b.files,
@@ -2250,6 +2251,7 @@ mod tests {
         put("all/letters/a.txt", 50);
         put("all/readme.txt", 5);
         put("outside.mp4", 5000);
+        put("all/deep/deeper/film.mp4", 0);
         update(&o, &RUN, &mut |_| {}).unwrap();
         let check = |more: u64| {
             let ix = Index::open(&o.dir);
@@ -2257,12 +2259,14 @@ mod tests {
             let kind = |ext: &[u8]| if ext == b"mp4" { 7 } else { 2 };
             let parts = [id("all/films"), id("all/films/extra"), id("all/letters")];
             let got = ix.contents(id("all"), &parts, 2, kind, &RUN);
-            assert_eq!(got.kinds[7], Sum { size: 1000 + more, files: 2 + u64::from(more > 0) });
+            assert_eq!(got.kinds[7], Sum { size: 1000 + more, files: 3 + u64::from(more > 0) });
+            // A folder with nothing but another folder in it.
+            assert_eq!(ix.contents(id("all"), &[id("all/deep"), id("all/deep/deeper")], 2, kind, &RUN).parts[0], (Sum::default(), 0));
             assert_eq!(got.kinds[2], Sum { size: 65, files: 3 });
             assert_eq!(got.parts[0], (Sum { size: 910, files: 2 }, 7));
             assert_eq!(got.parts[1], (Sum { size: 100, files: 1 }, 7));
             assert_eq!(got.parts[2].0.size, 50 + more);
-            assert_eq!(got.rest, (Sum { size: 5, files: 1 }, 2));
+            assert_eq!(got.rest, (Sum { size: 5, files: 2 }, 2));
             assert_eq!(got.largest, [id("all/films/long.mp4"), if more > 0 { id("all/letters/new.mp4") } else { id("all/films/extra/short.mp4") }]);
         };
         check(0);
