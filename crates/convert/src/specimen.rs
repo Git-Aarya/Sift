@@ -10,6 +10,16 @@ const LIMIT: u64 = 64 << 20;
 #[implement()]
 struct Bytes(Vec<u8>);
 
+// The same for one that Windows unpacked.
+#[implement()]
+struct Fragment(IDWriteFontFileStream, *mut std::ffi::c_void);
+
+impl Drop for Fragment {
+    fn drop(&mut self) {
+        unsafe { self.0.ReleaseFileFragment(self.1) }
+    }
+}
+
 // DirectWrite reads tables on demand. A cut-off file can still have its name and alphabet.
 fn check_tables(data: &[u8], page: u32) -> Result<()> {
     let number = |offset: usize| -> Result<u32> {
@@ -83,9 +93,8 @@ fn render(dw: &IDWriteFactory5, loader: &IDWriteInMemoryFontFileLoader, data: Ve
             }
             let (mut start, mut context) = (ptr::null_mut(), ptr::null_mut());
             stream.ReadFileFragment(&mut start, 0, len, &mut context)?;
-            let file = loader.CreateInMemoryFontFileReference(dw, start, len as u32, None);
-            stream.ReleaseFileFragment(context);
-            file?
+            let owner: IUnknown = Fragment(stream, context).into();
+            loader.CreateInMemoryFontFileReference(dw, start, len as u32, &owner)?
         };
         let (mut supported, mut ty, mut face_type, mut pages) = Default::default();
         font.Analyze(&mut supported, &mut ty, Some(&mut face_type), &mut pages)?;
@@ -150,8 +159,9 @@ const FOX: &str = "The quick brown fox jumps over the lazy dog";
 impl Card<'_> {
     fn layout(&mut self, face: &IDWriteFontFace3, ui: &IDWriteFontFace3) -> Result<()> {
         let title = unsafe { format!("{} {}", name(face.GetFamilyNames()?)?, name(face.GetFaceNames()?)?) };
-        let latin = unsafe { !face.IsSymbolFont().as_bool() } && !glyphs(face, UPPER)?.contains(&0) && !glyphs(face, LOWER)?.contains(&0);
-        let heading = if latin && !glyphs(face, &title)?.contains(&0) { face } else { ui };
+        let symbol = unsafe { face.IsSymbolFont().as_bool() };
+        let latin = !symbol && !glyphs(face, UPPER)?.contains(&0) && !glyphs(face, LOWER)?.contains(&0);
+        let heading = if !symbol && !glyphs(face, &title)?.contains(&0) { face } else { ui };
         let s = self.image.w as f32 / 1000.0;
         let margin = (52.0 * s).round() as i32;
         let width = self.image.w as i32 - margin * 2;
