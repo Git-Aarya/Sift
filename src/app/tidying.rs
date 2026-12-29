@@ -186,6 +186,12 @@ pub fn work_out(dir: &Path, files: &[File], how: &How, picked: &HashSet<String>)
             continue;
         }
         let Some((folder, name)) = to.parent().zip(to.file_name()) else { continue };
+        if f.dir && s.to.is_absolute() {
+            let from = path_key(&dir.join(&f.name));
+            if folder.ancestors().any(|d| path_key(d) == from) {
+                continue;
+            }
+        }
         let groups = &mut plan.groups;
         let (g, taken) = at.entry(path_key(folder)).or_insert_with(|| {
             // One that is there already keeps the spelling it has.
@@ -1331,6 +1337,15 @@ mod tests {
             };
             t.rows.iter().map(text).collect()
         }
+    }
+
+    #[test]
+    fn absolute_target_inside_source() {
+        let s = Stage::new("tidy-self", &["Folder/a"]);
+        let to = s.1.join("FOLDER/child").to_string_lossy().into_owned();
+        let how = How::by(vec![Rule { when: vec![Test::Folder(true)], to, ..Default::default() }]);
+        let seen = look(&s.1).unwrap();
+        assert!(work_out(&s.1, &seen.files, &how, &HashSet::new()).groups.is_empty());
     }
 
     #[test]
