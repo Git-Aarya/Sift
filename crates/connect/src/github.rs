@@ -854,7 +854,7 @@ mod tests {
             ok("[]"),
         ]);
         let (mut cloud, store, account) =
-            crate::gdrive::common::fixture(Service::GitHub, base.clone(), false);
+            crate::gdrive::common::signed_in(Service::GitHub, base.clone(), false);
         cloud.tokens.endpoint(format!("{base}/refresh"));
         let mut github = Github::new("", String::new());
         github.base = base;

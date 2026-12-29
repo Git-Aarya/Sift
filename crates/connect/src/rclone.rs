@@ -397,7 +397,7 @@ impl Provider for Rclone {
                 p,
             )
             .and_then(|_| c.check())
-            .and_then(|_| fs::rename(&tmp, dest).map_err(http::io));
+            .and_then(|_| secrets::finish_download(&tmp, dest));
         if result.is_err() {
             let _ = fs::remove_file(tmp);
         }
@@ -497,6 +497,9 @@ mod tests {
         };
         r.download(&item, &dest, &c, &mut |_, _| {}).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"abc");
+        fs::write(&dest, "mine").unwrap();
+        assert!(r.download(&item, &dest, &c, &mut |_, _| {}).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"mine");
         let count = fs::read_dir(&dir).unwrap().count();
         let cancel = c.clone();
         thread::spawn(move || {

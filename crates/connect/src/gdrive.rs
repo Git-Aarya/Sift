@@ -214,6 +214,12 @@ pub(crate) mod common {
     }
     #[cfg(test)]
     pub fn fixture(service: Service, base: String, write: bool) -> (Cloud, SecretStore, Account) {
+        let (cloud, store, account) = signed_in(service, base, write);
+        store.remove(&account.id).unwrap();
+        (cloud, store, account)
+    }
+    #[cfg(test)]
+    pub fn signed_in(service: Service, base: String, write: bool) -> (Cloud, SecretStore, Account) {
         let store = SecretStore::new(std::env::temp_dir());
         let account = Account {
             id: secrets::id().unwrap(),
@@ -229,7 +235,6 @@ pub(crate) mod common {
         secret.refresh = "test".into();
         store.save(&account.id, &secret).unwrap();
         let cloud = Cloud::new(&account, &store, &base).unwrap();
-        store.remove(&account.id).unwrap();
         (cloud, store, account)
     }
 }
@@ -504,6 +509,19 @@ mod tests {
     use super::*;
     use crate::http::tests::{ok, server};
     #[test]
+    fn download_loses_the_race_for_a_name() {
+        let (base, _) = server(vec![ok("download")]);
+        let cloud = fixture(Service::GoogleDrive, base, false).0;
+        let path = std::env::temp_dir().join(secrets::id().unwrap());
+        let result = cloud.download("/file", &path, &Cancel::new(), &mut |_, _| {
+            std::fs::write(&path, "mine").unwrap();
+        });
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!((result.is_err(), bytes), (true, b"mine".to_vec()));
+    }
+
+    #[test]
     fn shortened_device_name() {
         let name = format!("CON{}x.txt", " ".repeat(240));
         assert_eq!(safe_file_name(&name), "_CON.txt");
@@ -542,7 +560,7 @@ mod tests {
             ok(r#"{"access_token":"renewed","expires_in":3600}"#),
             ok(r#"{"files":[]}"#),
         ]);
-        let (mut cloud, store, a) = fixture(Service::GoogleDrive, base.clone(), false);
+        let (mut cloud, store, a) = common::signed_in(Service::GoogleDrive, base.clone(), false);
         cloud.tokens.endpoint(format!("{base}/refresh"));
         let drive = Drive(cloud);
         let mut batches = vec![];
@@ -564,6 +582,7 @@ mod tests {
         let log = h.join().unwrap();
         assert!(log[1].contains("pageToken=a%2Fb"));
         assert!(log[3].contains("Bearer renewed"));
+        assert_eq!(store.load(&a.id).unwrap().access, "renewed");
         store.remove(&a.id).unwrap()
     }
     #[test]

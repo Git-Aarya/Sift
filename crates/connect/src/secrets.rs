@@ -29,6 +29,12 @@ pub struct SecretStore {
     dir: PathBuf,
 }
 
+enum WriteAs {
+    Download,
+    SignIn,
+    Refresh,
+}
+
 impl SecretStore {
     pub fn new(dir: PathBuf) -> Self {
         Self { dir }
@@ -44,13 +50,19 @@ impl SecretStore {
         Ok(self.dir.join(format!("account-{id}.bin")))
     }
     pub fn save(&self, id: &str, secret: &Secret) -> Result<()> {
+        self.write(id, secret, WriteAs::SignIn)
+    }
+    pub(crate) fn refresh(&self, id: &str, secret: &Secret) -> Result<()> {
+        self.write(id, secret, WriteAs::Refresh)
+    }
+    fn write(&self, id: &str, secret: &Secret, how: WriteAs) -> Result<()> {
         let path = self.path(id)?;
         let mut data = serde_json::to_vec(secret).map_err(|_| failed())?;
         let result = protect(&mut data, true);
         wipe(&mut data);
         let encrypted = result?;
         std::fs::create_dir_all(&self.dir).map_err(crate::http::io)?;
-        atomic(&path, |f| {
+        write_atomic(&path, how, |f| {
             use std::io::Write;
             f.write_all(&encrypted)
                 .and_then(|_| f.sync_all())
@@ -152,12 +164,33 @@ pub(crate) fn atomic(
     dest: &std::path::Path,
     write: impl FnOnce(&mut std::fs::File) -> Result<()>,
 ) -> Result<()> {
+    write_atomic(dest, WriteAs::Download, write)
+}
+/// Someone else may have taken the name while the download was on its way.
+pub(crate) fn finish_download(tmp: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    longpath::move_new(tmp, dest).map_err(|_| Error::Other("Couldn't save the file here.".into()))
+}
+fn write_atomic(
+    dest: &std::path::Path,
+    how: WriteAs,
+    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+) -> Result<()> {
     use crate::http::io;
     let tmp = dest.with_file_name(format!(".{}.part", id()?));
     let mut f = std::fs::File::create_new(&tmp).map_err(io)?;
     let result = write(&mut f);
     drop(f);
-    let result = result.and_then(|_| std::fs::rename(&tmp, dest).map_err(io));
+    let result = result.and_then(|_| match how {
+        WriteAs::Download => finish_download(&tmp, dest),
+        WriteAs::SignIn => std::fs::rename(&tmp, dest).map_err(io),
+        WriteAs::Refresh => {
+            // Don't bring back a sign-in another window has removed.
+            use longpath::long;
+            use windows::{core::PCWSTR, Win32::Storage::FileSystem::ReplaceFileW};
+            unsafe { ReplaceFileW(&long(dest), &long(&tmp), PCWSTR::null(), Default::default(), None, None) }
+                .map_err(|_| failed())
+        }
+    });
     if result.is_err() {
         let _ = std::fs::remove_file(tmp);
     }

@@ -279,7 +279,7 @@ impl Request {
         let full = self.method == "GET" && !self.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("range"));
         let response = self.run(c, usize::MAX, w, p)?;
         // Part of a file, or nothing yet, would look like all of it.
-        if full && !matches!(response.status, 200 | 203 | 204) {
+        if full && !matches!(response.status, 200 | 203) {
             return Err(Error::Other("The download was incomplete.".into()));
         }
         Ok(response)
@@ -648,6 +648,12 @@ pub(crate) mod tests {
     }
     pub fn ok(body: &str) -> String {
         format!("200 OK\r\n\r\n{body}")
+    }
+    #[test]
+    fn no_content_is_not_a_file() {
+        let (base, _) = server(vec!["204 No Content\r\n\r\n".into()]);
+        let r = Client::new().request("GET", &base).stream(&Cancel::new(), &mut Vec::new(), &mut |_, _| {});
+        assert!(r.is_err());
     }
     #[test]
     fn incomplete_download() {

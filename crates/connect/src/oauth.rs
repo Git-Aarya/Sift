@@ -417,8 +417,11 @@ impl TokenSource {
                 clear(&mut s.refresh);
                 s.refresh = v
             }
+            if let Err(e) = self.store.refresh(&self.account.id, s) {
+                clear(&mut s.access);
+                return Err(e);
+            }
             *version += 1;
-            self.store.save(&self.account.id, s)?;
         }
         Ok((*version, s.access.clone()))
     }
@@ -584,6 +587,11 @@ mod tests {
         assert!(h.join().unwrap()[1].contains("refresh_token=rotated"));
         assert_eq!(store.load(&account.id).unwrap().refresh, "rotated");
         store.remove(&account.id).unwrap();
+        // Another window signed out while this one still had a connection.
+        let (url, _) = server(vec![ok(r#"{"access_token":"late","expires_in":3600}"#)]);
+        source.url = url;
+        let result = source.token(&c, Some(2));
+        assert!(store.load(&account.id).is_err() && result.is_err());
         std::fs::remove_dir(dir).unwrap()
     }
 }

@@ -14,7 +14,6 @@ use windows::Win32::Devices::{
     DeviceAndDriverInstallation::*, PortableDevices::GUID_DEVINTERFACE_WPD, Properties::*,
 };
 use windows::Win32::Foundation::DEVPROPKEY;
-use windows::Win32::Storage::FileSystem::MoveFileW;
 
 /// Something that is connected right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -727,13 +726,7 @@ impl<W: Wire> Provider for Cable<W> {
             drop(file);
             c.check()?;
             // Another copy may have taken the name while the file was coming in.
-            unsafe {
-                MoveFileW(
-                    &HSTRING::from(tmp.as_os_str()),
-                    &HSTRING::from(dest.as_os_str()),
-                )
-            }
-            .map_err(|_| Error::Other("Couldn't save the file here.".into()))
+            secrets::finish_download(&tmp, dest)
         })();
         if result.is_err() {
             let _ = fs::remove_file(tmp);
