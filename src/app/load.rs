@@ -47,11 +47,11 @@ impl From<connect::Error> for Fault {
         use connect::Error::*;
         let (title, fix) = match e {
             Auth(_) => ("You need to sign in again", Fix::Reconnect),
-            Offline(_) => ("There's no connection", Fix::Retry),
-            NotFound(_) => ("This isn't there any more", Fix::Nothing),
+            Offline(_) => ("There\u{2019}s no connection", Fix::Retry),
+            NotFound(_) => ("This isn\u{2019}t there any more", Fix::Nothing),
             Denied(_) => ("This account may not see this", Fix::Nothing),
             RateLimited { .. } => ("The service needs a break", Fix::Retry),
-            _ => ("This couldn't be opened", Fix::Retry),
+            _ => ("This couldn\u{2019}t be opened", Fix::Retry),
         };
         Fault::new(title, e.to_string(), fix)
     }
@@ -449,7 +449,7 @@ impl App {
     /// everything else there is a large library of Windows, and what strangers made is kept away
     /// from this process then. `hold` gets the number of the request to a helper.
     pub fn look_inside(&mut self, file: PathBuf, known: Option<Catalog>, hold: impl FnOnce(&mut App, u32) + Send + 'static, then: impl FnOnce(&mut App, Result<Catalog, Fault>) + Send + 'static) {
-        let fault = |text: String| Fault::new("This archive couldn't be opened", text, Fix::Nothing);
+        let fault = |text: String| Fault::new("This archive couldn\u{2019}t be opened", text, Fix::Nothing);
         self.work.run(
             move || {
                 let m = list::stat(&file).map_err(Fault::from)?;
@@ -467,7 +467,7 @@ impl App {
                 } else if !empty.file.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
                     Some(super::remote::ZIP_ONLY)
                 } else if archive::has_prefix(&empty.file).map_err(|e| fault(e.to_string()))? {
-                    Some("There is a program in front of this ZIP file. It can't be changed.")
+                    Some("There is a program in front of this ZIP file. It can\u{2019}t be changed.")
                 } else if m.attrs & 1 != 0 {
                     Some(super::remote::READ_ONLY)
                 } else {

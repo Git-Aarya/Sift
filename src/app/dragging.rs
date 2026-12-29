@@ -315,7 +315,7 @@ impl App {
             (_, Target::Program(p)) => {
                 let args = paths.iter().map(|p| format!("\"{}\"", p.to_string_lossy())).collect::<Vec<_>>().join(" ");
                 let dir = paths[0].parent().map(Path::to_path_buf);
-                self.launch(&p.to_string_lossy(), &args, dir, |app, o| app.say_failures("That program didn't start", &o));
+                self.launch(&p.to_string_lossy(), &args, dir, |app, o| app.say_failures("That program didn\u{2019}t start", &o));
             }
             (_, Target::Pins(at)) => self.pin_dropped(paths, at),
             (_, Target::Shelf) => self.put_on_shelf(paths),

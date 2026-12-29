@@ -44,8 +44,8 @@ pub struct Catalog {
 }
 
 pub const ZIP_ONLY: &str = "Files can only be added to ZIP archives.";
-pub const READ_ONLY: &str = "This archive is read-only, so it can't be changed.";
-pub const PASSWORD: &str = "This archive has a password, so it can't be changed.";
+pub const READ_ONLY: &str = "This archive is read-only, so it can\u{2019}t be changed.";
+pub const PASSWORD: &str = "This archive has a password, so it can\u{2019}t be changed.";
 
 impl App {
     pub fn archive_limit(&self, file: &Path) -> Option<&'static str> {
@@ -185,7 +185,7 @@ impl Source {
             (Some(a), ..) => connect::open(a, &secrets())?,
             (None, Some(owner), _) => connect::github::public(owner),
             (None, _, Some(phone)) => connect::phone::open(phone),
-            _ => return Err(connect::Error::Auth("This account isn't connected any more.".into())),
+            _ => return Err(connect::Error::Auth("This account isn\u{2019}t connected any more.".into())),
         };
         let (id, keep) = (self.id, p.clone());
         tx.send(move |app| {
@@ -290,7 +290,7 @@ impl App {
                 let f = file.clone();
                 return app.ask_password(&f, wrong, move |app| app.unzip(file.clone(), inner.clone(), to.clone(), then.clone()));
             }
-            app.say_failures("Some files couldn't be extracted", &o);
+            app.say_failures("Some files couldn\u{2019}t be extracted", &o);
             let whole = o.failed.is_empty() && !o.stopped && o.skipped == 0;
             let made: Vec<PathBuf> = o.done.into_iter().map(|d| d.1).collect();
             if !made.is_empty() {
@@ -303,7 +303,7 @@ impl App {
     pub fn ask_password(&mut self, file: &Path, wrong: bool, then: impl Fn(&mut App) + 'static) {
         let key = file.to_path_buf();
         self.passwords.remove(file);
-        let note = if wrong { "That password didn't work. Check the capital letters and try again." } else { "What is in this archive is encrypted." };
+        let note = if wrong { "That password didn\u{2019}t work. Check the capital letters and try again." } else { "What is in this archive is encrypted." };
         let d = Dialog::new(format!("Password for {}", name_of(file)), glyph::LOCK, move |app| {
             app.f_note(note);
             app.f_gap(12.0);
@@ -414,7 +414,7 @@ impl App {
         let folder = super::place::archive_parts(&folder).0.to_owned();
         let what = format!("adding {} to {}", things(&paths), name_of(&file));
         self.start(super::ops::capital(&what), glyph::ZIP, Ask::AddToZip { archive: file.clone(), folder, from: paths }, move |app, o| {
-            app.say_failures("That couldn't be added", &o);
+            app.say_failures("That couldn\u{2019}t be added", &o);
             app.say_links(&o);
             let new: Vec<String> = o.done.into_iter().map(|d| d.1.to_string_lossy().into_owned()).collect();
             if !app.zip_changed(&file, &new) && !new.is_empty() {

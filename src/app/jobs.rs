@@ -403,7 +403,7 @@ impl App {
             if many {
                 app.f_gap(2.0);
                 let t = tick.clone();
-                app.f_check("Skip everything else that doesn't work", tick.get(), move |_| t.set(!t.get()));
+                app.f_check("Skip everything else that doesn\u{2019}t work", tick.get(), move |_| t.set(!t.get()));
             }
         };
         let mut d = Dialog::new(name, glyph::WARNING, body).wide(480.0).start(0).cancel_says("Stop").dismissed(move |app| app.tell_job(id, Ask::Retry { retry: Retry::Stop, all: true }));
@@ -415,7 +415,7 @@ impl App {
     pub fn classic(&mut self, op: Classic, pairs: Vec<(PathBuf, PathBuf)>) {
         self.shell(Ask::Classic { op, pairs }, |app, o| {
             if !o.stopped {
-                app.say_failures("That didn't work", &o);
+                app.say_failures("That didn\u{2019}t work", &o);
             }
             app.reload_all();
         });

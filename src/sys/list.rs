@@ -207,11 +207,11 @@ impl Trouble {
     }
     pub fn text(&self) -> (&str, &str) {
         match self {
-            Trouble::NotFound => ("This folder isn't here any more", "It may have been moved, renamed or deleted."),
-            Trouble::Denied => ("You don't have access to this folder", "Windows only lets some accounts open it."),
-            Trouble::Offline => ("This place isn't available", "Check the connection or plug the drive back in, then try again."),
-            Trouble::NotAFolder => ("This isn't a folder", ""),
-            Trouble::Other(m) => ("This folder couldn't be opened", m),
+            Trouble::NotFound => ("This folder isn\u{2019}t here any more", "It may have been moved, renamed or deleted."),
+            Trouble::Denied => ("You don\u{2019}t have access to this folder", "Windows only lets some accounts open it."),
+            Trouble::Offline => ("This place isn\u{2019}t available", "Check the connection or plug the drive back in, then try again."),
+            Trouble::NotAFolder => ("This isn\u{2019}t a folder", ""),
+            Trouble::Other(m) => ("This folder couldn\u{2019}t be opened", m),
         }
     }
 }

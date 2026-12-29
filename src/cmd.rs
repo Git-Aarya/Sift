@@ -93,7 +93,7 @@ commands! {
     SelectInvert, "Invert selection", g::SWAP, "Ctrl+I", "opposite";
     SelectSame, "Select same type", g::SELECT_ALL, "", "extension similar";
     Properties, "Properties", g::INFO, "Alt+Enter", "details info attributes";
-    WhoUses, "What's using this?", g::LOCK, "", "locked in use process unlock handle";
+    WhoUses, "What\u{2019}s using this?", g::LOCK, "", "locked in use process unlock handle";
     KeepHere, "Always keep on this PC", g::PIN, "", "onedrive offline cloud download pin available";
     FreeUp, "Free up space", g::CLOUD, "", "onedrive online only cloud remove download";
     Hash, "Checksums", g::HASH, "", "sha256 md5 verify hash";
@@ -131,7 +131,7 @@ commands! {
     ShelfClear, "Empty the shelf", g::BROOM, "", "collected basket clear";
     Tidy, "Tidy up this folder\u{2026}", g::BROOM, "Ctrl+Shift+Y", "organise organize sort clean by type date rules automatic downloads";
     Duplicates, "Find duplicates here", g::STACK, "", "same identical copies";
-    Space, "See what's taking up space", g::CHART, "Ctrl+U", "disk usage size treemap analyse storage";
+    Space, "See what\u{2019}s taking up space", g::CHART, "Ctrl+U", "disk usage size treemap analyse storage";
     CopyTo, "Copy to\u{2026}", g::COPY, "Ctrl+Shift+M", "send folder choose destination";
     MoveTo, "Move to\u{2026}", g::MOVE, "Ctrl+M", "send folder choose destination cut paste relocate";
     MapDrive, "Connect a network drive\u{2026}", g::NETWORK, "", "map letter share shared folder smb nas server";

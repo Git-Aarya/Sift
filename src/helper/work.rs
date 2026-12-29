@@ -501,7 +501,7 @@ impl Drop for HashHandle {
 fn hash(p: &Path, stop: &AtomicBool, step: &dyn Fn(u64)) -> io::Result<Option<Vec<(&'static str, String)>>> {
     let mut f = File::open(wide::literal(p))?;
     let kinds = [("MD5", BCRYPT_MD5_ALG_HANDLE), ("SHA-1", BCRYPT_SHA1_ALG_HANDLE), ("SHA-256", BCRYPT_SHA256_ALG_HANDLE), ("SHA-512", BCRYPT_SHA512_ALG_HANDLE)];
-    let bad = || io::Error::other("Windows couldn't work out the checksum.");
+    let bad = || io::Error::other("Windows couldn\u{2019}t work out the checksum.");
     unsafe {
         let mut hs = Vec::new();
         for (name, alg) in kinds {

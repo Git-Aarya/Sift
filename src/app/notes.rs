@@ -147,7 +147,7 @@ impl App {
                 }
                 app.notes.draft = Some((key.clone(), text));
                 let path = b.clone();
-                app.toast_with(glyph::NOTE, "The note wasn't saved", "Open it again", move |app| app.edit_note(path.clone()));
+                app.toast_with(glyph::NOTE, "The note wasn\u{2019}t saved", "Open it again", move |app| app.edit_note(path.clone()));
             });
         if had {
             d = d.other("Remove the note", move |app| app.set_note(&c, ""));

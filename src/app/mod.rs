@@ -644,7 +644,7 @@ impl App {
             return true;
         }
         let list: Vec<String> = self.jobs.iter().take(4).map(|j| j.title.clone()).collect();
-        let d = Dialog::new("Something isn't finished yet", crate::ui::glyph::WARNING, move |app| {
+        let d = Dialog::new("Something isn\u{2019}t finished yet", crate::ui::glyph::WARNING, move |app| {
             for t in &list {
                 app.f_note(t);
                 app.f_gap(4.0);

@@ -148,7 +148,7 @@ impl App {
         let since = fileops::now();
         self.start(capital(&what), glyph::ZIP, Ask::Compress { from: from.clone(), to, level, password }, move |app, o| {
             let fine = packed_all(&o);
-            let made = app.made(&what, "That couldn't be compressed", &o);
+            let made = app.made(&what, "That couldn\u{2019}t be compressed", &o);
             if erase && o.skipped > 0 {
                 app.warn("The originals were kept because some links were left out");
             }
@@ -231,7 +231,7 @@ impl App {
                 let at = o.failed.pop().and_then(|f| archives.iter().position(|a| *a == f.path)).unwrap_or(0);
                 (wrong && at == 0, archives[at..].to_vec())
             });
-            app.made(&what, "Some archives couldn't be extracted", &o);
+            app.made(&what, "Some archives couldn\u{2019}t be extracted", &o);
             if let Some((wrong, rest)) = stuck {
                 let first = rest[0].clone();
                 app.ask_password(&first, wrong, move |app| app.extract(rest.clone(), to.clone()));
@@ -379,7 +379,7 @@ impl App {
             let kinds: Vec<Kind> = exts.iter().map(|e| kind::of(e.as_bytes())).collect();
             let media = kinds.iter().all(|k| matches!(k, Kind::Audio | Kind::Video)) && tools.ffmpeg.is_none();
             let text = match (exts.len(), media) {
-                (_, true) => "Windows can't convert this kind of video or sound by itself. With FFmpeg installed, Sift can. Run \u{201c}winget install Gyan.FFmpeg\u{201d} in a terminal to get it.".into(),
+                (_, true) => "Windows can\u{2019}t convert this kind of video or sound by itself. With FFmpeg installed, Sift can. Run \u{201c}winget install Gyan.FFmpeg\u{201d} in a terminal to get it.".into(),
                 (1, _) if exts[0].is_empty() => "Without an ending, nobody can say what kind of file this is.".into(),
                 (1, _) => format!("There is nothing sensible to turn {} files into.", exts[0].to_uppercase()),
                 _ => "These files have nothing in common that all of them could become. Try fewer at once.".to_string(),
@@ -475,7 +475,7 @@ impl App {
         let again = from.iter().all(|f| convert::is_already(f, ext));
         let what = if again { format!("making a smaller copy of {}", things(&from)) } else { format!("converting {} to {}", things(&from), ext.to_uppercase()) };
         self.start(capital(&what), glyph::CONVERT, Ask::Convert { from, ext: ext.into(), to: None, quality, max_side, strip }, move |app, o| {
-            app.made(&what, "Some files couldn't be converted", &o);
+            app.made(&what, "Some files couldn\u{2019}t be converted", &o);
             if again && !strip && !o.done.is_empty() {
                 app.say_smaller(o.done);
             }
@@ -524,7 +524,7 @@ impl App {
             let what = format!("combining {}", things(&from));
             let ask = Ask::Combine { from: from.clone(), to, frame_ms: gif.then(|| SPEEDS[*speed.borrow()].1) };
             app.start(capital(&what), glyph::STACK, ask, move |app, o| {
-                app.made(&what, "These couldn't be combined", &o);
+                app.made(&what, "These couldn\u{2019}t be combined", &o);
             });
         });
         self.open_dialog(d);
@@ -540,7 +540,7 @@ impl App {
         }
         let turns = if left { 3 } else { 1 };
         self.start(format!("Rotating {}", things(&files)), glyph::ROTATE, Ask::Rotate { files, turns }, move |app, o| {
-            app.say_failures("Some pictures couldn't be rotated", &o);
+            app.say_failures("Some pictures couldn\u{2019}t be rotated", &o);
             let files: Vec<PathBuf> = o.done.into_iter().map(|d| d.1).collect();
             if !files.is_empty() {
                 let (what, change) = (things(&files), Change::Turned(files, turns));
@@ -590,7 +590,7 @@ impl App {
     pub fn wallpaper(&mut self) {
         let Some(p) = self.chosen_on_disk().into_iter().next() else { return };
         self.shell(Ask::Wallpaper(p), |app, o| {
-            app.say_failures("That picture couldn't be used", &o);
+            app.say_failures("That picture couldn\u{2019}t be used", &o);
             if o.failed.is_empty() {
                 app.toast(glyph::DESKTOP, "That is your desktop background now");
             }
@@ -606,7 +606,7 @@ impl App {
             return self.toast(glyph::HASH, "Select some files first");
         }
         self.start(format!("Working out checksums of {}", things(&files)), glyph::HASH, Ask::Hash(files), |app, o| {
-            app.say_failures("Some files couldn't be read", &o);
+            app.say_failures("Some files couldn\u{2019}t be read", &o);
             if !o.sums.is_empty() && !o.stopped {
                 app.sums_dialog(o.sums);
             }
@@ -678,7 +678,7 @@ impl App {
         }
         let title = if found.len() == 1 { "One program is using this".to_string() } else { format!("{} programs are using this", found.len()) };
         let d = Dialog::new(title, glyph::LOCK, move |app| {
-            app.f_note(&format!("{} can't be moved, renamed or deleted while a program has it open.", capital(&what)));
+            app.f_note(&format!("{} can\u{2019}t be moved, renamed or deleted while a program has it open.", capital(&what)));
             app.f_gap(8.0);
             for u in &found {
                 let note = if u.system { "Part of Windows. Restarting the PC frees the file.".to_string() } else { format!("Has \u{201c}{}\u{201d} open", name_of(&u.file)) };
@@ -704,11 +704,11 @@ impl App {
             let left = if gone { locks::who(&paths) } else { Vec::new() };
             tx.send(move |app| {
                 if !gone && !force {
-                    let text = format!("{name} is still open. It may be asking whether to save something, so look at its window first. Ending it loses whatever isn't saved.");
-                    return app.confirm(&format!("{name} didn't close"), &text, "End it", move |app| app.close_user(who.clone(), paths.clone(), true));
+                    let text = format!("{name} is still open. It may be asking whether to save something, so look at its window first. Ending it loses whatever isn\u{2019}t saved.");
+                    return app.confirm(&format!("{name} didn\u{2019}t close"), &text, "End it", move |app| app.close_user(who.clone(), paths.clone(), true));
                 }
                 if !gone {
-                    return app.warn(format!("{name} can't be ended from here. It may be running as administrator."));
+                    return app.warn(format!("{name} can\u{2019}t be ended from here. It may be running as administrator."));
                 }
                 if left.is_empty() {
                     return app.toast(glyph::CHECK, format!("{} is free now", capital(&things(&paths))));
@@ -734,14 +734,14 @@ impl App {
         let what = format!("restoring {}", things(&items.iter().map(|b| b.original.clone()).collect::<Vec<_>>()));
         self.start(capital(&what), glyph::UNDO, Ask::Restore(items), move |app, o| {
             app.touch(&[]);
-            app.made(&what, "Some of it couldn't be restored", &o);
+            app.made(&what, "Some of it couldn\u{2019}t be restored", &o);
         });
     }
 
     fn purge(&mut self, items: Vec<Binned>, title: &str) {
         self.start(title, glyph::DELETE, Ask::Purge(items), |app, o| {
             app.touch(&[]);
-            app.say_failures("Some of it couldn't be deleted", &o);
+            app.say_failures("Some of it couldn\u{2019}t be deleted", &o);
         });
     }
     pub fn purge_chosen(&mut self) {
@@ -750,7 +750,7 @@ impl App {
             return;
         }
         let n = things(&items.iter().map(|b| b.original.clone()).collect::<Vec<_>>());
-        self.confirm("Delete for good?", &format!("{} can't be brought back afterwards.", capital(&n)), "Delete for good", move |app| app.purge(items.clone(), &format!("Deleting {n}")));
+        self.confirm("Delete for good?", &format!("{} can\u{2019}t be brought back afterwards.", capital(&n)), "Delete for good", move |app| app.purge(items.clone(), &format!("Deleting {n}")));
     }
     pub fn empty_bin(&mut self) {
         self.work.run(fileops::bin::list, |app, all| {

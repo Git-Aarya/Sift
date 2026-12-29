@@ -687,7 +687,7 @@ impl App {
         let p = path.to_path_buf();
         let mut out = if dir {
             let mut v = self.place_items(&Place::Folder(p.clone()));
-            v.retain(|i| i.label != "See what's taking up space");
+            v.retain(|i| i.label != "See what\u{2019}s taking up space");
             v
         } else {
             let (a, b, c) = (p.clone(), p.clone(), p.clone());

@@ -153,7 +153,7 @@ impl App {
                     self.upload(paths);
                 }
             }
-            _ => self.warn("This isn't a folder things can be put in."),
+            _ => self.warn("This isn\u{2019}t a folder things can be put in."),
         }
     }
 
@@ -248,7 +248,7 @@ impl App {
                     if o.failed.is_empty() {
                         made.borrow_mut().push(new);
                     }
-                    app.say_failures("The shortcut couldn't be created", &o);
+                    app.say_failures("The shortcut couldn\u{2019}t be created", &o);
                     left.set(left.get() - 1);
                     let made = if left.get() == 0 { made.take() } else { Vec::new() };
                     if !made.is_empty() {
@@ -291,7 +291,7 @@ impl App {
     }
 
     fn transferred(&mut self, what: String, moving: bool, to: PathBuf, o: Outcome) {
-        self.say_failures(if moving { "Some files couldn't be moved" } else { "Some files couldn't be copied" }, &o);
+        self.say_failures(if moving { "Some files couldn\u{2019}t be moved" } else { "Some files couldn\u{2019}t be copied" }, &o);
         let made: Vec<PathBuf> = o.done.iter().map(|d| d.1.clone()).collect();
         self.want_paths(&made);
         self.touch(std::slice::from_ref(&to));
@@ -438,15 +438,15 @@ impl App {
             let text = fileops::Error::NoBin.to_string();
             let (no_bin, other): (Vec<_>, Vec<_>) = std::mem::take(&mut o.failed).into_iter().partition(|f| f.text == text);
             if !no_bin.is_empty() {
-                app.ask_erase(no_bin.into_iter().map(|f| f.path).collect(), Some("The Recycle Bin can't take this, so it can only be deleted for good."));
+                app.ask_erase(no_bin.into_iter().map(|f| f.path).collect(), Some("The Recycle Bin can\u{2019}t take this, so it can only be deleted for good."));
             }
             let (denied, other): (Vec<_>, Vec<_>) = other.into_iter().partition(|f| f.denied);
             if !denied.is_empty() {
                 let paths: Vec<PathBuf> = denied.into_iter().map(|f| f.path).collect();
-                app.as_admin(&format!("Windows didn't let you delete {}.", things(&paths)), Classic::Delete, paths.into_iter().map(|p| (p.clone(), p)).collect());
+                app.as_admin(&format!("Windows didn\u{2019}t let you delete {}.", things(&paths)), Classic::Delete, paths.into_iter().map(|p| (p.clone(), p)).collect());
             }
             o.failed = other;
-            app.say_failures("Some files couldn't be deleted", &o);
+            app.say_failures("Some files couldn\u{2019}t be deleted", &o);
         });
     }
 
@@ -463,12 +463,12 @@ impl App {
 
     fn ask_erase(&mut self, paths: Vec<PathBuf>, why: Option<&str>) {
         let n = things(&paths);
-        let text = format!("{}{} can't be brought back afterwards.", why.map(|w| format!("{w} ")).unwrap_or_default(), capital(&n));
+        let text = format!("{}{} can\u{2019}t be brought back afterwards.", why.map(|w| format!("{w} ")).unwrap_or_default(), capital(&n));
         self.confirm_next("Delete for good?", &text, "Delete for good", move |app| {
             let dirs: Vec<PathBuf> = paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
             app.start(format!("Deleting {n}"), glyph::DELETE, Ask::Erase(paths.clone()), move |app, o| {
                 app.touch(&dirs);
-                app.say_failures("Some files couldn't be deleted", &o);
+                app.say_failures("Some files couldn\u{2019}t be deleted", &o);
             });
         });
     }
@@ -495,7 +495,7 @@ impl App {
     fn make_folder(&mut self, then: impl FnOnce(&mut App, PathBuf) + Send + 'static) {
         let p = self.here();
         let Place::Folder(dir) = p.place.clone() else {
-            return if p.caps.make_dir { self.make_remote_folder() } else { self.warn("New folders can't be made here.") };
+            return if p.caps.make_dir { self.make_remote_folder() } else { self.warn("New folders can\u{2019}t be made here.") };
         };
         self.work.run(
             move || {
@@ -506,7 +506,7 @@ impl App {
                 Ok(p) => then(app, p),
                 Err((fileops::Error::Denied, dir)) => {
                     let p = fileops::free_name(&dir.join("New folder"));
-                    app.as_admin("Windows doesn't let you create folders here.", Classic::NewFolder, vec![(p.clone(), p)]);
+                    app.as_admin("Windows doesn\u{2019}t let you create folders here.", Classic::NewFolder, vec![(p.clone(), p)]);
                 }
                 Err((e, _)) => app.warn(e.to_string()),
             },
@@ -519,7 +519,7 @@ impl App {
         let (files, id) = (self.chosen_on_disk(), self.here().id);
         self.make_folder(move |app, to| {
             app.transfer_then(files, to, true, move |app, _, _, to, o| {
-                app.say_failures("Some files couldn't be moved", &o);
+                app.say_failures("Some files couldn\u{2019}t be moved", &o);
                 app.name_new(id, &to);
                 let all: Vec<(PathBuf, PathBuf)> = o.done.into_iter().chain(o.merged).collect();
                 if all.is_empty() {
@@ -533,7 +533,7 @@ impl App {
     }
 
     pub fn make_file(&mut self, name: &str) {
-        let Place::Folder(dir) = self.here().place.clone() else { return self.warn("New files can't be made here.") };
+        let Place::Folder(dir) = self.here().place.clone() else { return self.warn("New files can\u{2019}t be made here.") };
         let id = self.here().id;
         let name = name.to_string();
         self.work.run(
@@ -765,7 +765,7 @@ impl App {
         self.save_at = Some(self.ui.now + 2.0);
         let paths = self.open_by_choice(paths);
         if !paths.is_empty() {
-            self.shell(Ask::Open { paths, verb: String::new(), args: String::new(), dir: None }, |app, o| app.say_failures("Some files couldn't be opened", &o));
+            self.shell(Ask::Open { paths, verb: String::new(), args: String::new(), dir: None }, |app, o| app.say_failures("Some files couldn\u{2019}t be opened", &o));
         }
     }
 
@@ -775,7 +775,7 @@ impl App {
         let name = program.to_string();
         self.launch(program, args, dir, move |app, o| {
             if !o.failed.is_empty() {
-                app.warn(format!("\u{201c}{name}\u{201d} isn't a folder or a program that can be found."));
+                app.warn(format!("\u{201c}{name}\u{201d} isn\u{2019}t a folder or a program that can be found."));
             }
         });
     }
@@ -785,7 +785,7 @@ impl App {
 
     pub fn open_admin(&mut self) {
         let paths = self.chosen_on_disk();
-        self.shell(Ask::Open { paths, verb: "runas".into(), args: String::new(), dir: None }, |app, o| app.say_failures("That didn't start", &o));
+        self.shell(Ask::Open { paths, verb: "runas".into(), args: String::new(), dir: None }, |app, o| app.say_failures("That didn\u{2019}t start", &o));
     }
 
     /// A menu with the programs that can open the selected file.
@@ -811,10 +811,10 @@ impl App {
                     By::Sift => false,
                 };
                 let (id, files) = (h.id, paths.clone());
-                items.push(Item::new(h.name, glyph::APPS, move |app| app.shell(Ask::OpenBy { paths: files.clone(), handler: id.clone() }, |app, o| app.say_failures("That program couldn't open it", &o))).on(on));
+                items.push(Item::new(h.name, glyph::APPS, move |app| app.shell(Ask::OpenBy { paths: files.clone(), handler: id.clone() }, |app, o| app.say_failures("That program couldn\u{2019}t open it", &o))).on(on));
             }
             let f = first.clone();
-            let other = Item::new("Choose another app\u{2026}", glyph::OPEN_WITH, move |app| app.shell(Ask::OpenWith(f.clone()), |app, o| app.say_failures("That didn't work", &o)));
+            let other = Item::new("Choose another app\u{2026}", glyph::OPEN_WITH, move |app| app.shell(Ask::OpenWith(f.clone()), |app, o| app.say_failures("That didn\u{2019}t work", &o)));
             items.push(if items.len() > 1 { other.line() } else { other });
             let always = app.always_items(&first);
             if !always.is_empty() {
@@ -837,12 +837,12 @@ impl App {
         self.work.slow(move |tx| {
             let (program, code) = editor(&chosen);
             if !code && paths[0].is_dir() {
-                return tx.send(|app| app.warn("Notepad can't open folders. Choose another editor in Settings."));
+                return tx.send(|app| app.warn("Notepad can\u{2019}t open folders. Choose another editor in Settings."));
             }
             let args = paths.iter().map(|p| integrate::jump::quoted(p)).collect::<Vec<_>>().join(" ");
             tx.send(move |app| app.launch(&program, &args, None, |app, o| {
                 if !o.failed.is_empty() {
-                    app.warn("The editor didn't start. You can choose another one in Settings.");
+                    app.warn("The editor didn\u{2019}t start. You can choose another one in Settings.");
                 }
             }));
         });
@@ -853,7 +853,7 @@ impl App {
         let (program, args) = terminal(&self.cfg.terminal, &dir);
         self.launch(&program, &args, Some(dir), |app, o| {
             if !o.failed.is_empty() {
-                app.warn("The terminal didn't start. You can choose another one in Settings.");
+                app.warn("The terminal didn\u{2019}t start. You can choose another one in Settings.");
             }
         });
     }
@@ -871,7 +871,7 @@ impl App {
     pub fn properties(&mut self) {
         let paths = self.paths_or_here();
         if !paths.is_empty() {
-            self.shell(Ask::Properties(paths), |app, o| app.say_failures("Windows couldn't show the properties", &o));
+            self.shell(Ask::Properties(paths), |app, o| app.say_failures("Windows couldn\u{2019}t show the properties", &o));
         }
     }
 
@@ -896,7 +896,7 @@ impl App {
                     "delete" => app.run(Cmd::Delete),
                     _ => {}
                 },
-                Tell::Done(o) => app.say_failures("That didn't work", &o),
+                Tell::Done(o) => app.say_failures("That didn\u{2019}t work", &o),
                 Tell::Gone => app.say_failures("", &Outcome::unanswered()),
                 _ => {}
             }

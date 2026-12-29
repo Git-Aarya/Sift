@@ -106,7 +106,7 @@ impl App {
         let Place::Folder(f) = p else { return out };
         let (f1, f2, f3) = (f.clone(), f.clone(), f.clone());
         out.push(Item::new("Copy path", glyph::LINK, move |app| app.copy_said(&f1.to_string_lossy(), "the path")).line());
-        out.push(Item::new("See what's taking up space", glyph::CHART, move |app| app.go(Place::Space(f2.clone()))));
+        out.push(Item::new("See what\u{2019}s taking up space", glyph::CHART, move |app| app.go(Place::Space(f2.clone()))));
         if self.is_pinned(f) {
             out.push(Item::new("Unpin from sidebar", glyph::UNPIN, move |app| app.set_pinned(&f3, false)));
         } else {

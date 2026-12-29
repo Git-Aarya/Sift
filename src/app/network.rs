@@ -177,7 +177,7 @@ impl App {
             DriveKind::Fixed if !d.outside => Vec::new(),
             _ => vec![Item::new("Eject", glyph::EJECT, move |app| app.eject(&a))],
         };
-        out.push(Item::new("Properties", glyph::INFO, move |app| app.shell(Ask::Properties(vec![b.clone()]), |app, o| app.say_failures("Windows couldn't show the properties", &o))));
+        out.push(Item::new("Properties", glyph::INFO, move |app| app.shell(Ask::Properties(vec![b.clone()]), |app, o| app.say_failures("Windows couldn\u{2019}t show the properties", &o))));
         out.push(Item::new("More from Windows\u{2026}", glyph::APPS, move |app| {
             let at = app.ui.mouse.unwrap_or((60.0, 60.0));
             app.acts.push(super::Act::WindowsMenu { paths: vec![c.clone()], at });

@@ -406,7 +406,7 @@ impl App {
             app.ui.bar(Rect::new(r.x + 13.0, r.bottom() - 18.0, r.w - 26.0, 5.0), used, c);
             let b = Rect::new(r.right() - 38.0, r.y + 14.0, 28.0, 28.0);
             let id = app.on_place(Place::Space(d.root.clone()));
-            app.ui.icon_button(id, b, glyph::CHART, 14.0, "See what's taking up space", true, false);
+            app.ui.icon_button(id, b, glyph::CHART, 14.0, "See what\u{2019}s taking up space", true, false);
             app.ui.focus_ring(id, b, 7.0);
         });
     }

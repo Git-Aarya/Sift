@@ -596,7 +596,7 @@ pub fn plain(e: &windows::core::Error) -> String {
     let m = e.message();
     let m = m.trim().trim_end_matches('.');
     if m.is_empty() {
-        format!("Windows couldn't do this ({:#010x}).", e.code().0)
+        format!("Windows couldn\u{2019}t do this ({:#010x}).", e.code().0)
     } else {
         format!("{m}.")
     }

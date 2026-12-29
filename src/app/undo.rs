@@ -441,7 +441,7 @@ impl App {
                         let text = fileops::Error::NoBin.to_string();
                         let (no_bin, other): (Vec<_>, Vec<_>) = std::mem::take(&mut o.failed).into_iter().partition(|f| f.text == text);
                         o.failed = other;
-                        app.say_failures("Some of it couldn't be undone", &o);
+                        app.say_failures("Some of it couldn\u{2019}t be undone", &o);
                         let gone: Vec<PathBuf> = no_bin.into_iter().map(|f| f.path).collect();
                         // It was put there a moment ago, but someone may have worked on it since.
                         let n = things(&gone);
@@ -456,26 +456,26 @@ impl App {
                             let dirs: Vec<PathBuf> = gone.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
                             app.start("Deleting", glyph::DELETE, Ask::Erase(gone.clone()), move |app, o| {
                                 app.touch(&dirs);
-                                app.say_failures("Some files couldn't be deleted", &o);
+                                app.say_failures("Some files couldn\u{2019}t be deleted", &o);
                             });
                         })
                         .danger();
                         return app.queue_dialog(d);
                     }
-                    app.say_failures("Some of it couldn't be undone", &o);
+                    app.say_failures("Some of it couldn\u{2019}t be undone", &o);
                     app.reverted(what, Change::Gone(o.binned), end);
                 });
             }
             Change::Gone(items) => {
                 self.start(say, glyph::UNDO, Ask::Restore(items), move |app, o: Outcome| {
-                    app.say_failures("Some of it couldn't be brought back", &o);
+                    app.say_failures("Some of it couldn\u{2019}t be brought back", &o);
                     app.reverted(what, Change::New(o.done.into_iter().map(|d| d.1).collect()), end);
                 });
             }
             Change::Moved(pairs) => {
                 let back: Vec<(PathBuf, PathBuf)> = pairs.into_iter().map(|(a, b)| (b, a)).collect();
                 self.start(say, glyph::UNDO, Ask::MovePairs(back), move |app, o: Outcome| {
-                    app.say_failures("Some of it couldn't be moved back", &o);
+                    app.say_failures("Some of it couldn\u{2019}t be moved back", &o);
                     if !redo {
                         app.take_folders(&end.made);
                     }
@@ -485,7 +485,7 @@ impl App {
             Change::Turned(files, turns) => {
                 let turns = 4 - turns % 4;
                 self.start(say, glyph::ROTATE, Ask::Rotate { files, turns }, move |app, o: Outcome| {
-                    app.say_failures("Some pictures couldn't be turned back", &o);
+                    app.say_failures("Some pictures couldn\u{2019}t be turned back", &o);
                     app.reverted(what, Change::Turned(o.done.into_iter().map(|d| d.1).collect(), turns), end);
                 });
             }
