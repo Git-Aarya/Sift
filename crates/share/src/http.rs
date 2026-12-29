@@ -4,7 +4,7 @@ use super::{
     zip, Event,
 };
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, TcpStream},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
