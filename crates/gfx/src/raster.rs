@@ -159,6 +159,10 @@ impl Target<'_> {
         if v.is_empty() || width <= 0 {
             return;
         }
+        // Opposite edges meet. Paint their overlap only once.
+        if width.saturating_mul(2) >= r.w().min(r.h()) {
+            return self.round(clip, r, radius, corners, c, c, tabs);
+        }
         let radius = radius.min(r.w().min(r.h()) as f32 * 0.5);
         let n = CornerTables::key(radius).1 as i32;
         let src = c.premul();
@@ -368,6 +372,13 @@ mod tests {
         }
         assert_eq!(px[0], 0xff00_0000, "the very corner stays empty");
         assert_eq!(px[(8 * w + 11) as usize], 0xffff_ffff);
+    }
+
+    #[test]
+    fn thin_stroke_blends_once() {
+        let c = Color(0x80ff_ffff);
+        let px = canvas(3, 1, |t, clip, tabs| t.stroke(clip, clip, 0.0, 1, ALL, c, tabs));
+        assert_eq!(px, vec![over(0xff00_0000, c.premul()); 3]);
     }
 
     #[test]

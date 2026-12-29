@@ -28,6 +28,9 @@ impl Bitmap {
     /// thumbnails sharp without the shimmer of sampling only a few points.
     pub fn resized(&self, w: u32, h: u32) -> Bitmap {
         let (w, h) = (w.max(1), h.max(1));
+        if self.w == 0 || self.h == 0 {
+            return Bitmap::new(w, h, vec![0; w as usize * h as usize].into());
+        }
         if (w, h) == (self.w, self.h) {
             return Bitmap::new(w, h, self.px.clone());
         }
@@ -97,6 +100,14 @@ fn spans(from: u32, to: u32) -> Vec<(usize, Vec<f32>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_empty() {
+        for (w, h) in [(0, 0), (1, 0), (0, 1)] {
+            let b = Bitmap::new(w, h, vec![].into());
+            assert_eq!(&*b.resized(3, 1).px, &[0; 3]);
+        }
+    }
 
     #[test]
     fn resizing_keeps_flat_colour_flat() {
