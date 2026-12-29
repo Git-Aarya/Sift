@@ -360,7 +360,7 @@ unsafe fn take(d: &IDataObject, one: &One, to: &Path, go: &mut dyn FnMut(u64) ->
 
 unsafe fn save_storage(s: &IStorage, to: &Path) -> Result<(), Error> {
     let mut made = std::ptr::null_mut();
-    StgCreateStorageEx(Wide::new(to.as_os_str()).ptr(), STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, STGFMT_DOCFILE, 0, None, None, &IStorage::IID, &mut made)?;
+    StgCreateStorageEx(Wide::new(to.as_os_str()).ptr(), STGM_FAILIFTHERE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, STGFMT_DOCFILE, 0, None, None, &IStorage::IID, &mut made)?;
     let file = IStorage::from_raw(made);
     let done = s.CopyTo(None, None, &file).and_then(|_| file.Commit(STGC_DEFAULT.0 as u32));
     drop(file);
@@ -638,6 +638,23 @@ mod tests {
             let _ = inner.Read(b.as_mut_ptr() as *mut _, 9, Some(&mut n));
             assert_eq!(&b[..n as usize], b"hello");
         }
+    }
+
+    #[test]
+    fn mail_name_taken_during_drop() {
+        let _ole = Ole::new();
+        let dir = folder("mail-name");
+        let d: IDataObject = Mail { waits: true, said: Default::default(), broken: false }.into();
+        let l = Loose::dropped(&d).unwrap();
+        let mail = dir.join("Hello.msg");
+        let r = l.save(&dir, &|| false, &mut |_, path| {
+            if path == Path::new("Hello.msg") {
+                File::create_new(&mail).unwrap().write_all(b"mine").unwrap();
+            }
+        });
+        assert_eq!(std::fs::metadata(&mail).unwrap().len(), 4);
+        assert!(r.failed.iter().any(|(p, _)| p == Path::new("Hello.msg")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
