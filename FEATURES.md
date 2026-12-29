@@ -74,6 +74,7 @@ Screen readers get names, roles and changes for everything on screen ★
 
 - Copy, move, rename, delete, drag and drop, new files and folders, all with undo and redo. The menu for new files has the types of your other programs as well
 - Files and folders straight from other programs, by dragging or pasting: mails and attachments from Outlook, files on a remote desktop, or folders out of a ZIP file open in another window ★
+- The other way round too: drag things out of a ZIP file, an account or a phone onto the desktop or into any program
 - "Move to…" and "Copy to…": a box with search, your last folders on top, and new folders made right there. They work from inside ZIP files, phones and accounts too
 - Copying shows speed and time left, and can be paused. When a file exists already, both are shown to compare: replace, skip or keep both
 - Default apps: choose what opens all photos, videos, music, documents and so on, and another program for single formats
