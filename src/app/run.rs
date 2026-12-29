@@ -917,9 +917,13 @@ impl App {
     }
 
     /// Enter in the filter box opens the highlighted item. With nothing left to open, or with
-    /// Ctrl, it looks for the same words in subfolders.
+    /// Ctrl, it looks for the same words in subfolders. A whole path leads to where it says.
     pub fn filter_enter(&mut self, k: Key) {
-        if k.ctrl || self.here().order.is_empty() {
+        let text = &self.here().filter.text;
+        if self.here().order.is_empty() && is_whole_path(text.trim()) {
+            self.path.field = Field::new(text.clone());
+            self.path_enter(k);
+        } else if k.ctrl || self.here().order.is_empty() {
             self.search_deeper();
         } else {
             self.focus = Focus::Files;
@@ -948,6 +952,13 @@ impl App {
             self.go(Place::Search { text, within });
         }
     }
+}
+
+/// Whether this says where something is from the drive on, which no name and no search does.
+fn is_whole_path(t: &str) -> bool {
+    let t = t.trim_start_matches('"');
+    let b = t.as_bytes();
+    b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/') || t.starts_with("\\\\") || t.starts_with("~\\") || t.starts_with('%') && t.contains("%\\")
 }
 
 /// Whether a folder can be what someone is still typing.
@@ -1044,6 +1055,34 @@ mod tests {
         }
         // What is about a folder takes everything of the user's there.
         assert_eq!(s.0.one_folder(), Known::Home.path());
+    }
+
+    #[test]
+    fn a_path_can_be_typed_into_the_search_box() {
+        let mut s = super::super::stage::Stage::new("path-in-search", &["Sub/four.txt", "one.txt"]);
+        let place = |s: &super::super::stage::Stage| s.0.here().place.clone();
+        let search = |s: &mut super::super::stage::Stage, text: &str| {
+            s.0.focus = Focus::Filter;
+            text.chars().for_each(|c| s.0.typed(c));
+            s.keys("Enter");
+        };
+        let (top, sub) = (s.1.clone(), s.1.join("Sub"));
+        search(&mut s, &sub.display().to_string());
+        s.settle();
+        assert_eq!((place(&s), &*s.0.here().filter.text), (Place::Folder(sub.clone()), ""));
+        // As Windows copies it, and leading to a file.
+        search(&mut s, &format!("\"{}\"", top.join("one.txt").display()));
+        s.settle();
+        assert_eq!((place(&s), s.0.here().chosen().len()), (Place::Folder(top.clone()), 1));
+        // Everything else is still looked for further down.
+        search(&mut s, "sub\\four");
+        assert_eq!(place(&s), Place::Search { text: "sub\\four".into(), within: Some(top) });
+        for t in ["C:/x", "\\\\nas\\photos", "~\\Desktop", "%TEMP%\\x"] {
+            assert!(is_whole_path(t), "{t}");
+        }
+        for t in ["C:", "c:x", "~$plan.docx", "100%", "sub\\four", "\\four", "size:>1", ""] {
+            assert!(!is_whole_path(t), "{t}");
+        }
     }
 
     #[test]
