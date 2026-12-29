@@ -1,34 +1,130 @@
+<div align="center">
+
+<img src="docs/pictures/icon.png" width="96" alt="">
+
 # Sift
 
-A file explorer for Windows that opens at once, stays out of the way and does more than the one that comes with Windows.
+**A light, quick file explorer for Windows.**<br>
+It opens at once, stays out of the way, and does more than the one that comes with Windows.
 
-![Sift with a folder and the preview of a picture](docs/pictures/folder.png)
+[![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0047ff?style=flat-square)](#get-it)
+[![Written in Rust](https://img.shields.io/badge/written%20in-Rust-0047ff?style=flat-square)](#how-it-is-built)
+[![No tracking](https://img.shields.io/badge/tracking-none-0047ff?style=flat-square)](#privacy)
+[![Licence: PolyForm Noncommercial](https://img.shields.io/badge/licence-PolyForm%20Noncommercial-0047ff?style=flat-square)](LICENSE.md)
 
-- **Light.** One program of about 10 MB. A window with a folder open takes 5 to 7 MB of memory and no processor time while it waits.
-- **Quick.** It opens in about 0.15 seconds and finds a name among 1.5 million files in a few hundredths of a second.
-- **Made for the keyboard.** Tap Alt and everything you can click gets a letter. Every shortcut can be changed.
-- **Yours.** 11 themes and an editor for more; put the toolbar, the sidebar, the columns and the start page in the order you like.
+[See it move](#see-it-move) · [What it does](#what-it-does) · [Keyboard](#made-for-the-keyboard) · [Looks](#make-it-yours) · [Get it](#get-it) · [Privacy](#privacy) · [Every feature](FEATURES.md)
+
+<img src="docs/pictures/window.png" alt="Sift with a folder open and the preview of a silver logo beside it">
+
+<table>
+<tr>
+<td align="center"><b>10 MB</b><br><sub>the whole program</sub></td>
+<td align="center"><b>5 to 7 MB</b><br><sub>of memory with a folder open</sub></td>
+<td align="center"><b>0.15 seconds</b><br><sub>until the window is there</sub></td>
+<td align="center"><b>1.5 million files</b><br><sub>searched by name in under 0.05 seconds</sub></td>
+</tr>
+</table>
+
+<sub>Measured on one laptop with Windows 11.</sub>
+
+</div>
+
+## See it move
+
+<div align="center">
+<img src="docs/pictures/demo.png" alt="A short tour: previews, Quick Look, the search box, themes, two folders side by side, an open archive, new names for many files, the map of used space, and the letters for the keyboard">
+</div>
 
 ## What it does
 
-- Tabs, two folders side by side, or folders in columns. Quick Look with Space, and a preview for almost anything
-- One box for everything (Ctrl+K): files, folders, programs, commands, settings, and what is in your accounts. It also looks inside files
-- Google Drive, OneDrive, GitHub, and the attachments in Gmail and Outlook, right in the sidebar, with as many accounts of each as you like
-- Archives open like folders, and so do phones and cameras on a cable. The right-click menu makes and unpacks archives
-- Converts pictures, documents, tables, sound and video into each other
-- Renames many files at once, finds duplicates, compares files and folders, tidies up, shows what takes up space, and sends files to a phone
-- Undo for nearly everything
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/pictures/find.png" alt="The search box with a setting, two commands and a file">
+<h3>One box for everything</h3>
+<kbd>Ctrl</kbd> <kbd>K</kbd> finds files, folders, programs, commands and settings, and what is in your accounts. It looks inside documents too, and takes filters such as <code>kind:image</code> or <code>date:week</code>.
+</td>
+<td width="50%" valign="top">
+<img src="docs/pictures/look.png" alt="A large preview of a picture above the window">
+<h3>Look without opening</h3>
+<kbd>Space</kbd> shows pictures, PDFs, Word and Excel files, code, tables, archives and fonts in large, and plays sound. The arrow keys go on to the next file.
+</td>
+</tr>
+<tr>
+<td valign="top">
+<img src="docs/pictures/split.png" alt="Two folders side by side in an orange theme">
+<h3>Two folders at once</h3>
+<kbd>F6</kbd> splits the window, <kbd>F7</kbd> copies to the other side and <kbd>F8</kbd> moves. There are tabs and columns as well, and workspaces that bring a set of tabs back.
+</td>
+<td valign="top">
+<img src="docs/pictures/archive.png" alt="A ZIP file, open like a folder">
+<h3>Archives are folders</h3>
+Open a ZIP, 7z, RAR or TAR like any folder, look at the files in it and take out what you need. Packing and unpacking are in the right-click menu.
+</td>
+</tr>
+<tr>
+<td valign="top">
+<img src="docs/pictures/convert.png" alt="The choice of types to turn a picture into">
+<h3>Turn a file into another type</h3>
+Pictures, PDFs, Word and Excel files, slides, sound and video. Sift offers what works on your PC, for one file or a hundred.
+</td>
+<td valign="top">
+<img src="docs/pictures/rename.png" alt="New names for six pictures, next to the old ones">
+<h3>New names for many files</h3>
+Numbers, dates, find and replace. You see every new name before anything changes, and one undo brings all the old ones back.
+</td>
+</tr>
+<tr>
+<td valign="top">
+<img src="docs/pictures/space.png" alt="A map of the largest files in a folder">
+<h3>See what takes up space</h3>
+A map of any folder or drive, with the largest files next to it, and a search for duplicates that compares what is really in them.
+</td>
+<td valign="top">
+<img src="docs/pictures/photos.png" alt="Six pictures as a grid in a light theme">
+<h3>Every folder its own view</h3>
+Details, tiles, a grid or columns, and Sift remembers which. Folders full of pictures turn into a grid by themselves.
+</td>
+</tr>
+</table>
 
-[FEATURES.md](FEATURES.md) has the whole list, with the shortcuts and what hasn't been tried for real yet.
+**And there is more:**
 
-| | |
+- **Your accounts in the sidebar.** Google Drive, OneDrive and GitHub open like folders. Gmail and Outlook show their attachments as a list of files, and nothing is saved unless you download it. Connect as many accounts as you like
+- **Phones.** Phones and cameras on a cable open like folders. Quick Share sends files over Wi-Fi with a QR code
+- **Order.** Colour tags, notes and to-dos on folders, smart folders that fill themselves, and rules that tidy up your downloads
+- **Tools.** Compare files and folders, checksums, your own scripts, a terminal in every folder, and "What's using this?" for files that can't be deleted
+- **Undo** for nearly everything
+
+The [list of every feature](FEATURES.md) also says what hasn't been tried for real yet.
+
+## Made for the keyboard
+
+Tap <kbd>Alt</kbd>, and everything you can click gets a letter. Type it, and it is clicked.
+
+<img src="docs/pictures/letters.png" alt="The window with a small letter on every button, folder and file">
+
+| Keys | What they do |
 |---|---|
-| ![Photos in a light theme](docs/pictures/photos.png) | ![Two folders side by side](docs/pictures/split.png) |
-| ![What takes up space](docs/pictures/space.png) | ![New names for many files](docs/pictures/rename.png) |
+| <kbd>Ctrl</kbd> <kbd>K</kbd> | Find anything |
+| <kbd>Space</kbd> | Look into a file |
+| <kbd>Ctrl</kbd> <kbd>L</kbd> | Type an address |
+| <kbd>Ctrl</kbd> <kbd>M</kbd> | Move to a folder you pick |
+| <kbd>F6</kbd>, <kbd>F7</kbd>, <kbd>F8</kbd> | Split the window, copy across, move across |
+| <kbd>F2</kbd>, <kbd>Shift</kbd> <kbd>F2</kbd> | Rename one, rename many |
+| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>E</kbd> | Convert to another type |
+| <kbd>Ctrl</kbd> <kbd>Z</kbd>, <kbd>Ctrl</kbd> <kbd>Y</kbd> | Undo, redo |
+| <kbd>F1</kbd> | All shortcuts. Every one of them can be changed |
 
-## Getting it
+## Make it yours
 
-Sift needs Windows 10 or 11, and has to be built from the source for now. With [Rust](https://rustup.rs) and the C++ build tools of Visual Studio installed:
+<img src="docs/pictures/themes.png" alt="One window, cut into slices that show all 11 themes">
+
+One window in all 11 themes, and there is an editor for your own colours. Put the toolbar, the sidebar, the columns and the start page in the order you like, hide what you don't need, and choose the font, the spacing and how round the corners are.
+
+## Get it
+
+There is no download yet. Building it takes a few minutes, with [Rust](https://rustup.rs) and the C++ build tools of Visual Studio installed:
 
 ```
 git clone https://github.com/Git-Aarya/Sift.git
@@ -37,9 +133,9 @@ cargo build --release
 target\release\sift.exe
 ```
 
-It runs from anywhere, without installing. **Settings > Windows** installs it for your account and lets you choose what it takes over from Explorer: Win+E, folders that other programs open, an entry in the right-click menu. Every switch works both ways, and uninstalling is on the same page. None of it needs administrator rights.
+It runs from anywhere, without installing. **Settings > Windows** installs it for your account and lets you choose what it takes over from Explorer: Win+E, folders that other programs open, an entry in the right-click menu. Every switch works both ways, uninstalling is on the same page, and none of it needs administrator rights.
 
-To try it without touching the settings you have, start it with `SIFT_HOME` set to any empty folder.
+To try it without touching the settings you have, start it with `SIFT_HOME` set to the full path of any empty folder.
 
 ### Accounts
 
@@ -56,6 +152,9 @@ Google, Microsoft and GitHub only let programs sign people in that are registere
 
 Rust and plain Windows calls. Sift draws everything itself, on the processor, so there is no browser engine, no graphics driver and no toolkit in the program. Whatever is slow or could crash, such as copying, converting and previews, runs in a second process that ends when it is done.
 
+<details>
+<summary><b>What is in which folder</b></summary>
+
 | Folder | What is in it |
 |---|---|
 | `src` | The window, the pages and everything you see |
@@ -71,7 +170,13 @@ Rust and plain Windows calls. Sift draws everything itself, on the processor, so
 | `crates/access` | What screen readers get to know |
 | `crates/longpath` | Paths past 260 characters, whatever Windows is set to, and getting rid of temporary files |
 
+</details>
+
 `cargo test --workspace` runs all tests. They only touch files in the temporary folder.
+
+## Help to make it better
+
+Found something that doesn't work, or missing something? [Open an issue](https://github.com/Git-Aarya/Sift/issues/new/choose). [CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and change Sift.
 
 ## Licence
 
