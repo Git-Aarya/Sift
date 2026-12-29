@@ -1,10 +1,13 @@
-//! Paths past 260 characters, whatever Windows is set to.
+//! Paths past 260 characters, whatever Windows is set to, and getting rid of temporary files.
 //!
 //! Rust's own file functions see to them by themselves. Windows' functions want them in a certain
 //! form, and some programs behind those don't like that form for any other path.
 
+use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, Prefix};
+use std::thread;
+use std::time::Duration;
 
 use windows::core::{Result, HSTRING};
 use windows::Win32::Storage::FileSystem::MoveFileW;
@@ -38,10 +41,26 @@ pub fn move_new(from: &Path, to: &Path) -> Result<()> {
     unsafe { MoveFileW(&long(from), &long(to)) }
 }
 
+/// Removes a file or folder that was only needed for a moment. Virus scanners look at everything
+/// new and don't let go of it right away, so this can take a few tries. Not for the window's thread.
+pub fn clear(p: &Path) {
+    for wait in [0, 5, 20, 50, 100, 200, 400, 800] {
+        thread::sleep(Duration::from_millis(wait));
+        let done = match fs::symlink_metadata(p) {
+            Ok(m) if m.is_dir() => fs::remove_dir_all(p),
+            Ok(_) => fs::remove_file(p),
+            Err(_) => return,
+        };
+        if done.is_ok() {
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::os::windows::fs::OpenOptionsExt;
 
     #[test]
     fn every_kind_of_path() {
@@ -54,6 +73,26 @@ mod tests {
         assert_eq!(f(r"\\nas\share\x"), r"\\?\UNC\nas\share\x");
         assert_eq!(f(r"\\?\C:\a"), r"\\?\C:\a");
         assert!(f("a").starts_with(r"\\?\") && f("a").ends_with(r"\a"));
+    }
+
+    #[test]
+    fn something_else_holds_on_to_it() {
+        let dir = std::env::temp_dir().join(format!("longpath-clear-{}", std::process::id()));
+        fs::create_dir_all(dir.join("in")).unwrap();
+        fs::write(dir.join("in").join("a"), "new").unwrap();
+        // The way a virus scanner does it: nobody may remove the file while it reads.
+        let hold = fs::File::options().read(true).share_mode(3).open(dir.join("in").join("a")).unwrap();
+        assert!(fs::remove_dir_all(&dir).is_err());
+        let other = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            drop(hold)
+        });
+        clear(&dir);
+        assert!(!dir.exists());
+        other.join().unwrap();
+        fs::write(&dir, "a file").unwrap();
+        clear(&dir);
+        assert!(!dir.exists());
     }
 
     #[test]
