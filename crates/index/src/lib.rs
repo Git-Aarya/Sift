@@ -1052,7 +1052,7 @@ impl Builder {
     }
     fn save(
         mut self,
-        p: &Path,
+        file: File,
         serial: u64,
         j: Option<&Journal>,
         skip: u64,
@@ -1071,7 +1071,7 @@ impl Builder {
             self.sizes[parent] = self.sizes[parent].saturating_add(self.sizes[i]);
             self.counts[parent] = self.counts[parent].saturating_add(self.counts[i])
         }
-        let mut w = BufWriter::new(File::create_new(p)?);
+        let mut w = BufWriter::new(file);
         w.write_all(MAGIC)?;
         for n in [
             self.parents.len() as u64,
@@ -1267,6 +1267,19 @@ fn fallback(dir: &Path, c: &AtomicBool) -> io::Result<Vec<Row>> {
     Ok(result)
 }
 
+fn same_name(a: &[u8], b: &[u8]) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return false;
+    }
+    match (std::str::from_utf8(a), std::str::from_utf8(b)) {
+        (Ok(a), Ok(b)) => a.to_lowercase() == b.to_lowercase(),
+        _ => false,
+    }
+}
+
 struct Policy {
     skip: Vec<PathBuf>,
     profile: Option<PathBuf>,
@@ -1300,9 +1313,9 @@ impl Policy {
         }
         self.skip.iter().any(|p| {
             p.file_name()
-                .is_some_and(|s| s.eq_ignore_ascii_case(&row.name))
+                .is_some_and(|s| same_name(s.as_encoded_bytes(), name))
                 && p.parent()
-                    .is_some_and(|v| v.as_os_str().eq_ignore_ascii_case(parent.as_os_str()))
+                    .is_some_and(|v| same_name(v.as_os_str().as_encoded_bytes(), parent.as_os_str().as_encoded_bytes()))
         })
     }
 }
@@ -1579,8 +1592,8 @@ fn install(tmp: &Path, path: &Path) -> io::Result<()> {
 }
 
 fn write_delta(path: &Path, tmp: &Path, data: &[u8], c: &AtomicBool) -> io::Result<()> {
+    let mut f = File::create_new(tmp)?;
     let save = || {
-        let mut f = File::create_new(tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
@@ -1680,7 +1693,7 @@ pub fn update(o: &Options, c: &AtomicBool, progress: &mut dyn FnMut(Stats)) -> i
             return Err(cancelled());
         }
         let result = b
-            .save(&tmp, serial, journal.as_ref(), skip, c)
+            .save(File::create_new(&tmp)?, serial, journal.as_ref(), skip, c)
             .and_then(|_| {
                 if c.load(Ordering::Relaxed) {
                     Err(cancelled())
@@ -1760,7 +1773,7 @@ impl Index {
             for part in root.components() {
                 if !pieces
                     .next()
-                    .is_some_and(|v| v.as_os_str().eq_ignore_ascii_case(part.as_os_str()))
+                    .is_some_and(|v| same_name(v.as_os_str().as_encoded_bytes(), part.as_os_str().as_encoded_bytes()))
                 {
                     continue 'drive;
                 }
@@ -1768,10 +1781,9 @@ impl Index {
             let mut at = 0;
             for component in pieces {
                 let name = component.as_os_str().as_encoded_bytes();
-                let Some(child) = d
-                    .child_rows(at)
-                    .into_iter()
-                    .find(|&i| d.name(i).eq_ignore_ascii_case(name))
+                let children = d.child_rows(at);
+                let Some(child) = children.iter().copied().find(|&i| d.name(i) == name)
+                    .or_else(|| children.into_iter().find(|&i| same_name(d.name(i), name)))
                 else {
                     continue 'drive;
                 };
@@ -1846,7 +1858,7 @@ impl Index {
                 continue;
             }
             if v.attrs & ONLINE != 0 {
-                out.online += v.size;
+                out.online = out.online.saturating_add(v.size);
                 continue;
             }
             let name = d.name(i);
@@ -1856,7 +1868,7 @@ impl Index {
                 &mut out.kinds[k],
                 &mut sums[part[i - from] as usize - 1][k],
             ] {
-                sum.size += v.size;
+                sum.size = sum.size.saturating_add(v.size);
                 sum.files += 1;
             }
             let key = std::cmp::Reverse((v.size, i));
@@ -1871,7 +1883,7 @@ impl Index {
             // The first of equal ones, so nothing at all doesn't count as the very last kind.
             let main = (0..KINDS).rev().max_by_key(|&k| kinds[k].size).unwrap_or(0);
             let sum = kinds.iter().fold(Sum::default(), |a, b| Sum {
-                size: a.size + b.size,
+                size: a.size.saturating_add(b.size),
                 files: a.files + b.files,
             });
             (sum, main as u8)
@@ -1950,7 +1962,10 @@ impl Index {
                             if !q.path.is_empty() || q.within.is_some() {
                                 let path = d.path(d.parent(i));
                                 if let Some(dir) = &q.within {
-                                    if !path.starts_with(dir) {
+                                    let mut pieces = path.components();
+                                    if !dir.components().all(|part| pieces.next().is_some_and(|p| {
+                                        same_name(p.as_os_str().as_encoded_bytes(), part.as_os_str().as_encoded_bytes())
+                                    })) {
                                         return;
                                     }
                                 }
@@ -2107,8 +2122,9 @@ fn rank(values: Values, q: &Query, name: &[u8], dot: Option<usize>, today: i64) 
         31..=180 => 60,
         _ => 0,
     };
-    score - (name.len().min(256) as i32) * 10 + i32::from(values.attrs & 16 != 0) * 20 + fresh
-        - i32::from(buried) * 35000 * q.words.len().max(1) as i32
+    let score = score - (name.len().min(256) as i32) * 10 + i32::from(values.attrs & 16 != 0) * 20 + fresh;
+    let words = i32::try_from(q.words.len().max(1)).unwrap_or(i32::MAX);
+    score.saturating_sub((i32::from(buried) * 35000).saturating_mul(words))
 }
 // Fold ASCII case in parallel. NUL separators and the full comparison in
 // Query::matches reject candidates spanning names or differing in punctuation.
@@ -2180,6 +2196,63 @@ fn scan(bytes: &[u8], needle: &[u8], cancel: &AtomicBool, mut hit: impl FnMut(us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temp_name_taken() {
+        let t = Temp::new();
+        let root = t.0.join("input");
+        fs::create_dir(&root).unwrap();
+        let o = Options { dir: t.0.join("cache"), drives: vec![root.clone()], skip: vec![] };
+        fs::create_dir(&o.dir).unwrap();
+        let dest = o.dir.join(filename(&root));
+        let tmp = dest.with_extension(format!("{}.tmp", std::process::id()));
+        fs::write(&tmp, "another writer").unwrap();
+        assert!(update(&o, &RUN, &mut |_| {}).is_err());
+        assert_eq!(fs::read(&tmp).unwrap(), b"another writer");
+        assert!(write_delta(&dest, &tmp, b"delta", &RUN).is_err());
+        assert_eq!(fs::read(&tmp).unwrap(), b"another writer");
+    }
+
+    #[test]
+    fn accented_paths() {
+        let t = Temp::new();
+        let root = t.0.join("input");
+        fs::create_dir_all(root.join("Études")).unwrap();
+        fs::write(root.join("Études/NOTE.txt"), []).unwrap();
+        let o = Options { dir: t.0.join("cache"), drives: vec![root.clone()], skip: vec![] };
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        let index = Index::open(&o.dir);
+        assert!(index.find(&root.join("études/note.txt")).is_some());
+        let mut query = q("note");
+        query.within = Some(root.join("études"));
+        assert_eq!(index.search(&query, 1, &RUN).total, 1);
+        let o = Options { skip: vec![root.join("études")], ..o };
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        assert!(Index::open(&o.dir).is_empty());
+    }
+
+    #[test]
+    fn long_hidden_query() {
+        let values = Values { size: 1, modified: 0, attrs: 0, count: 1, hint: 128 };
+        assert!(rank(values, &q(&"x ".repeat(62_000)), b"box", None, 0) < 0);
+    }
+
+    #[test]
+    fn damaged_size_totals() {
+        let t = Temp::new();
+        let root = t.0.join("input");
+        fs::create_dir(&root).unwrap();
+        for file in ["a", "b"] { fs::write(root.join(file), [1]).unwrap(); }
+        let o = Options { dir: t.0.join("cache"), drives: vec![root.clone()], skip: vec![] };
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        let file = o.dir.join(filename(&root));
+        let mut bytes = fs::read(&file).unwrap();
+        bytes[HEADER + 8..HEADER + 16].fill(255);
+        fs::write(&file, bytes).unwrap();
+        let i = Index::open(&o.dir);
+        let got = i.contents(i.find(&root).unwrap(), &[], 0, |_| 0, &RUN);
+        assert_eq!(got.rest.0.size, u64::MAX);
+    }
 
     #[test]
     fn damaged_drive_is_rebuilt() {

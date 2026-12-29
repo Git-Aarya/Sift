@@ -113,9 +113,9 @@ fn sizes(s: &str) -> Option<(u64, u64)> {
             if let Some((a, b)) = s.split_once("..") {
                 (size(a)?, size(b)?)
             } else if let Some(v) = s.strip_prefix('>') {
-                (size(v)?.saturating_add(1), u64::MAX)
+                size(v)?.checked_add(1).map_or((1, 0), |n| (n, u64::MAX))
             } else if let Some(v) = s.strip_prefix('<') {
-                (0, size(v)?.saturating_sub(1))
+                size(v)?.checked_sub(1).map_or((1, 0), |n| (0, n))
             } else {
                 let v = size(s)?;
                 (v, v)
@@ -436,7 +436,7 @@ impl Query {
                     && self
                         .exts
                         .iter()
-                        .any(|v| ext.eq_ignore_ascii_case(v.as_bytes())))
+                        .any(|v| super::same_name(ext, v.as_bytes())))
             && (self.kinds.is_empty()
                 || self.kinds.contains(&if dir {
                     0
@@ -489,6 +489,17 @@ mod tests {
             |_| 1,
         )
     }
+    #[test]
+    fn exclusive_limits() {
+        assert!(!q("size:<0").matches(b"a", b"", 0, 0, 0));
+        assert!(!q("size:>18446744073709551615").matches(b"a", b"", u64::MAX, 0, 0));
+    }
+
+    #[test]
+    fn accented_extension() {
+        assert!(q("*.été").matches("a.ÉTÉ".as_bytes(), "ÉTÉ".as_bytes(), 2, 0, 0));
+    }
+
     #[test]
     fn filters() {
         for (s, want) in [
