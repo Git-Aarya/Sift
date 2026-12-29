@@ -38,7 +38,7 @@ pub struct Entry {
     /// Which of [`Listing::dirs`] this is in.
     pub dir: u32,
     name_at: u32,
-    name_len: u16,
+    name_len: u32,
     ext_len: u8,
     pub kind: Kind,
     /// A symbolic link or junction, as opposed to a cloud placeholder.
@@ -124,7 +124,7 @@ impl Listing {
         let dir = m.attrs & DIRECTORY != 0;
         let ext = if dir { &[][..] } else { extension(name) };
         let kind = if dir { Kind::Folder } else { kind::of(ext) };
-        let (ext_len, name_len) = (ext.len() as u8, name.len().min(u16::MAX as usize) as u16);
+        let (ext_len, name_len) = (ext.len() as u8, name.len() as u32);
         self.entries.push(Entry { size: if dir && m.size == 0 { UNKNOWN } else { m.size }, modified: m.modified, created: m.created, attrs, dir: m.dir, name_at: at as u32, name_len, ext_len, kind, link: m.link });
     }
 
@@ -135,7 +135,7 @@ impl Listing {
         let dir = self.entries[i].is_dir();
         let ext = if dir { &[][..] } else { extension(name.as_bytes()) };
         let e = &mut self.entries[i];
-        (e.name_at, e.name_len, e.ext_len) = (at as u32, name.len().min(u16::MAX as usize) as u16, ext.len() as u8);
+        (e.name_at, e.name_len, e.ext_len) = (at as u32, name.len() as u32, ext.len() as u8);
         if !dir {
             e.kind = kind::of(ext);
         }
@@ -381,6 +381,17 @@ mod tests {
         assert_eq!((&*l.name(i), l.entries[i].kind, l.ext(i)), ("other.txt", Kind::Text, &b"txt"[..]));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(read(&dir, &mut |_| true).err(), Some(Trouble::NotFound));
+    }
+
+    #[test]
+    fn long_attachment_name() {
+        let name = "a".repeat(65534) + "\u{754c}.txt";
+        let mut l = Listing::default();
+        l.push(&name, Meta::default());
+        assert!(std::str::from_utf8(l.name_bytes(0)).is_ok());
+        assert_eq!(l.ext(0), b"txt");
+        l.rename(0, &(name + ".png"));
+        assert_eq!(l.ext(0), b"png");
     }
 
     #[test]
