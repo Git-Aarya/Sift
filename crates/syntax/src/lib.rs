@@ -226,16 +226,20 @@ fn code(l: &Lang, state: &mut State, s: &mut Scan, end: usize) {
                 let (open, close) = l.block[(which as usize).min(l.block.len() - 1)];
                 let mut i = s.at;
                 loop {
-                    let Some(e) = s.find(i, close).filter(|e| e + close.len() <= end) else { return s.put(end, Token::Comment) };
                     // Rust and Swift allow comments inside comments.
-                    if matches!(l.name, "Rust" | "Swift") {
-                        if let Some(o) = s.find(i, open).filter(|o| *o < e) {
+                    let e = if matches!(l.name, "Rust" | "Swift") {
+                        let Some(at) = s.b[i..end].windows(2).position(|w| w == b"/*" || w == b"*/") else { return s.put(end, Token::Comment) };
+                        if s.b[i + at] == b'/' {
                             depth += 1;
                             state.0 = COMMENT | which << 8 | depth << 16;
-                            i = o + open.len();
+                            i += at + open.len();
                             continue;
                         }
-                    }
+                        i + at
+                    } else {
+                        let Some(e) = s.find(i, close).filter(|e| e + close.len() <= end) else { return s.put(end, Token::Comment) };
+                        e
+                    };
                     i = e + close.len();
                     if depth == 0 {
                         break;
@@ -633,6 +637,15 @@ mod tests {
     }
     fn is(v: &[(String, Token)], text: &str, k: Token) {
         assert!(v.iter().any(|a| a.0 == text && a.1 == k), "{text} should be {k:?} in {v:?}");
+    }
+
+    #[test]
+    fn nested_comment_across_lines() {
+        for ext in ["rs", "swift"] {
+            let v = show(ext, "/* outer /* inner\n*/ still inside */\nlet x = 1");
+            is(&v, "*/ still inside */", Token::Comment);
+            is(&v, "let", Token::Keyword);
+        }
     }
 
     #[test]
