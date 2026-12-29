@@ -5,6 +5,7 @@ pub mod drag;
 pub mod drives;
 pub mod errors;
 pub mod fmt;
+pub mod fresh;
 pub mod kind;
 pub mod list;
 pub mod lnk;
