@@ -118,14 +118,18 @@ impl App {
         // Without a window, only where a test has given it a folder of its own.
         let allowed = !self.headless || std::env::var_os("SIFT_HOME").is_some();
         let own = &self.cfg.index_drives;
-        let drives: Vec<PathBuf> = if own.is_empty() { self.world.drives.iter().filter(|d| d.kind == DriveKind::Fixed).map(|d| d.root.clone()).collect() } else { own.iter().map(PathBuf::from).collect() };
+        // One that isn't connected would only be in the way of the others.
+        let drives: Vec<PathBuf> = self.world.drives.iter().map(|d| (d, &d.root)).filter(|(d, r)| if own.is_empty() { d.kind == DriveKind::Fixed } else { own.iter().any(|o| **r == Path::new(o)) }).map(|(_, r)| r.clone()).collect();
         if !allowed {
             return self.index_done(Some("Nothing is listed in here.".into()));
         }
-        if drives.is_empty() {
+        if self.world.drives.is_empty() {
             // It takes a moment to find out which ones there are.
             self.index.next = Some(self.ui.now + 1.0);
             return;
+        }
+        if drives.is_empty() {
+            return self.index_done(None);
         }
         self.index.busy = true;
         self.index.seen = 0;
