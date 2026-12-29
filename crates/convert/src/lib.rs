@@ -200,13 +200,8 @@ impl Temp {
 }
 impl Drop for Temp {
     fn drop(&mut self) {
-        // A program that was just stopped can hold on to its files for a moment.
-        for _ in 0..20 {
-            if fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        // A program that was just stopped can hold on to its files for a moment, too.
+        longpath::clear(&self.0);
     }
 }
 
@@ -343,9 +338,7 @@ pub fn convert(source: &Path, ext: &str, dest_dir: &Path, options: &Options, too
         match publish(&p.path, dest_dir, &name, &to) {
             Ok(at) => made.push(at),
             Err(e) => {
-                made.iter().for_each(|p| {
-                    let _ = fs::remove_file(p);
-                });
+                made.iter().for_each(|p| longpath::clear(p));
                 return Err(e);
             }
         }
@@ -517,9 +510,7 @@ pub fn split(source: &Path, dest_dir: &Path, parts: &Parts, c: &Control) -> Resu
         match publish(&out, dest_dir, &format!("{stem} - {}", page_names(pages, digits)), "pdf") {
             Ok(at) => made.push(at),
             Err(e) => {
-                for p in made {
-                    let _ = fs::remove_file(p);
-                }
+                made.iter().for_each(|p| longpath::clear(p));
                 return Err(e);
             }
         }
