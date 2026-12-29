@@ -16,7 +16,7 @@ These numbers come from one laptop with Windows 11.
 
 - Tabs: open, close, reopen, duplicate, drag into another order, and a list of them when there are many
 - Two folders side by side in one tab, or each folder in a column beside the last one, as in the Finder
-- An address bar you can click or type in, with suggestions. It also takes network addresses, paths into archives and GitHub links
+- An address bar you can click or type in, with suggestions. It also takes network addresses, paths into archives and GitHub links. A full path works in the search box too
 - Back, forward and up, returning to where you had scrolled
 - A sidebar with pinned folders, drives, accounts, tags, smart folders, Linux (WSL) folders and network computers. Drag or Alt+arrow to put your own entries in order, F2 to rename them
 - Phones and cameras on a cable, next to the drives: photos as a grid with the newest first, to look at, copy, rename and delete ★
