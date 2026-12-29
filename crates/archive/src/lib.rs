@@ -601,12 +601,20 @@ fn gather(archive: &Path, only: &[String], near: &Path, conflict: Conflict, pass
     ctl.check()?;
     Ok((stage, tree, cat.links))
 }
+/// Something that was moved to its place.
+struct Moved {
+    from: PathBuf,
+    to: PathBuf,
+    /// Where the file waits that was there before.
+    old: Option<PathBuf>,
+}
 /// Moves something to its place. Folders that are there already get what is in this one.
-fn place(from: &Path, to: &Path, conflict: Conflict, ctl: &Control, paths: &mut Vec<PathBuf>) -> Result<()> {
+fn place(from: &Path, to: &Path, conflict: Conflict, spare: &Path, done: &mut Vec<Moved>) -> Result<()> {
+    let moved = |to: &Path, old| Moved { from: from.into(), to: to.into(), old };
     let there = match fs::symlink_metadata(to) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             move_new(from, to)?;
-            paths.push(to.into());
+            done.push(moved(to, None));
             return Ok(());
         }
         Err(e) => return Err(e.into()),
@@ -616,9 +624,8 @@ fn place(from: &Path, to: &Path, conflict: Conflict, ctl: &Control, paths: &mut 
     // Only the destination itself was chosen. A junction below it can lead anywhere.
     if is_dir && there.is_dir() && !there.file_type().is_symlink() {
         for e in fs::read_dir(from)? {
-            ctl.check()?;
             let e = e?;
-            place(&e.path(), &to.join(e.file_name()), conflict, ctl, paths)?;
+            place(&e.path(), &to.join(e.file_name()), conflict, spare, done)?;
         }
         // Undo must leave the old folder and its other files alone.
         return Ok(());
@@ -626,16 +633,42 @@ fn place(from: &Path, to: &Path, conflict: Conflict, ctl: &Control, paths: &mut 
     match conflict {
         Conflict::Skip => {}
         Conflict::Replace if !is_dir && !there.is_dir() => {
+            let old = spare.join(format!("old-{}", done.len()));
+            fs::rename(to, &old)?;
+            // Noted first, so the old file comes back if the new one can't take its place.
+            done.push(moved(to, Some(old)));
             fs::rename(from, to)?;
-            paths.push(to.into())
         }
         _ => {
             let to = unique(to, is_dir);
             move_new(from, &to)?;
-            paths.push(to)
+            done.push(moved(&to, None))
         }
     }
     Ok(())
+}
+/// Moves what was unpacked to its place. All of it gets there, or everything is as before. A cancel
+/// only counts before this begins, so it never stops half way.
+fn settle(stage: Stage, tree: &Path, dest: &Path, conflict: Conflict, ctl: &Control) -> Result<Vec<PathBuf>> {
+    let mut tops = fs::read_dir(tree)?.map(|e| e.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>()?;
+    tops.sort();
+    ctl.check()?;
+    let mut done = vec![];
+    let all = tops.iter().try_for_each(|name| place(&tree.join(name), &dest.join(name), conflict, &stage.0, &mut done));
+    let Err(error) = all else { return Ok(done.into_iter().map(|m| m.to).collect()) };
+    let mut stuck = false;
+    for m in done.iter().rev() {
+        let _ = move_new(&m.to, &m.from);
+        if let Some(old) = &m.old {
+            stuck |= fs::rename(old, &m.to).is_err();
+        }
+    }
+    if stuck {
+        // The old file is in there, so it has to stay.
+        let stage = std::mem::ManuallyDrop::new(stage);
+        return Err(Error::Io(format!("An older file couldn\u{2019}t be put back. It is in the folder \u{201c}{}\u{201d} now.", stage.0.display())));
+    }
+    Err(error)
 }
 /// What came out of an archive.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -655,15 +688,9 @@ pub fn extract(
     ctl: &Control,
 ) -> Result<Unpacked> {
     let near = dest.ancestors().find(|p| p.is_dir()).unwrap_or(Path::new("."));
-    let (_stage, tree, links) = gather(archive, only, near, conflict, password, ctl)?;
+    let (stage, tree, links) = gather(archive, only, near, conflict, password, ctl)?;
     fs::create_dir_all(dest)?;
-    let mut tops = fs::read_dir(&tree)?.map(|e| e.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>()?;
-    tops.sort();
-    let mut paths = vec![];
-    for name in tops {
-        ctl.check()?;
-        place(&tree.join(&name), &dest.join(&name), conflict, ctl, &mut paths)?;
-    }
+    let paths = settle(stage, &tree, dest, conflict, ctl)?;
     Ok(Unpacked { paths, links })
 }
 /// What an archive is called without the ending that says so, for a folder with what is in it.
@@ -841,7 +868,8 @@ pub fn change_zip(archive: &Path, change: &Change, ctl: &Control) -> Result<()> 
     replaced(archive, ctl, |new| match change {
         Change::Remove(gone) => zip::change(archive, new, &|p| gone.iter().all(|g| below(p, g).is_none()).then(|| p.to_owned()), ctl),
         Change::Rename(names) => {
-            let name = |p: &str| names.iter().find_map(|(a, b)| below(p, a).map(|rest| format!("{b}{rest}")));
+            // The longest one that fits, as something in a renamed folder can have a new name too.
+            let name = |p: &str| names.iter().filter_map(|(a, b)| Some((a, b, below(p, a)?))).max_by_key(|n| n.0.len()).map(|(_, b, rest)| format!("{b}{rest}"));
             zip::change(archive, new, &|p| Some(name(p).unwrap_or_else(|| p.to_owned())), ctl)
         }
         Change::NewFolder(path) => {

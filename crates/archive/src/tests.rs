@@ -94,6 +94,25 @@ fn zip_case_collision() {
     assert!(got.is_err() && fs::read(&zip).unwrap() == before);
 }
 #[test]
+fn a_failed_move_puts_everything_back() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = temp();
+    let (zip, out) = (d.0.join("x.zip"), d.0.join("out"));
+    fs::create_dir_all(out.join("folder")).unwrap();
+    for name in ["folder/a", "held"] {
+        fs::write(out.join(name), "mine").unwrap();
+    }
+    fs::write(&zip, by_hand(&[odd("folder/a", b"new"), odd("folder/b", b"new"), odd("held", b"new")])).unwrap();
+    // Others may read it, but not move or replace it.
+    let held = File::options().read(true).share_mode(1).open(out.join("held")).unwrap();
+    assert!(extract(&zip, &[], &out, Conflict::Replace, None, &CTL).is_err());
+    drop(held);
+    assert_eq!(fs::read(out.join("folder/a")).unwrap(), b"mine");
+    assert_eq!(fs::read(out.join("held")).unwrap(), b"mine");
+    assert!(!out.join("folder/b").exists());
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 2, "no stage is left");
+}
+#[test]
 fn merged_folder_reports_only_new_files() {
     let d = temp();
     let (zip, out) = (d.0.join("x.zip"), d.0.join("out"));
