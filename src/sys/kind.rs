@@ -118,13 +118,13 @@ pub fn of(ext: &[u8]) -> Kind {
     low.make_ascii_lowercase();
     match &*low {
         b"jpg" | b"jpeg" | b"jpe" | b"jfif" | b"png" | b"gif" | b"bmp" | b"webp" | b"tif" | b"tiff" | b"heic" | b"heif" | b"avif" | b"ico" | b"svg" | b"psd" | b"psb" | b"ai" | b"eps" | b"raw" | b"dng" | b"cr2" | b"cr3" | b"nef" | b"arw" | b"orf" | b"rw2" | b"raf" | b"jxl" | b"jxr" | b"wdp" | b"dds" | b"tga" | b"exr" | b"hdr" | b"xcf" | b"kra" | b"cur" | b"icns" | b"emf" | b"wmf" | b"fig" | b"sketch" | b"xd" | b"indd" | b"qoi" => Kind::Image,
-        b"mp4" | b"mkv" | b"mov" | b"avi" | b"webm" | b"wmv" | b"m4v" | b"flv" | b"mpg" | b"mpeg" | b"3gp" | b"mts" | b"m2ts" | b"vob" | b"ogv" | b"prproj" | b"aep" | b"srt" | b"vtt" | b"ass" => Kind::Video,
+        b"mp4" | b"mkv" | b"mov" | b"avi" | b"webm" | b"wmv" | b"m4v" | b"flv" | b"mpg" | b"mpeg" | b"3gp" | b"mts" | b"m2ts" | b"vob" | b"ogv" | b"prproj" | b"aep" => Kind::Video,
         b"mp3" | b"wav" | b"flac" | b"m4a" | b"aac" | b"ogg" | b"opus" | b"wma" | b"aif" | b"aiff" | b"alac" | b"mid" | b"midi" | b"flp" | b"m3u" | b"m3u8" | b"als" | b"amr" => Kind::Audio,
         b"pdf" => Kind::Pdf,
         b"doc" | b"docx" | b"docm" | b"dot" | b"dotx" | b"odt" | b"rtf" | b"pages" | b"wps" | b"tex" | b"gdoc" | b"xps" | b"oxps" | b"one" => Kind::Document,
         b"xls" | b"xlsx" | b"xlsm" | b"xlsb" | b"ods" | b"numbers" | b"csv" | b"tsv" | b"gsheet" | b"xltx" => Kind::Sheet,
         b"ppt" | b"pptx" | b"pptm" | b"odp" | b"key" | b"pps" | b"ppsx" | b"gslides" | b"potx" => Kind::Slides,
-        b"txt" | b"md" | b"markdown" | b"log" | b"nfo" | b"readme" | b"rst" | b"adoc" | b"org" | b"me" => Kind::Text,
+        b"txt" | b"md" | b"markdown" | b"log" | b"nfo" | b"readme" | b"rst" | b"adoc" | b"org" | b"me" | b"srt" | b"vtt" | b"ass" => Kind::Text,
         b"rs" | b"c" | b"h" | b"cpp" | b"cc" | b"cxx" | b"hpp" | b"hh" | b"cs" | b"java" | b"kt" | b"kts" | b"py" | b"pyw" | b"ipynb" | b"js" | b"mjs" | b"cjs" | b"ts" | b"tsx" | b"jsx" | b"go" | b"rb" | b"php" | b"swift" | b"m" | b"mm" | b"r" | b"rmd" | b"jl" | b"lua" | b"pl" | b"pm" | b"sh" | b"bash" | b"zsh" | b"fish" | b"ps1" | b"psm1" | b"psd1" | b"bat" | b"cmd" | b"vb" | b"vbs" | b"asm" | b"s" | b"dart" | b"scala" | b"clj" | b"ex" | b"exs" | b"erl" | b"hs" | b"ml" | b"fs" | b"fsx" | b"zig" | b"nim" | b"v" | b"sv" | b"vhd" | b"glsl" | b"hlsl" | b"wgsl" | b"vert" | b"frag" | b"cu" | b"cuh" | b"gd" | b"sol" | b"vue" | b"svelte" | b"astro" | b"sql" | b"gradle" | b"cmake" | b"mk" | b"makefile" | b"dockerfile" | b"sln" | b"csproj" | b"vcxproj" | b"rc" | b"idl" | b"proto" | b"graphql" | b"tf" => Kind::Code,
         b"json" | b"jsonc" | b"json5" | b"jsonl" | b"ndjson" | b"xml" | b"yaml" | b"yml" | b"toml" | b"ini" | b"cfg" | b"conf" | b"config" | b"env" | b"properties" | b"plist" | b"reg" | b"lock" | b"parquet" | b"arrow" | b"npy" | b"npz" | b"mat" | b"h5" | b"hdf5" | b"pkl" | b"geojson" | b"kml" | b"gpx" | b"vcf" | b"ics" | b"editorconfig" | b"gitignore" | b"gitattributes" => Kind::Data,
         b"html" | b"htm" | b"xhtml" | b"mhtml" | b"mht" | b"css" | b"scss" | b"sass" | b"less" | b"url" | b"webmanifest" => Kind::Web,
@@ -174,6 +174,7 @@ fn describe(kind: Kind, ext: &str) -> String {
         "txt" => "Text document",
         "md" | "markdown" => "Markdown document",
         "log" => "Log file",
+        "srt" | "vtt" | "ass" => "Subtitles",
         "exe" => "Application",
         "msi" => "Windows installer",
         "lnk" => "Shortcut",
@@ -248,5 +249,6 @@ mod tests {
         assert_eq!(&*type_name(Kind::Image, b"PNG"), "PNG image");
         assert_eq!(&*type_name(Kind::Document, b"docx"), "Word document");
         assert_eq!(&*type_name(Kind::Other, b"zqx9"), "ZQX9 file");
+        assert_eq!((of(b"srt"), &*type_name(Kind::Text, b"srt")), (Kind::Text, "Subtitles"));
     }
 }

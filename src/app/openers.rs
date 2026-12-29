@@ -68,7 +68,6 @@ static FAMILIES: [&[Family]; 2] = [
                 ("AVCHD", &["mts", "m2ts"]),
                 ("Flash video", &["flv"]),
                 ("3GP", &["3gp"]),
-                ("Subtitles", &["srt", "vtt", "ass"]),
                 ("Premiere", &["prproj"]),
                 ("After Effects", &["aep"]),
             ],
@@ -113,7 +112,7 @@ static FAMILIES: [&[Family]; 2] = [
             &[("Excel", &["xlsx", "xls", "xlsm", "xlsb", "xltx"]), ("CSV and TSV", &["csv", "tsv"]), ("OpenDocument table", &["ods"]), ("Numbers", &["numbers"])],
         ),
         family("slides", Kind::Slides, "Presentations", &[("PowerPoint", &["pptx", "ppt", "pptm", "ppsx", "pps", "potx"]), ("OpenDocument slides", &["odp"]), ("Keynote", &["key"])]),
-        family("text", Kind::Text, "Text", &[("Plain text", &["txt"]), ("Markdown", &["md", "markdown"]), ("Logs", &["log"])]),
+        family("text", Kind::Text, "Text", &[("Plain text", &["txt"]), ("Markdown", &["md", "markdown"]), ("Logs", &["log"]), ("Subtitles", &["srt", "vtt", "ass"])]),
         family("web", Kind::Web, "Web pages", &[("HTML", &["html", "htm", "xhtml"]), ("Saved pages", &["mhtml", "mht"]), ("Links", &["url"])]),
     ],
     &[
