@@ -91,14 +91,21 @@ fn from_outside(root: &str) -> bool {
     if std::env::var("SystemDrive").is_ok_and(|s| s.eq_ignore_ascii_case(name)) {
         return false;
     }
+    bus(name).is_some_and(|b| [BusTypeUsb, BusType1394].contains(&b))
+}
+
+/// What a disk is connected to.
+fn bus(name: &str) -> Option<STORAGE_BUS_TYPE> {
     let q = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceProperty, QueryType: PropertyStandardQuery, ..Default::default() };
     let mut d = STORAGE_DEVICE_DESCRIPTOR::default();
+    // Windows writes there even when nobody wants to know.
+    let mut got = 0;
     unsafe {
         // Asking what it is needs no right to read it.
-        let Ok(h) = CreateFileW(Wide::new(format!("\\\\.\\{name}")).ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) else { return false };
-        let ok = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, Some(&q as *const _ as _), size_of_val(&q) as u32, Some(&mut d as *mut _ as _), size_of_val(&d) as u32, None, None).is_ok();
+        let h = CreateFileW(Wide::new(format!("\\\\.\\{name}")).ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None).ok()?;
+        let ok = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, Some(&q as *const _ as _), size_of_val(&q) as u32, Some(&mut d as *mut _ as _), size_of_val(&d) as u32, Some(&mut got), None).is_ok();
         let _ = CloseHandle(h);
-        ok && [BusTypeUsb, BusType1394].contains(&d.BusType)
+        ok.then_some(d.BusType)
     }
 }
 
@@ -251,6 +258,7 @@ mod tests {
         for d in &all {
             assert!(is_there(&d.root) && stays(&d.root.join("x")) == (d.kind == DriveKind::Fixed && !d.outside), "{d:?}");
         }
+        assert!(bus(&std::env::var("SystemDrive").unwrap()).is_some());
         assert!(stays(&Known::Home.path().unwrap()) && !stays(Path::new("\\\\nas\\a")) && !stays(Path::new("x")));
     }
 }
