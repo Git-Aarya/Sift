@@ -80,7 +80,7 @@ impl Item {
         line + if self.head { 26.0 } else if self.swatches.is_some() { 36.0 } else { 30.0 }
     }
     fn can_pick(&self) -> bool {
-        !self.head && !self.off && self.swatches.is_none()
+        !self.head && !self.off
     }
 }
 
@@ -91,6 +91,8 @@ struct Level {
     beside: bool,
     r: Rect,
     picked: Option<usize>,
+    /// Which one is lit when a row of colours is picked.
+    dot: u8,
     scroll: Scroll,
     born: f64,
 }
@@ -105,6 +107,8 @@ pub struct Menu {
 }
 
 const PAD: f32 = 5.0;
+/// From one colour to the next.
+const DOT: f32 = 26.0;
 
 impl App {
     pub(super) fn focus_menu_item(&mut self, level: usize, index: usize, collapse: bool) {
@@ -119,7 +123,7 @@ impl App {
             return;
         }
         let born = self.ui.now;
-        self.menu = Some(Menu { levels: vec![Level { items, from, beside: false, r: Rect::default(), picked: None, scroll: Scroll::default(), born }], owner, rest: None });
+        self.menu = Some(Menu { levels: vec![Level { items, from, beside: false, r: Rect::default(), picked: None, dot: 0, scroll: Scroll::default(), born }], owner, rest: None });
     }
     pub fn pick_first_item(&mut self) {
         if let Some(l) = self.menu.as_mut().and_then(|m| m.levels.last_mut()) {
@@ -214,6 +218,17 @@ impl App {
             }
             None
         };
+        // Along a row of colours it goes from one to the next.
+        let row = level.picked.and_then(|i| Some((i, level.items[i].swatches.as_ref()?.each.len() as u8)));
+        match (k.code, row) {
+            (0x25, Some(_)) if level.dot > 0 => return level.dot -= 1,
+            (0x27, Some((_, dots))) => return level.dot = (level.dot + 1).min(dots - 1),
+            (0x0d, Some((i, _))) => {
+                let dot = level.dot;
+                return self.menu_click(Wid::Swatch(i as u16, dot));
+            }
+            _ => level.dot = 0,
+        }
         match k.code {
             0x26 => level.picked = step(level.picked, true, &level.items),
             0x28 => level.picked = step(level.picked, false, &level.items),
@@ -283,7 +298,7 @@ fn open_sub(m: &mut Menu, l: usize, i: usize, now: f64) {
         return;
     }
     let from = item_rect(&m.levels[l], i);
-    m.levels.push(Level { items, from, beside: true, r: Rect::default(), picked: None, scroll: Scroll::default(), born: now });
+    m.levels.push(Level { items, from, beside: true, r: Rect::default(), picked: None, dot: 0, scroll: Scroll::default(), born: now });
 }
 
 fn item_rect(l: &Level, i: usize) -> Rect {
@@ -299,8 +314,8 @@ fn draw_level(ui: &mut Ui, l: &mut Level, n: u8, sw: f32, sh: f32, deepest: bool
         let arrow = if i.sub.is_empty() { 0.0 } else { 22.0 };
         w = w.max(ui.c.measure(&i.label, body) + keys + arrow + 58.0);
     }
-    if l.items.iter().any(|i| i.swatches.is_some()) {
-        w = w.max(228.0);
+    for s in l.items.iter().filter_map(|i| i.swatches.as_ref()) {
+        w = w.max(s.each.len() as f32 * DOT + 24.0);
     }
     let w = w.min(420.0).min(sw - 12.0);
     let content: f32 = l.items.iter().map(Item::height).sum();
@@ -351,10 +366,16 @@ fn draw_level(ui: &mut Ui, l: &mut Level, n: u8, sw: f32, sh: f32, deepest: bool
         }
         if let Some(s) = &item.swatches {
             for (k, (name, on)) in s.each.iter().enumerate() {
-                let c = Rect::new(b.x + 13.0 + k as f32 * 26.0, b.cy() - 12.0, 24.0, 24.0);
+                let c = Rect::new(b.x + 13.0 + k as f32 * DOT, b.cy() - 12.0, 24.0, 24.0);
                 let id = Wid::Swatch(i as u16, k as u8);
                 ui.describe(id, |n| { n.role = access::Role::MenuItem; n.checked = Some(*on); });
                 ui.hit_with(id, c, Default::default(), Some(name));
+                let lit = deepest && l.picked == Some(i) && l.dot == k as u8;
+                if lit {
+                    let ring = ui.t.link;
+                    ui.c.stroke_w(c.inset(0.5, 0.5), 11.5, 1.5, gfx::Corners::ALL, ring);
+                    ui.spoken_focus(id);
+                }
                 let g = ui.glow(id);
                 let d = 15.0 + 3.0 * g;
                 let dot = c.center(d, d);
@@ -947,6 +968,26 @@ mod tests {
         }
         let zip = std::fs::read(s.1.join("New ZIP archive.zip")).unwrap();
         assert_eq!(zip.len(), crate::sys::fresh::body("zip").map_or(0, |b| b.len()));
+    }
+
+    #[test]
+    fn colours_with_the_arrow_keys() {
+        let mut s = Stage::new("menu-colours", &["One\\a.txt"]);
+        s.settle();
+        s.0.here_mut().pick_only(0);
+        let color = |s: &Stage| s.0.cfg.folder_colors.get(&super::super::run::path_key(&s.1.join("One"))).copied();
+        let before = color(&s);
+        s.0.run(Cmd::FolderColor);
+        s.frame();
+        // Every colour is inside the menu, also the one that takes it away again.
+        let (menu, last) = (s.0.menu.as_ref().unwrap().levels[0].r, s.0.ui.rect_of(Wid::Swatch(1, TAGS.len() as u8)).unwrap());
+        assert!(last.right() < menu.right(), "{last:?} {menu:?}");
+        s.keys("Down Right Right Right Left Enter");
+        assert!(s.0.menu.is_none());
+        assert_eq!(color(&s), Some(2));
+        s.0.run(Cmd::FolderColor);
+        s.keys("Down End Right Right Right Right Right Right Right Right Right Right Enter");
+        assert_eq!(color(&s), before);
     }
 
     #[test]
