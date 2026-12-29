@@ -277,7 +277,8 @@ impl App {
         let (name, maker) = (service_name(s), m.name());
         let synced = self.world.synced.iter().find(|_| s == Service::OneDrive).map(|f| f.path.clone());
         let d = Dialog::new(format!("Connect {name}"), service_glyph(s), move |app| {
-            app.f_note(&format!("{maker} only lets registered programs sign people in. There is more than one way to do that."));
+            let ways = if s == Service::Outlook { "" } else { " There is more than one way to do that." };
+            app.f_note(&format!("{maker} only lets registered programs sign people in.{ways}"));
             app.f_gap(12.0);
             if let Some(p) = synced.clone() {
                 app.f_option(glyph::FOLDER, "Use the folder on this PC", "OneDrive already keeps your files here", false, move |app| {
@@ -309,6 +310,7 @@ impl App {
     /// Explains how to register Sift, and keeps what comes out of it.
     fn register(&mut self, m: Maker, then: Option<Service>) {
         let old = self.app_id(m).clone();
+        let had = !old.client_id.is_empty();
         let d = Dialog::new(format!("Register with {}", m.name()), glyph::PERSON, move |app| {
             for (i, (text, url)) in m.steps().iter().enumerate() {
                 let at = app.form.at;
@@ -335,6 +337,11 @@ impl App {
         .wide(520.0)
         .field("id", &old.client_id)
         .field("secret", &old.client_secret)
+        // Leaving everything empty takes away what was there.
+        .ready(move |app| {
+            let there = |field: &str| !app.said(field).trim().is_empty();
+            if there("id") { m != Maker::Google || there("secret") } else { had && !there("secret") }
+        })
         .ok(if then.is_some() { "Save and sign in" } else { "Save" }, move |app| {
             let id = AppId { client_id: app.said("id").trim().into(), client_secret: app.said("secret").trim().into() };
             let empty = id.client_id.is_empty();
