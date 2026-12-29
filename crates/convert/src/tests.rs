@@ -603,6 +603,7 @@ fn archives_and_fonts() {
     if font.exists() {
         let ttf = d.file("arial.ttf", fs::read(font).unwrap());
         let woff = one(&ttf, "woff");
+        assert!(look(&woff, 260, 195, 0).unwrap().px == look(&ttf, 260, 195, 0).unwrap().px);
         assert!(fs::metadata(&woff).unwrap().len() < fs::metadata(&ttf).unwrap().len());
         let back = fs::read(one(&woff, "ttf")).unwrap();
         assert_eq!(back[..12], fs::read(&ttf).unwrap()[..12]);
@@ -722,4 +723,66 @@ fn there_is_nothing_to_convert_in_an_empty_file() {
         assert!(e.to_string().contains("empty"), "{name}: {e}");
     }
     assert_eq!(fs::read_dir(&d.0).unwrap().count(), 3, "nothing is left behind");
+}
+
+#[test]
+fn font_specimens() {
+    let d = Dir::new("specimens");
+    for file in ["arial.ttf", "wingding.ttf", "cambria.ttc", "segmdl2.ttf", "msgothic.ttc"] {
+        let src = Path::new(r"C:\Windows\Fonts").join(file);
+        if !src.exists() { continue; }
+        for (w, h) in [(1000, 750), (260, 195)] {
+            let copy = d.file(file, fs::read(&src).unwrap());
+            let card = look(&copy, w, h + 50, 0).unwrap();
+            fs::remove_file(copy).unwrap();
+            assert_eq!((card.w, card.h), (w, h));
+            assert_eq!(card.pages > 1, file.ends_with(".ttc"));
+            if card.pages > 1 {
+                let other = look(&src, w, h, 1).unwrap();
+                assert_eq!(card.pages, other.pages);
+                assert!(card.px != other.px);
+            }
+            for band in card.px.chunks_exact((w * h / 3 * 4) as usize) {
+                assert!(band.chunks_exact(4).filter(|p| p[2] < 128).count() > 80, "{file} {w}");
+            }
+            if let Some(folder) = std::env::var_os("SIFT_SPECIMENS") {
+                let out = d.0.join(format!("{file}-{w}.png"));
+                images::write(&out, "png", images::Pixels { w, h, data: card.px }, Quality::Best).unwrap();
+                fs::copy(&out, PathBuf::from(folder).join(out.file_name().unwrap())).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn damaged_fonts() {
+    let d = Dir::new("damaged-fonts");
+    let src = Path::new(r"C:\Windows\Fonts\arial.ttf");
+    if !src.exists() { return; }
+    let original = fs::read(src).unwrap();
+    let mut seed = 4781usize;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed % original.len()
+    };
+    for i in 0..300 {
+        let mut bytes = original.clone();
+        if i % 2 == 0 {
+            bytes.truncate(next());
+        } else {
+            for _ in 0..16 {
+                bytes[next()] ^= 0xff;
+            }
+        }
+        match look(&d.file("damaged.ttf", bytes), 260, 195, 0) {
+            Ok(_) | Err(Error::Unreadable(_)) => (),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    let p = d.file("cut.ttf", &original[..original.len() / 2]);
+    assert!(matches!(look(&p, 260, 195, 0), Err(Error::Unreadable(_))));
+    let p = d.file("broken.ttf", [0; 100]);
+    assert!(matches!(look(&p, 260, 195, 0), Err(Error::Unreadable(_))));
+    fs::File::create(&p).unwrap().set_len((64 << 20) + 1).unwrap();
+    assert!(matches!(look(&p, 260, 195, 0), Err(Error::Unreadable(_))));
 }

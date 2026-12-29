@@ -18,6 +18,7 @@ mod canvas;
 mod data;
 mod docx;
 mod font;
+mod specimen;
 mod html;
 mod images;
 mod markup;

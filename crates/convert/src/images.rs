@@ -430,6 +430,7 @@ pub fn look(src: &Path, w: u32, h: u32, page: u32) -> Result<Look> {
     let ext = ext_of(src)?;
     let done = |p: Pixels, pages| Ok(Look { w: p.w, h: p.h, pages, px: p.data });
     match ext.as_str() {
+        "ttf" | "otf" | "ttc" | "otc" | "woff" | "woff2" => super::specimen::draw(src, w, h, page),
         "pdf" => {
             let doc = open_pdf(src)?;
             let count = doc.PageCount()?;
