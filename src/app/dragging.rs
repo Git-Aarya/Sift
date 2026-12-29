@@ -124,6 +124,7 @@ fn effect(fit: Fit, inner: bool, to: &Target, held: Held) -> Effect {
         Target::Nowhere | Target::ReadOnly(_) => Effect::None,
         Target::Folder(_) if !files => Effect::Copy,
         _ if !files => Effect::None,
+        Target::Bin if !held.allows(Effect::Move) => Effect::None,
         Target::Bin => Effect::Move,
         Target::Pins(_) | Target::Program(_) | Target::Shelf => Effect::Link,
         // Nothing fits inside itself.
@@ -132,8 +133,9 @@ fn effect(fit: Fit, inner: bool, to: &Target, held: Held) -> Effect {
         Target::Folder(_) if held.alt || held.ctrl && held.shift => Effect::Link,
         Target::Folder(_) if held.ctrl => Effect::Copy,
         Target::Folder(_) if fit.home => Effect::None,
-        Target::Folder(_) if held.shift || fit.near => Effect::Move,
-        Target::Folder(_) => Effect::Copy,
+        Target::Folder(_) if (held.shift || fit.near) && held.allows(Effect::Move) => Effect::Move,
+        // Some programs only allow one thing. That is what happens in File Explorer then, too.
+        Target::Folder(_) => [Effect::Copy, Effect::Move, Effect::Link].into_iter().find(|&e| held.allows(e)).unwrap_or(Effect::None),
     }
 }
 
@@ -295,7 +297,7 @@ impl App {
             return Effect::None;
         }
         if let (true, Target::Folder(to), false) = (right, &o.target, paths.is_empty()) {
-            self.ask_drop(paths, to.clone());
+            self.ask_drop(paths, to.clone(), held);
             return Effect::None;
         }
         match (e, o.target) {
@@ -402,12 +404,12 @@ impl App {
     }
 
     /// What people expect after dragging with the second mouse button.
-    fn ask_drop(&mut self, paths: Vec<PathBuf>, to: PathBuf) {
+    fn ask_drop(&mut self, paths: Vec<PathBuf>, to: PathBuf, held: Held) {
         let (a, b, c) = ((paths.clone(), to.clone()), (paths.clone(), to.clone()), (paths, to));
         let items = vec![
-            Item::new("Copy here", glyph::COPY, move |app| app.transfer(a.0.clone(), a.1.clone(), false)),
-            Item::new("Move here", glyph::MOVE, move |app| app.transfer(b.0.clone(), b.1.clone(), true)),
-            Item::new("Create shortcuts here", glyph::LINK, move |app| app.make_links(c.0.clone(), c.1.clone())),
+            Item::new("Copy here", glyph::COPY, move |app| app.transfer(a.0.clone(), a.1.clone(), false)).off(!held.allows(Effect::Copy)),
+            Item::new("Move here", glyph::MOVE, move |app| app.transfer(b.0.clone(), b.1.clone(), true)).off(!held.allows(Effect::Move)),
+            Item::new("Create shortcuts here", glyph::LINK, move |app| app.make_links(c.0.clone(), c.1.clone())).off(!held.allows(Effect::Link)),
             Item::new("Cancel", glyph::CLOSE, |_| {}).line(),
         ];
         self.menu_at_mouse(items);
@@ -569,6 +571,11 @@ mod tests {
         assert_eq!(at(&p("C:\\z.zip"), &Target::Zip { file: "C:\\z.zip".into(), inner: String::new() }, plain), Effect::None);
         assert_eq!(at(&p("C:\\x"), &Target::Bin, plain), Effect::Move);
         assert_eq!(at(&[], &Target::Bin, plain), Effect::None);
+        let only = |may: u32| Held { may: Some(may), ..plain };
+        assert_eq!(e("C:\\a\\x.txt", "C:\\b", only(1)), Effect::Copy, "the other program needs it");
+        assert_eq!(e("C:\\a\\x.txt", "D:\\b", only(2)), Effect::Move, "it allows nothing else");
+        assert_eq!(e("C:\\a\\x.txt", "C:\\b", only(4)), Effect::Link);
+        assert_eq!(at(&p("C:\\x"), &Target::Bin, only(1)), Effect::None);
         let here = std::env::temp_dir();
         assert!(is_near(&[here.join("a.txt"), here.join("b.txt")], &here));
     }

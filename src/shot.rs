@@ -97,7 +97,7 @@ impl Stage {
             "drag" => {
                 let right = word.contains("right-");
                 let b = if right { Mouse::Right } else { Mouse::Left };
-                let held = Held { ctrl: m.ctrl, shift: m.shift, alt: word.contains("alt-"), right };
+                let held = Held { ctrl: m.ctrl, shift: m.shift, alt: word.contains("alt-"), right, may: None };
                 app.mouse_move(at.0, at.1);
                 self.app.mouse_down(b, at.0, at.1, 1, Mods::default());
                 self.frame();
@@ -134,7 +134,7 @@ impl Stage {
             }
             // Files from another program: "drop 400,300 C:\\a.txt|C:\\b.txt", and "over-drop" to stay.
             "drop" => {
-                let held = Held { ctrl: m.ctrl, shift: m.shift, alt: word.contains("alt-"), right: false };
+                let held = Held { ctrl: m.ctrl, shift: m.shift, alt: word.contains("alt-"), right: false, may: None };
                 let paths: Vec<PathBuf> = rest.split_once(' ').map(|(_, p)| p.split('|').map(PathBuf::from).collect()).unwrap_or_default();
                 app.drag_over(&paths, at.0, at.1, held);
                 self.frame();

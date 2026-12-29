@@ -119,7 +119,7 @@ impl Round {
     }
     fn held(&mut self) -> Held {
         let n = self.dice.below(12);
-        Held { ctrl: n == 0, shift: n == 1, alt: n == 2, right: false }
+        Held { ctrl: n == 0, shift: n == 1, alt: n == 2, right: false, may: None }
     }
     fn think(&mut self) -> Deed {
         let (x, y) = self.spot();

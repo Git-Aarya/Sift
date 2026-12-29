@@ -44,12 +44,17 @@ pub struct Held {
     pub shift: bool,
     pub alt: bool,
     pub right: bool,
+    /// What the program allows that the files come from, in Windows' numbers. We allow everything.
+    pub may: Option<u32>,
 }
 
 impl Held {
-    fn from(m: MODIFIERKEYS_FLAGS) -> Self {
+    pub fn allows(self, effect: Effect) -> bool {
+        self.may.is_none_or(|m| m & effect.raw().0 != 0)
+    }
+    fn from(m: MODIFIERKEYS_FLAGS, may: DROPEFFECT) -> Self {
         // Alt has no name of its own here.
-        Self { ctrl: m.0 & MK_CONTROL.0 != 0, shift: m.0 & MK_SHIFT.0 != 0, alt: m.0 & 0x20 != 0, right: m.0 & MK_RBUTTON.0 != 0 }
+        Self { ctrl: m.0 & MK_CONTROL.0 != 0, shift: m.0 & MK_SHIFT.0 != 0, alt: m.0 & 0x20 != 0, right: m.0 & MK_RBUTTON.0 != 0, may: Some(may.0) }
     }
 }
 
@@ -281,7 +286,7 @@ impl IDropTarget_Impl for Target_Impl {
         unsafe {
             let may = *e;
             *e = match &*self.now.borrow() {
-                Some(paths) => allowed(self.to.over(paths, p.x, p.y, Held::from(keys)), may),
+                Some(paths) => allowed(self.to.over(paths, p.x, p.y, Held::from(keys, may)), may),
                 None => DROPEFFECT_NONE,
             };
         }
@@ -297,7 +302,7 @@ impl IDropTarget_Impl for Target_Impl {
         let some = self.now.borrow_mut().take().is_some();
         unsafe {
             let may = *e;
-            let done = if some { self.to.dropped(data::read(d, true), p.x, p.y, Held::from(keys)) } else { Effect::None };
+            let done = if some { self.to.dropped(data::read(d, true), p.x, p.y, Held::from(keys, may)) } else { Effect::None };
             // Files are moved here, not by whoever is giving them away. Saying "moved" would make
             // some programs delete their copy a second time, or before it was read. That goes as
             // well for the ones that allow nothing but moving.
@@ -394,6 +399,31 @@ mod tests {
             assert_eq!(s.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0)), DRAGDROP_S_DROP);
             assert_eq!(s.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0)), DRAGDROP_S_CANCEL);
         }
+    }
+
+    #[test]
+    fn copy_only_stays_a_copy() {
+        use crate::app::stage::Stage;
+        struct Folder(RefCell<Stage>, Rc<Cell<Effect>>);
+        impl Taker for Folder {
+            fn over(&self, paths: &[PathBuf], x: i32, y: i32, held: Held) -> Effect {
+                let e = self.0.borrow_mut().0.drag_over(paths, x as f32, y as f32, held);
+                self.1.set(e);
+                e
+            }
+            fn left(&self) {}
+            fn dropped(&self, _: Data, _: i32, _: i32, _: Held) -> Effect { Effect::None }
+        }
+        let mut s = Stage::new("only-copy", &["folder/a"]);
+        s.frame();
+        let r = s.0.ui.rect_of(crate::ui::Wid::Row(0, 0)).unwrap();
+        let paths = vec![s.1.join("file.txt")];
+        let action = Rc::new(Cell::new(Effect::None));
+        let to = Box::new(Folder(RefCell::new(s), action.clone()));
+        let target: IDropTarget = Target { to, now: RefCell::new(Some(paths)) }.into();
+        let mut shown = DROPEFFECT_COPY;
+        unsafe { target.DragOver(MK_LBUTTON, POINTL { x: r.cx() as i32, y: r.cy() as i32 }, &mut shown).unwrap() };
+        assert_eq!((shown, action.get()), (DROPEFFECT_COPY, Effect::Copy));
     }
 
     #[test]
