@@ -700,7 +700,7 @@ mod tests {
         let items = s.0.choice_items(id, About::Kind);
         assert_eq!(items.iter().filter(|i| i.on).map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Documents"]);
         let items = s.0.where_items(id);
-        assert!(items.iter().any(|i| i.on && !i.line || i.on));
+        assert_eq!(items.iter().filter(|i| i.on).count(), 1);
         pick(&mut s, items, "This PC");
         assert_eq!(at(&s).1, None);
         // The words go into the files and come back out.
