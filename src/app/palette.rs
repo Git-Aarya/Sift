@@ -129,6 +129,8 @@ pub struct Programs {
     list: Vec<(String, PathBuf)>,
     /// When they were asked for.
     since: Option<f64>,
+    /// The answer isn't there yet.
+    busy: bool,
 }
 
 #[derive(Clone)]
@@ -574,17 +576,19 @@ impl App {
     }
 
     /// Asks Windows what there is to start, now and then.
-    fn list_programs(&mut self) {
+    pub fn list_programs(&mut self) {
         let now = self.ui.now;
         if self.programs.since.is_some_and(|t| now - t < 900.0) {
             return;
         }
-        self.programs.since = Some(now);
+        (self.programs.since, self.programs.busy) = (Some(now), true);
         self.ask(Role::Shell, Ask::Programs, |app, tell, _| {
-            if let Tell::Handlers(all) = tell {
-                app.programs.list = all.into_iter().map(|h| (h.name, h.id.into())).collect();
-                app.palette_again();
+            app.programs.busy = false;
+            match tell {
+                Tell::Handlers(all) => app.programs.list = all.into_iter().map(|h| (h.name, h.id.into())).collect(),
+                _ => app.programs.since = None,
             }
+            app.palette_again();
             false
         });
     }
@@ -1325,7 +1329,10 @@ impl App {
         p.scroll.step(ui, rows, b.h);
         ui.c.push_clip(b);
         if p.rows.is_empty() {
-            let (title, text) = if p.waiting {
+            let programs = p.pick.as_ref().is_some_and(|k| k.ends == PROGRAMS);
+            let (title, text) = if programs && self.programs.busy && !is_path(&p.field.text) {
+                ("Looking for your programs\u{2026}", String::new())
+            } else if p.waiting {
                 ("", String::new())
             } else if let Some(why) = self.index.problem.as_ref().filter(|_| p.blind && !self.index.is_busy()) {
                 ("Your files couldn\u{2019}t be listed", why.clone())
@@ -1333,6 +1340,7 @@ impl App {
                 ("Your files aren\u{2019}t listed yet", if self.index.seen > 0 { super::search::progress(self.index.seen) } else { "This takes about a minute the first time.".into() })
             } else {
                 match (p.field.text.trim().is_empty(), p.only) {
+                    (true, _) if programs => ("No programs found", "Paste the path of one instead.".into()),
                     (true, Only::Files) => ("Nothing opened yet", "Files show up here once they were opened.".into()),
                     (true, _) => ("What are you looking for?", "Type part of its name.".into()),
                     // After a long break, everything has to be read again, and what is new isn't known before.
