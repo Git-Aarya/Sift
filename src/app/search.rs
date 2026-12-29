@@ -160,6 +160,9 @@ impl App {
         };
         let ids: Vec<u32> = self.tabs.iter().flat_map(|t| &t.panes).filter(waits).map(|p| p.id).collect();
         ids.into_iter().for_each(|id| self.reload(id));
+        if self.index.problem.is_none() {
+            self.measure_again();
+        }
         self.palette_again();
     }
 }
@@ -305,6 +308,27 @@ pub fn is_folder(attrs: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_come_once_the_index_knows_them() {
+        let mut s = crate::app::stage::Stage::new("late-sizes", &["in/a.txt", "in/deep/b.txt", "c.txt"]);
+        s.0.cfg.folder_sizes = true;
+        s.0.run(crate::cmd::Cmd::Refresh);
+        s.settle();
+        let size = |s: &crate::app::stage::Stage| s.0.here().list.entries.iter().find(|e| e.is_dir()).map(|e| e.size).unwrap();
+        let before = size(&s);
+        let dir = std::env::temp_dir().join(format!("late-sizes-index-{}", std::process::id()));
+        let o = index::Options { dir: dir.clone(), drives: vec![s.1.clone()], skip: vec![] };
+        index::update(&o, &std::sync::atomic::AtomicBool::new(false), &mut |_| {}).unwrap();
+        *s.0.index.open.0.lock().unwrap() = Some((Arc::new(index::Index::open(&dir)), Instant::now()));
+        s.0.measure_again();
+        s.settle();
+        let want: u64 = ["in/a.txt", "in/deep/b.txt"].iter().map(|f| std::fs::metadata(s.1.join(f)).unwrap().len()).sum();
+        assert_eq!(size(&s), want);
+        assert_ne!(before, want);
+        s.0.index.open.shut();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn walk_limit() {

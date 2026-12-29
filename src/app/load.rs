@@ -332,6 +332,15 @@ impl App {
         }
     }
 
+    /// Fills in the sizes in what is open once more, for when the index knows more than before.
+    pub fn measure_again(&mut self) {
+        if !self.cfg.folder_sizes {
+            return;
+        }
+        let open: Vec<(Run, PathBuf)> = self.tabs.iter().flat_map(|t| &t.panes).filter(|p| matches!(p.state, State::Ready)).filter_map(|p| Some((Run::current(p), p.place.folder()?.to_path_buf()))).collect();
+        open.into_iter().for_each(|(run, dir)| self.measure(run, dir));
+    }
+
     /// Fills in how large folders are. The search index already knows, so this costs next to
     /// nothing.
     fn measure(&mut self, run: Run, dir: PathBuf) {
