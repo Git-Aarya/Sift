@@ -47,6 +47,7 @@ commands! {
     FindHere, "Search in this folder", g::FILTER, "Ctrl+F F3", "find filter subfolders";
     Filters, "Search with filters", g::FILTER, "Ctrl+Shift+F", "advanced narrow refine kind date size type where flat subfolders everything below";
     NewTab, "New tab", g::ADD, "Ctrl+T", "";
+    TabList, "All open tabs", g::DOWN, "", "list switch";
     CloseTab, "Close tab", g::CLOSE, "Ctrl+W Ctrl+F4", "";
     ReopenTab, "Reopen closed tab", g::UNDO, "Ctrl+Shift+T", "restore";
     NextTab, "Next tab", g::RIGHT, "Ctrl+Tab Ctrl+PageDown", "";

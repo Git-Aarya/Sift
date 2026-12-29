@@ -811,6 +811,16 @@ impl App {
         out
     }
 
+    /// Every open tab, for when there are more than fit beside each other.
+    pub fn open_tab_list(&mut self) {
+        let button = Wid::Do(Cmd::TabList);
+        let Some(from) = self.ui.rect_of(button).or_else(|| self.ui.rect_of(Wid::Tab(self.tab as u16))) else { return };
+        let names = self.names();
+        let title = |t: &super::Tab| t.panes.iter().map(|p| names.title(&p.place)).collect::<Vec<_>>().join("  |  ");
+        let items = self.tabs.iter().enumerate().map(|(i, t)| Item::new(title(t), names.glyph(&t.pane().place), move |app| app.show_tab(i)).on(i == self.tab)).collect();
+        self.open_menu(items, from, button);
+    }
+
     /// Subfolders of a crumb, or the crumbs that didn't fit.
     pub fn open_crumbs(&mut self, side: u8, i: u8, owner: Wid) {
         let Some(from) = self.ui.rect_of(owner) else { return };

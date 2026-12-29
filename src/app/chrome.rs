@@ -194,6 +194,11 @@ impl App {
         };
         // Beside them are the button for a new one and a part to hold the window by.
         let mut s = TabStrip { r: Rect { w: (r.w - 76.0).max(TAB.0), ..r }, n, on: self.tab, scroll: old.scroll };
+        // When they don't all fit, there is a list of them as well.
+        let many = s.most() > 0.0 && s.r.w > 2.0 * TAB.0;
+        if many {
+            s.r.w -= 30.0;
+        }
         if dragged.is_none() && (s.r, s.n, s.on) != (old.r, old.n, old.on) {
             s.reveal();
         }
@@ -273,6 +278,9 @@ impl App {
         }
         let b = Rect::new(s.end().min(s.r.right()) + 2.0, r.y + 8.0, 30.0, 30.0);
         self.cmd_button(Cmd::NewTab, b, 11.0, true, false);
+        if many {
+            self.cmd_button(Cmd::TabList, Rect { x: b.x + 30.0, ..b }, 10.0, true, false);
+        }
     }
 
     /// The row above the files, put together from the list in the settings.
