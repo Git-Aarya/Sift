@@ -377,10 +377,16 @@ impl App {
         let say = if redo { "Doing it again" } else { "Undoing" };
         match change {
             Change::New(paths) => {
-                self.start(say, glyph::UNDO, Ask::Bin(paths.clone()), move |app, o: Outcome| {
+                self.start(say, glyph::UNDO, Ask::Bin(paths.clone()), move |app, mut o: Outcome| {
                     if o.no_bin && o.binned.is_empty() {
+                        // Something else can be wrong with some of them.
+                        let text = fileops::Error::NoBin.to_string();
+                        let (no_bin, other): (Vec<_>, Vec<_>) = std::mem::take(&mut o.failed).into_iter().partition(|f| f.text == text);
+                        o.failed = other;
+                        app.say_failures("Some of it couldn't be undone", &o);
+                        let gone: Vec<PathBuf> = no_bin.into_iter().map(|f| f.path).collect();
                         // It was put there a moment ago, but someone may have worked on it since.
-                        let n = things(&paths);
+                        let n = things(&gone);
                         let text = format!("Undoing this means deleting {n} for good, because this drive has no Recycle Bin.");
                         let keep = Past { made, ..app.past(what, Change::New(paths.clone())) };
                         let d = Dialog::new("There is no Recycle Bin here", glyph::WARNING, move |app| {
@@ -389,7 +395,11 @@ impl App {
                         })
                         .dismissed(move |app| app.put_back(keep.clone(), redo))
                         .ok("Delete for good", move |app| {
-                            app.start("Deleting", glyph::DELETE, Ask::Erase(paths.clone()), |app, o| app.say_failures("Some files couldn't be deleted", &o));
+                            let dirs: Vec<PathBuf> = gone.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
+                            app.start("Deleting", glyph::DELETE, Ask::Erase(gone.clone()), move |app, o| {
+                                app.touch(&dirs);
+                                app.say_failures("Some files couldn't be deleted", &o);
+                            });
                         })
                         .danger();
                         return app.queue_dialog(d);

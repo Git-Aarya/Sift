@@ -334,7 +334,14 @@ impl App {
                 all.sort();
                 all
             },
-            |app, all| app.new_kinds = Some(all),
+            |app, all| {
+                app.new_kinds = Some(all);
+                // Whoever is quick has the menu open already.
+                let items = app.new_items();
+                if let Some(m) = &mut app.menu {
+                    m.renew(crate::ui::Wid::Do(crate::cmd::Cmd::NewMenu), items);
+                }
+            },
         );
     }
 
@@ -448,6 +455,7 @@ impl App {
             app.ui.small("The original stays as it is.", r, c);
         })
         .wide(520.0)
+        .start(pick as u16)
         .ok(if small.is_some() { "Create" } else { "Convert" }, move |app| {
             let now = say.borrow().clone();
             app.convert_to(files.clone(), all[now.pick].ext, now.quality as u8, SIDES[now.side].1, now.strip);
@@ -751,7 +759,7 @@ impl App {
             }
             let size: u64 = all.iter().map(|b| b.size).sum();
             let text = format!("{} will be deleted for good, which frees {}.", capital(&fmt::plural(all.len() as u64, "item", "items")), fmt::size(size));
-            app.confirm("Empty the Recycle Bin?", &text, "Empty it", move |app| app.purge(all.clone(), "Emptying the Recycle Bin"));
+            app.confirm_next("Empty the Recycle Bin?", &text, "Empty it", move |app| app.purge(all.clone(), "Emptying the Recycle Bin"));
         });
     }
 

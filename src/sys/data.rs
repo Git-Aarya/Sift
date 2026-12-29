@@ -358,12 +358,24 @@ pub fn name_for(text: &str) -> (&'static str, String) {
     ("txt", text.into())
 }
 
+/// Writes a new file, with a number behind its name if there is one like that. It never replaces
+/// anything, also when something else gets that name at the same moment.
+pub fn write_new(at: &Path, b: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    let mut tries = 0;
+    loop {
+        let p = fileops::free_name(at);
+        match std::fs::File::create_new(&p) {
+            Ok(mut f) => return f.write_all(b).map(|()| p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => tries += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Saves a picture, a text or a link into a folder. Returns what was made.
 pub fn save(d: Data, dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let put = |name: &str, b: &[u8]| {
-        let p = fileops::free_name(&dir.join(name));
-        std::fs::write(&p, b).map(|_| p)
-    };
+    let put = |name: &str, b: &[u8]| write_new(&dir.join(name), b);
     Ok(match d {
         Data::Picture(png) => vec![put("Pasted picture.png", &png)?],
         Data::Text(t) => {
@@ -481,6 +493,17 @@ mod tests {
         }
         b.extend_from_slice(b"C:\\one.txt\0C:\\two.txt\0\0");
         assert_eq!(parse_hdrop(&b), vec![PathBuf::from("C:\\one.txt"), PathBuf::from("C:\\two.txt")]);
+    }
+
+    #[test]
+    fn a_new_file_replaces_nothing() {
+        let dir = std::env::temp_dir().join(format!("new-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = dir.join("new.txt");
+        assert_eq!(write_new(&at, b"one").unwrap(), at);
+        let other = write_new(&at, b"two").unwrap();
+        assert_eq!((std::fs::read(&at).unwrap(), std::fs::read(&other).unwrap()), (b"one".to_vec(), b"two".to_vec()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

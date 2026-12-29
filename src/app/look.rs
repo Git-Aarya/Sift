@@ -891,10 +891,16 @@ impl App {
     pub fn look_other(&mut self, how: How) {
         let Some(v) = &mut self.look.now else { return };
         let picture = way(v.of.kind, &v.of.name) == Way::Picture;
-        (v.how, v.scroll) = (how, Scroll::default());
-        let run = v.run;
+        (v.how, v.scroll, v.ask_at) = (how, Scroll::default(), None);
+        // Bytes aren't added at the end of what is shown.
+        v.follow &= how != How::Hex;
+        // What is on its way belongs to how it was shown before.
+        let (run, late) = (v.run, [v.picture.take(), v.reading.take()]);
+        v.asked = (0, 0, 0);
+        for id in late.into_iter().flatten() {
+            self.forget(Role::Shell, id);
+        }
         if picture && how == How::Auto {
-            v.asked = (0, 0, 0);
             self.look_picture(run);
         } else {
             self.look_words(run, None);

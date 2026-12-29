@@ -270,14 +270,20 @@ impl App {
         let Look { pairs, made, marks, .. } = l;
         let id = self.start(format!("Tidying up \u{201c}{}\u{201d}", name_of(&dir)), glyph::BROOM, Ask::MovePairs(pairs), move |app, o| {
             let now = app.ui.now;
+            let mut wait = 1.0;
             for f in &o.failed {
-                if let Some(m) = marks.get(&f.path) {
-                    app.keeper.failed.insert((path_key(&f.path), m.1));
+                // It can be something inside of a folder that was to be moved.
+                match f.path.ancestors().find_map(|p| Some((p, marks.get(p)?))) {
+                    Some((p, m)) => {
+                        app.keeper.failed.insert((path_key(p), m.1));
+                    }
+                    // Trying again at once wouldn't change anything.
+                    None => wait = 600.0,
                 }
             }
             app.say_failures("Some files couldn\u{2019}t be put away", &o);
             if let Some(f) = app.keeper.folder(&dir) {
-                (f.busy, f.due) = (false, now + 1.0);
+                (f.busy, f.due) = (false, now + wait);
             }
             app.plan_keeper();
             let at = fmt::now();

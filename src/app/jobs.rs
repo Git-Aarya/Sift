@@ -428,7 +428,13 @@ impl App {
         }
         let mut done = Some(done);
         self.ask(Role::Shell, ask, move |app, tell, _| {
-            if let (Tell::Done(o), Some(f)) = (tell, done.take()) {
+            // Something that other programs added to Windows can take the helper down.
+            let o = match tell {
+                Tell::Done(o) => o,
+                Tell::Gone => Outcome::unanswered(),
+                _ => return false,
+            };
+            if let Some(f) = done.take() {
                 f(app, o);
             }
             false

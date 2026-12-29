@@ -257,6 +257,14 @@ pub struct Outcome {
     pub sums: Vec<(PathBuf, String, String)>,
 }
 
+impl Outcome {
+    /// What came of something when the helper was gone before it could say anything.
+    pub fn unanswered() -> Self {
+        let text = "Windows didn\u{2019}t answer. Please try that again.".into();
+        Self { failed: vec![Failure { path: PathBuf::new(), text, denied: false }], ..Self::default() }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Failure {
     pub path: PathBuf,
@@ -515,7 +523,8 @@ pub struct Out(std::sync::Mutex<std::fs::File>);
 impl Out {
     fn new() -> Self {
         use std::os::windows::io::AsHandle;
-        use windows::Win32::Foundation::{CloseHandle, SetHandleInformation, HANDLE_FLAGS, HANDLE_FLAG_INHERIT};
+        use windows::Win32::Foundation::{CloseHandle, DuplicateHandle, SetHandleInformation, DUPLICATE_SAME_ACCESS, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT};
+        use windows::Win32::System::Threading::GetCurrentProcess;
         use windows::Win32::Storage::FileSystem::{
             CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
         };
@@ -546,6 +555,17 @@ impl Out {
                 if SetStdHandle(STD_OUTPUT_HANDLE, nul).is_ok() {
                     if let Some(orig) = old_out.filter(|o| !o.is_invalid() && *o != nul) {
                         let _ = CloseHandle(orig);
+                        // C libraries remember the number of the handle. The next file to be opened
+                        // would get it, so something that leads nowhere has to have it first.
+                        let again = || {
+                            let (me, mut h) = (GetCurrentProcess(), HANDLE::default());
+                            DuplicateHandle(me, nul, me, &mut h, 0, false, DUPLICATE_SAME_ACCESS).ok().map(|()| h)
+                        };
+                        for _ in 0..64 {
+                            if again().is_none_or(|h| h == orig) {
+                                break;
+                            }
+                        }
                     }
                 } else {
                     let _ = CloseHandle(nul);

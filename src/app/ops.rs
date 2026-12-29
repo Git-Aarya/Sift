@@ -1,6 +1,8 @@
 //! Everything that changes files, opens them, or goes through the clipboard.
 
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gfx::FxSet;
 
@@ -228,18 +230,34 @@ impl App {
         self.make_links(paths, to);
     }
     pub fn make_links(&mut self, paths: Vec<PathBuf>, to: PathBuf) {
-        for p in paths {
-            let at = fileops::free_name(&to.join(format!("{}.lnk", name_of(&p).trim_end_matches(['\\', ':']))));
-            let made = at.clone();
-            self.shell(Ask::Link { target: p, at }, move |app, o| {
-                if o.failed.is_empty() {
-                    app.want_paths(std::slice::from_ref(&made));
-                    app.did("creating a shortcut", Change::New(vec![made]));
-                } else {
+        // Two of them can have the same name, and none of them is there before all have one.
+        let named = move || {
+            let mut taken = std::collections::HashSet::new();
+            let mut free = |p: &PathBuf| {
+                let name = name_of(p).trim_end_matches(['\\', ':']).to_string();
+                (1..).map(|n| fileops::free_name(&to.join(if n == 1 { format!("{name}.lnk") } else { format!("{name} ({n}).lnk") }))).find(|at| taken.insert(path_key(at)))
+            };
+            paths.into_iter().filter_map(|p| free(&p).map(|at| (p, at))).collect::<Vec<_>>()
+        };
+        self.work.run(named, |app, links| {
+            // One step to undo, once the last one is there.
+            let (left, made) = (Rc::new(Cell::new(links.len())), Rc::new(RefCell::new(Vec::new())));
+            for (target, at) in links {
+                let (left, made, new) = (left.clone(), made.clone(), at.clone());
+                app.shell(Ask::Link { target, at }, move |app, o| {
+                    if o.failed.is_empty() {
+                        made.borrow_mut().push(new);
+                    }
                     app.say_failures("The shortcut couldn't be created", &o);
-                }
-            });
-        }
+                    left.set(left.get() - 1);
+                    let made = if left.get() == 0 { made.take() } else { Vec::new() };
+                    if !made.is_empty() {
+                        app.want_paths(&made);
+                        app.did(if made.len() == 1 { "creating a shortcut".into() } else { format!("creating {} shortcuts", made.len()) }, Change::New(made));
+                    }
+                });
+            }
+        });
     }
 
     // Copying and moving
@@ -442,7 +460,7 @@ impl App {
     fn ask_erase(&mut self, paths: Vec<PathBuf>, why: Option<&str>) {
         let n = things(&paths);
         let text = format!("{}{} can't be brought back afterwards.", why.map(|w| format!("{w} ")).unwrap_or_default(), capital(&n));
-        self.confirm("Delete for good?", &text, "Delete for good", move |app| {
+        self.confirm_next("Delete for good?", &text, "Delete for good", move |app| {
             let dirs: Vec<PathBuf> = paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
             app.start(format!("Deleting {n}"), glyph::DELETE, Ask::Erase(paths.clone()), move |app, o| {
                 app.touch(&dirs);
@@ -503,7 +521,7 @@ impl App {
                 // one, but Excel can't open that.
                 let own = p.extension().and_then(|e| crate::sys::fresh::body(&e.to_string_lossy().to_lowercase())).filter(|b| !b.is_empty());
                 let body = own.unwrap_or_else(|| if name.ends_with(".xlsx") { convert::blank_workbook() } else { Vec::new() });
-                std::fs::write(&p, body).map(|_| p).map_err(fileops::Error::from)
+                data::write_new(&p, &body).map_err(fileops::Error::from)
             },
             move |app, r| match r {
                 Ok(p) => {
@@ -860,6 +878,7 @@ impl App {
                     _ => {}
                 },
                 Tell::Done(o) => app.say_failures("That didn't work", &o),
+                Tell::Gone => app.say_failures("", &Outcome::unanswered()),
                 _ => {}
             }
             false
