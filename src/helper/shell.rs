@@ -85,6 +85,20 @@ pub fn run() {
                     }
                 });
             }
+            Ask::Play { path, from } => {
+                let (out, reading, stop) = (out.clone(), reading.clone(), Arc::new(AtomicBool::new(false)));
+                reading.lock().unwrap().insert(id, stop.clone());
+                std::thread::spawn(move || {
+                    let play = || convert::play(&path, from, &stop, |at, of| out.say(id, &Tell::Playing { at, of }));
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(play));
+                    reading.lock().unwrap().remove(&id);
+                    if !stop.load(Ordering::Relaxed) {
+                        let wrong = !matches!(made, Ok(Ok(())));
+                        let failed = wrong.then(|| Failure { path: path.clone(), text: "Windows can\u{2019}t play this sound.".into(), denied: false });
+                        out.say(id, &Tell::Done(Outcome { failed: failed.into_iter().collect(), ..Default::default() }));
+                    }
+                });
+            }
             // On a thread of its own, so it never waits behind a folder full of thumbnails.
             Ask::Look { path, w, h, page } => {
                 let out = out.clone();

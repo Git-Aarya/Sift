@@ -1,13 +1,17 @@
 //! Sound and video, with the encoders Windows has. They use the graphics chip where they can.
 
 use std::path::Path;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use windows::core::{Interface, HSTRING};
-use windows::Foundation::TimeSpan;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Imaging::BitmapDecoder;
+use windows::Media::Core::MediaSource;
 use windows::Media::Editing::*;
 use windows::Media::MediaProperties::*;
+use windows::Media::Playback::MediaPlayer;
 use windows::Media::Transcoding::{MediaTranscoder, TranscodeFailureReason};
 use windows::Storage::StorageFile;
 use windows_collections::IIterable;
@@ -29,6 +33,79 @@ pub fn length(p: &Path) -> Option<f64> {
     let video = props.GetVideoPropertiesAsync().and_then(|v| v.join()).and_then(|v| v.Duration()).map(|d| d.Duration).unwrap_or(0);
     let d = if video > 0 { video } else { props.GetMusicPropertiesAsync().and_then(|v| v.join()).and_then(|v| v.Duration()).map(|d| d.Duration).unwrap_or(0) };
     (d > 0).then(|| d as f64 / SECOND as f64)
+}
+
+/// Plays a sound from some second on, until it is over or `stop` is set. It says now and then which
+/// second it is at, and how many there are.
+pub fn play(p: &Path, from: f64, stop: &AtomicBool, mut tell: impl FnMut(f64, f64)) -> Result<()> {
+    struct Playing(MediaPlayer);
+    impl Drop for Playing {
+        fn drop(&mut self) {
+            let _ = self.0.Pause();
+            let _ = self.0.Close();
+        }
+    }
+    const READY: u8 = 1;
+    const OVER: u8 = 2;
+    const WRONG: u8 = 3;
+    super::runtime();
+    let player = Playing(MediaPlayer::new()?);
+    // The keys for music and the panel Windows has for it belong to music programs.
+    player.0.CommandManager()?.SetIsEnabled(false)?;
+    let state = Arc::new(AtomicU8::new(0));
+    let to = |n: u8| {
+        let s = state.clone();
+        move || s.fetch_max(n, Ordering::Relaxed)
+    };
+    let (ready, over, wrong) = (to(READY), to(OVER), to(WRONG));
+    player.0.MediaOpened(&TypedEventHandler::new(move |_, _| {
+        ready();
+        Ok(())
+    }))?;
+    player.0.MediaEnded(&TypedEventHandler::new(move |_, _| {
+        over();
+        Ok(())
+    }))?;
+    player.0.MediaFailed(&TypedEventHandler::new(move |_, _| {
+        wrong();
+        Ok(())
+    }))?;
+    let kind = match super::ext_of(p)?.as_str() {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" | "m4b" | "mp4" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "wma" => "audio/x-ms-wma",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        _ => "",
+    };
+    // It can still get another name or be deleted while it is played.
+    player.0.SetSource(&MediaSource::CreateFromStream(&stream::open(p, false)?, &HSTRING::from(kind))?)?;
+    let seconds = |t: TimeSpan| t.Duration as f64 / SECOND as f64;
+    let session = player.0.PlaybackSession()?;
+    let (start, mut playing, mut said) = (Instant::now(), false, Instant::now());
+    while !stop.load(Ordering::Relaxed) {
+        match state.load(Ordering::Relaxed) {
+            OVER => return Ok(()),
+            WRONG => return Err(unreadable()),
+            READY if !playing => {
+                if from > 0.0 {
+                    session.SetPosition(TimeSpan { Duration: (from * SECOND as f64) as i64 })?;
+                }
+                player.0.Play()?;
+                playing = true;
+            }
+            0 if start.elapsed() > Duration::from_secs(20) => return Err(unreadable()),
+            _ => {}
+        }
+        if playing && said.elapsed() > Duration::from_millis(200) {
+            said = Instant::now();
+            tell(seconds(session.Position()?), seconds(session.NaturalDuration()?));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
 }
 
 /// How many pixels the longer side of a video has.

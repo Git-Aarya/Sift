@@ -102,6 +102,8 @@ pub enum Ask {
     Thumb { path: PathBuf, size: u32 },
     /// A page of a document or a whole picture, no larger than the given box.
     Look { path: PathBuf, w: u32, h: u32, page: u32 },
+    /// Plays a sound from this second on.
+    Play { path: PathBuf, from: f64 },
     /// Properties such as length, dimensions and camera.
     Facts { path: PathBuf },
     /// What new names can be made of, for several files at once.
@@ -188,6 +190,8 @@ pub enum Tell {
     Picture { w: u32, h: u32, pages: u32 },
     /// There is no picture, or with `later` maybe only not yet.
     NoPicture { later: bool },
+    /// Which second a sound is at, and how many there are.
+    Playing { at: f64, of: f64 },
     Facts(Vec<(String, String)>),
     /// One list for each file, with as many texts as details were asked for. Empty is unknown.
     Details(Vec<Vec<String>>),

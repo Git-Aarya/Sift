@@ -39,6 +39,8 @@ mod part {
     pub const BYTES: u8 = 16;
     pub const HIDE: u8 = 17;
     pub const PLACE: u8 = 18;
+    pub const PLAY: u8 = 19;
+    pub const MOMENT: u8 = 20;
     /// The sheets of a table come from here on.
     pub const SHEETS: u8 = 100;
 }
@@ -51,6 +53,8 @@ const SMALL_HEAD: f32 = 40.0;
 const SMALL_FOOT: f32 = 31.0;
 /// The bar above the window's contents, which stays usable.
 const TITLE: f32 = 44.0;
+/// What a sound is played with.
+const PLAYER: f32 = 56.0;
 const MOST_ZOOM: f32 = 16.0;
 
 /// What is known about a file, as rows of a name and a value.
@@ -376,6 +380,10 @@ impl App {
             let at = if let Body::Table(g) = &v.body { g.at } else { 0 };
             self.draw_sheets(&names, at, tabs);
         }
+        if v.sound.is_some() && matches!(v.body, Body::Plain | Body::Picture(_)) {
+            let bar = r.cut_bottom(PLAYER);
+            self.draw_player(v, bar);
+        }
         v.area = r;
         let id = Wid::Look(BODY);
         match &mut v.body {
@@ -421,6 +429,31 @@ impl App {
         }
         if let Some(f) = foot {
             self.draw_foot(v, f, false);
+        }
+    }
+
+    /// The button that plays a sound, and where it is.
+    fn draw_player(&mut self, v: &View, mut r: Rect) {
+        let Some(s) = &v.sound else { return };
+        let ui = &mut self.ui;
+        ui.c.line_h(r.x, r.y, r.w, ui.t.border);
+        // Not from one end of a large window to the other.
+        r = r.center(r.w.min(560.0) - 28.0, r.h);
+        let b = r.cut_left(34.0).center(34.0, 34.0);
+        let (ch, tip) = if s.is_on() { (glyph::PAUSE, "Pause (P)") } else { (glyph::PLAY, "Play (P)") };
+        ui.icon_button(Wid::Look(PLAY), b, ch, 15.0, tip, true, false);
+        let (f, c) = (ui.f.small, ui.t.text2);
+        let (now, all) = (fmt::clock(s.at), if s.of > 0.0 { fmt::clock(s.of) } else { String::new() });
+        // As wide as the longest it can get, so that nothing moves while it plays.
+        let w = ui.c.measure(&all.replace(|c: char| c.is_ascii_digit(), "0"), f).max(26.0) + 4.0;
+        r.cut_left(6.0);
+        ui.c.text(&now, r.cut_left(w), f, Align::Right, c);
+        ui.c.text(&all, r.cut_right(w), f, Align::Left, c);
+        let line = r.inset(10.0, 0.0).center(r.w - 20.0, 24.0);
+        if s.of > 0.0 && line.w > 30.0 {
+            let id = Wid::Look(MOMENT);
+            ui.hit_with(id, line, Cursor::Hand, None);
+            super::chrome::draw_slider(ui, id, line, (s.at / s.of).clamp(0.0, 1.0) as f32);
         }
     }
 
@@ -739,6 +772,13 @@ impl App {
             FIT => self.look_zoom(0.0, None),
             PAGE_BACK => self.look_page(-1),
             PAGE_NEXT => self.look_page(1),
+            PLAY => self.look_play(),
+            MOMENT => {
+                let long = self.look.now.as_ref().and_then(|v| v.sound.as_ref()).map_or(0.0, |s| s.of);
+                if let Some((r, (x, _))) = self.ui.rect_of(Wid::Look(MOMENT)).zip(self.ui.mouse) {
+                    self.look_hear(super::chrome::slider_at(r, x) as f64 * long);
+                }
+            }
             OTHER => {
                 if let Some(h) = self.look.now.as_ref().and_then(|v| v.other) {
                     self.look_other(h);
@@ -993,6 +1033,10 @@ impl App {
             }
             _ => {}
         }
+        if let Some(s) = &v.sound {
+            let (tip, ch) = if s.is_on() { ("Pause", glyph::PAUSE) } else { ("Play", glyph::PLAY) };
+            items.push(Item::new(tip, ch, |app| app.look_click(PLAY)));
+        }
         if let Some(h) = v.other {
             let (ch, tip) = other_way(h);
             items.push(Item::new(tip, ch, |app| app.look_click(OTHER)));
@@ -1014,6 +1058,7 @@ impl App {
     pub fn look_key(&mut self, k: Key) -> bool {
         let plain = !k.ctrl && !k.alt && !k.shift;
         let paged = self.look.now.as_ref().is_some_and(|v| v.pages > 1);
+        let sound = self.look.now.as_ref().and_then(|v| v.sound.as_ref()).map(|s| s.at);
         let scroll = |app: &mut App, f: &dyn Fn(&mut Scroll)| {
             if let Some(v) = &mut app.look.now {
                 f(&mut v.scroll);
@@ -1022,6 +1067,8 @@ impl App {
         match k.code {
             0x1b | 0x20 if !k.ctrl && !k.alt => self.look.open = false,
             0x0d if plain => self.look_open(),
+            0x50 if plain && sound.is_some() => self.look_play(),
+            0x25 | 0x27 if k.ctrl && !k.alt && !k.shift && sound.is_some() => self.look_hear(sound.unwrap_or_default() + if k.code == 0x25 { -10.0 } else { 10.0 }),
             0x25 | 0x26 if plain => self.look_step(-1),
             0x27 | 0x28 if plain => self.look_step(1),
             0x21 | 0x22 if paged => self.look_page(if k.code == 0x21 { -1 } else { 1 }),

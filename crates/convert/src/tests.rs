@@ -503,6 +503,42 @@ fn web_pages() {
     assert!(read(&one(&pdf, "txt")).contains("Hello PDF"));
 }
 
+/// Silence, so that nobody hears the tests.
+fn silence(d: &Dir, ms: u32) -> PathBuf {
+    let size = 16 * ms;
+    let mut b = b"RIFF".to_vec();
+    b.extend((36 + size).to_le_bytes());
+    b.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    b.extend(8000u32.to_le_bytes());
+    b.extend(16000u32.to_le_bytes());
+    b.extend(b"\x02\0\x10\0data");
+    b.extend(size.to_le_bytes());
+    b.resize(b.len() + size as usize, 0);
+    d.file(&format!("silence {ms}.wav"), b)
+}
+
+#[test]
+fn listening() {
+    let d = Dir::new("listening");
+    let p = silence(&d, 1500);
+    let go_on = AtomicBool::new(false);
+    let mut heard = vec![];
+    play(&p, 0.0, &go_on, |at, of| heard.push((at, of))).unwrap();
+    assert!(heard.len() > 2 && heard.windows(2).all(|w| w[0].0 <= w[1].0), "{heard:?}");
+    assert!(heard.iter().all(|h| (h.1 - 1.5).abs() < 0.1), "{heard:?}");
+    // From somewhere in the middle, and only until someone has heard enough. The file can go.
+    let p = silence(&d, 60_000);
+    let (stop, mut first) = (AtomicBool::new(false), None);
+    play(&p, 20.0, &stop, |at, _| {
+        first.get_or_insert(at);
+        fs::remove_file(&p).unwrap_or_default();
+        stop.store(true, Ordering::Relaxed);
+    })
+    .unwrap();
+    assert!((20.0..22.0).contains(&first.unwrap()) && !p.exists(), "{first:?}");
+    assert!(play(&d.file("a.mp3", "no music"), 0.0, &go_on, |_, _| {}).is_err());
+}
+
 #[test]
 fn sound_and_video() {
     let d = Dir::new("media");

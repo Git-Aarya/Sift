@@ -137,6 +137,22 @@ pub struct Inside {
     pub bytes: Option<u64>,
 }
 
+/// A sound that can be listened to right here.
+#[derive(Default)]
+pub struct Sound {
+    /// What the helper plays it with, unless it is paused.
+    id: Option<u32>,
+    /// Which second it is at, and how many there are, once that is known.
+    pub at: f64,
+    pub of: f64,
+}
+
+impl Sound {
+    pub fn is_on(&self) -> bool {
+        self.id.is_some()
+    }
+}
+
 pub struct View {
     run: u32,
     pub of: Subject,
@@ -164,6 +180,7 @@ pub struct View {
     picture: Option<u32>,
     reading: Option<u32>,
     others: Vec<(Role, u32)>,
+    pub sound: Option<Sound>,
     cancel: Cancel,
     /// Where it can be read, and the folder that has it only for this.
     file: Option<PathBuf>,
@@ -256,6 +273,12 @@ fn tidy(list: Vec<(String, String)>) -> Vec<(String, String)> {
     out
 }
 
+/// "00:03:25" as a number.
+fn seconds(s: &str) -> Option<f64> {
+    let parts: Vec<f64> = s.split(':').map(|p| p.trim().parse().ok()).collect::<Option<_>>()?;
+    (parts.len() == 3).then(|| parts.iter().fold(0.0, |all, p| all * 60.0 + p))
+}
+
 /// "00:03:25" as people say it: "3:25".
 fn length(s: &str) -> String {
     let parts: Vec<u32> = s.split(':').map_while(|p| p.trim().parse().ok()).collect();
@@ -320,6 +343,7 @@ impl View {
             picture: None,
             reading: None,
             others: Vec::new(),
+            sound: None,
             cancel: Cancel::new(),
             file: None,
             held: None,
@@ -534,7 +558,8 @@ impl App {
     fn put_down(&mut self, v: Option<Box<View>>) {
         let Some(mut v) = v else { return };
         v.cancel.cancel();
-        let shell = v.picture.take().into_iter().chain(v.reading.take()).map(|id| (Role::Shell, id));
+        let sound = v.sound.take().and_then(|s| s.id);
+        let shell = v.picture.take().into_iter().chain(v.reading.take()).chain(sound).map(|id| (Role::Shell, id));
         for (role, id) in shell.chain(std::mem::take(&mut v.others)).collect::<Vec<_>>() {
             self.forget(role, id);
         }
@@ -610,6 +635,49 @@ impl App {
             Place::Cloud { account, .. } => self.cfg.accounts.iter().any(|a| a.id == *account && matches!(a.service, Service::Gmail | Service::Outlook | Service::Imap)),
             _ => false,
         }
+    }
+
+    /// Plays the sound that is looked at, or pauses it.
+    pub fn look_play(&mut self) {
+        let Some(v) = &mut self.look.now else { return };
+        let (run, Some(path), Some(s)) = (v.run, v.file.clone(), &mut v.sound) else { return };
+        if let Some(id) = s.id.take() {
+            return self.forget(Role::Shell, id);
+        }
+        // Once it is over it starts again.
+        let from = if s.of > 0.0 && s.at > s.of - 0.3 { 0.0 } else { s.at };
+        let id = self.ask(Role::Shell, Ask::Play { path, from }, move |app, tell, _| app.sound_came(run, tell));
+        if let Some(s) = self.look.view(run).and_then(|v| v.sound.as_mut()) {
+            (s.id, s.at) = (Some(id), from);
+        }
+    }
+
+    /// Goes to another second of it.
+    pub fn look_hear(&mut self, at: f64) {
+        let Some(s) = self.look.now.as_mut().and_then(|v| v.sound.as_mut()).filter(|s| s.of > 0.0) else { return };
+        s.at = at.clamp(0.0, s.of);
+        if s.is_on() {
+            self.look_play();
+            self.look_play();
+        }
+    }
+
+    fn sound_came(&mut self, run: u32, tell: Tell) -> bool {
+        let Some(v) = self.look.view(run) else { return false };
+        let Some(s) = &mut v.sound else { return false };
+        match tell {
+            Tell::Playing { at, of } => {
+                (s.at, s.of) = (at, if of > 0.0 { of } else { s.of });
+                return true;
+            }
+            Tell::Done(o) if o.failed.is_empty() => *s = Sound { of: s.of, ..Sound::default() },
+            tell => {
+                *s = Sound { of: s.of, ..Sound::default() };
+                let why = if let Tell::Done(o) = tell { o.failed.into_iter().next().map(|f| f.text) } else { None };
+                self.warn(why.unwrap_or_else(|| "The sound stopped.".into()));
+            }
+        }
+        false
     }
 
     /// Someone wants to see it although it has to be fetched first.
@@ -707,6 +775,9 @@ impl App {
         let Some(file) = v.file.clone() else { return };
         let (kind, ext) = (v.of.kind, v.of.ext().to_ascii_lowercase());
         let way = way(kind, &v.of.name);
+        if v.sound.is_none() && kind == Kind::Audio && way == Way::Picture {
+            v.sound = Some(Sound::default());
+        }
         if way == Way::Words && ext == b"log" {
             v.follow = true;
         }
@@ -728,6 +799,10 @@ impl App {
         } else if matches!(kind, Kind::Image | Kind::Video | Kind::Audio | Kind::Pdf | Kind::Document | Kind::Sheet | Kind::Slides | Kind::App | Kind::Installer | Kind::System | Kind::Font) {
             let id = self.ask(Role::Shell, Ask::Facts { path: file }, move |app, tell, _| {
                 if let (Tell::Facts(f), Some(v)) = (tell, app.look.view(run)) {
+                    let long = f.iter().find(|f| f.0 == "Length").and_then(|f| seconds(&f.1));
+                    if let (Some(s), Some(n)) = (v.sound.as_mut().filter(|s| s.of == 0.0), long) {
+                        s.of = n;
+                    }
                     v.facts = tidy(f);
                 }
                 false
@@ -1196,6 +1271,39 @@ mod tests {
         assert_eq!(f(&[("Length", "00:03:25")])[0].1, "3:25");
         assert_eq!(f(&[("Length", "00:00:07")])[0].1, "0:07");
         assert_eq!(f(&[("Length", "01:12:07")])[0].1, "1:12:07");
+    }
+
+    #[test]
+    fn a_sound_is_played_where_it_is_looked_at() {
+        let mut s = super::super::stage::Stage::new("play-sound", &["a.mp3", "b.txt"]);
+        s.0.here_mut().pick_only(0);
+        s.keys("Space");
+        s.until(|a| a.look.now.as_ref().is_some_and(|v| v.sound.is_some()));
+        s.settle();
+        let run = s.0.look.now.as_ref().unwrap().run;
+        let now = |s: &super::super::stage::Stage| s.0.look.now.as_ref().unwrap().sound.as_ref().map(|x| (x.is_on(), x.at, x.of)).unwrap();
+        // Nothing plays it in a test, which is said, and the button is one to play again.
+        s.keys("P");
+        s.settle();
+        assert_eq!((now(&s), s.0.toasts.last().unwrap().text()), ((false, 0.0, 0.0), "The sound stopped."));
+        s.0.look.now.as_mut().unwrap().sound.as_mut().unwrap().id = Some(7);
+        assert!(s.0.sound_came(run, Tell::Playing { at: 3.0, of: 200.0 }));
+        s.keys("P");
+        assert_eq!(now(&s), (false, 3.0, 200.0));
+        // Somewhere else in it, with the mouse and with keys.
+        let r = s.0.ui.rect_of(crate::ui::Wid::Look(20)).unwrap();
+        s.0.mouse_down(super::super::input::Mouse::Left, r.cx(), r.cy(), 1, Default::default());
+        s.0.mouse_up(super::super::input::Mouse::Left, r.cx(), r.cy(), Default::default());
+        assert!((now(&s).1 - 100.0).abs() < 1.0, "{:?}", now(&s));
+        s.keys("Ctrl+Right Ctrl+Right Ctrl+Left");
+        assert!((now(&s).1 - 110.0).abs() < 1.0);
+        assert!(!s.0.sound_came(run, Tell::Done(Default::default())));
+        assert_eq!(now(&s), (false, 0.0, 200.0));
+        // A text has none of that, and there P isn't a key.
+        s.keys("Right");
+        s.settle();
+        assert!(s.0.look.now.as_ref().unwrap().sound.is_none() && s.0.ui.rect_of(crate::ui::Wid::Look(20)).is_none());
+        assert_eq!((seconds("00:03:25"), seconds("3 minutes"), fmt::clock(3725.9), fmt::clock(65.0)), (Some(205.0), None, "1:02:05".into(), "1:05".into()));
     }
 
     #[test]
