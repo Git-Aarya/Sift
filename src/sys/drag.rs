@@ -250,7 +250,7 @@ impl IDropTarget_Impl for Target_Impl {
         let some = self.now.borrow_mut().take().is_some();
         unsafe {
             let may = *e;
-            let done = if some { self.to.dropped(data::read(d), p.x, p.y, Held::from(keys)) } else { Effect::None };
+            let done = if some { self.to.dropped(data::read(d, true), p.x, p.y, Held::from(keys)) } else { Effect::None };
             // Files are moved here, not by whoever is giving them away. Saying "moved" would make
             // some programs delete their copy a second time.
             *e = if done == Effect::Move { DROPEFFECT_NONE } else { allowed(done, may) };
@@ -299,7 +299,7 @@ mod tests {
             let paths: Vec<PathBuf> = vec!["C:\\a b.txt".into(), "C:\\é".into()];
             let d: IDataObject = Files { drop: data::hdrop(&paths), kept: RefCell::default() }.into();
             assert!(data::usable(&d));
-            assert_eq!(data::read(&d), Data::Files { paths, cut: false });
+            assert_eq!(data::read(&d, true), Data::Files { paths, cut: false });
             // Other formats are kept, as the drag image needs them to be.
             let f = FORMATETC { cfFormat: 0xc123, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
             assert_eq!(d.QueryGetData(&f), DV_E_FORMATETC);

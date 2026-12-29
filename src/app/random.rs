@@ -251,7 +251,7 @@ impl Round {
             Deed::Drop(x, y, n, held) => {
                 let data = match n {
                     0 => Data::Text("Some words\nfrom elsewhere".into()),
-                    1 => Data::Loose(vec![("mail.txt".into(), b"hello".to_vec()), ("..\\up.txt".into(), b"no".to_vec())]),
+                    1 => Data::Loose(crate::sys::loose::Loose::memory(&[("mail.txt", b"hello"), ("..\\up.txt", b"no"), ("In\\two.txt", b"2")])),
                     2 => Data::Link { url: "https://example.com/a?b".into(), title: "A / page: \"1\"".into() },
                     n => Data::Files { paths: self.files(n - 2), cut: false },
                 };

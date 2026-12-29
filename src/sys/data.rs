@@ -14,6 +14,7 @@ use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::*;
 use windows::Win32::UI::Shell::*;
 
+use super::loose::Loose;
 use super::png;
 use super::wide::{until_null, Wide};
 
@@ -27,9 +28,8 @@ pub enum Data {
         /// Cut rather than copied, so pasting moves them.
         cut: bool,
     },
-    /// Files that exist only inside another program, such as attachments in Outlook: names, and
-    /// what is in them.
-    Loose(Vec<(String, Vec<u8>)>),
+    /// Files that exist only inside another program, such as attachments in Outlook.
+    Loose(Loose),
     /// A picture, as the bytes of a PNG file.
     Picture(Vec<u8>),
     Link { url: String, title: String },
@@ -165,15 +165,15 @@ pub fn text() -> Option<String> {
 
 /// What is on the clipboard. Needs OLE on this thread.
 pub fn get() -> Data {
-    unsafe { OleGetClipboard().map(|d| read(&d)).unwrap_or_default() }
+    unsafe { OleGetClipboard().map(|d| read(&d, false)).unwrap_or_default() }
 }
 
-fn etc(f: u16, index: i32, tymed: TYMED) -> FORMATETC {
+pub(super) fn etc(f: u16, index: i32, tymed: TYMED) -> FORMATETC {
     FORMATETC { cfFormat: f, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: index, tymed: tymed.0 as u32 }
 }
 
 /// One format as bytes.
-unsafe fn fetch(d: &IDataObject, f: u16, index: i32) -> Option<Vec<u8>> {
+pub(super) unsafe fn fetch(d: &IDataObject, f: u16, index: i32) -> Option<Vec<u8>> {
     let either = TYMED(TYMED_HGLOBAL.0 | TYMED_ISTREAM.0);
     // Some programs only answer when asked for exactly the one way they support.
     let mut m = [either, TYMED_HGLOBAL, TYMED_ISTREAM].into_iter().find_map(|t| d.GetData(&etc(f, index, t)).ok())?;
@@ -237,18 +237,16 @@ pub fn usable(d: &IDataObject) -> bool {
     all.iter().any(|f| unsafe { has(d, *f) })
 }
 
-pub fn read(d: &IDataObject) -> Data {
+/// What it is, whether it was `dropped` on the window just now or is on the clipboard.
+pub fn read(d: &IDataObject, dropped: bool) -> Data {
     unsafe {
         let files = paths(d);
         if !files.is_empty() {
             let effect = fetch(d, effect_format(), -1).filter(|b| b.len() >= 4).map(|b| u32::from_le_bytes(b[..4].try_into().unwrap())).unwrap_or(0);
             return Data::Files { paths: files, cut: effect & DROPEFFECT_MOVE.0 != 0 && effect & DROPEFFECT_COPY.0 == 0 };
         }
-        if let Some(b) = fetch(d, format(w!("FileGroupDescriptorW")), -1) {
-            let loose = loose(d, &b);
-            if !loose.is_empty() {
-                return Data::Loose(loose);
-            }
+        if let Some(loose) = if dropped { Loose::dropped(d) } else { Loose::copied(d) } {
+            return Data::Loose(loose);
         }
         if let Some(png) = fetch(d, format(w!("PNG")), -1).filter(|b| b.starts_with(b"\x89PNG")) {
             return Data::Picture(png);
@@ -270,28 +268,6 @@ pub fn read(d: &IDataObject) -> Data {
             _ => Data::Nothing,
         }
     }
-}
-
-/// Files out of another program's memory.
-unsafe fn loose(d: &IDataObject, list: &[u8]) -> Vec<(String, Vec<u8>)> {
-    const ONE: usize = std::mem::size_of::<FILEDESCRIPTORW>();
-    let contents = format(w!("FileContents"));
-    let n = list.get(..4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())) as usize;
-    let mut out = Vec::new();
-    for i in 0..n.min(2000) {
-        let Some(b) = list.get(4 + i * ONE..4 + (i + 1) * ONE) else { break };
-        let f: FILEDESCRIPTORW = std::ptr::read_unaligned(b.as_ptr() as *const _);
-        let (attrs, raw) = (f.dwFileAttributes, f.cFileName);
-        // Never outside the folder it is dropped on, whatever the other program says.
-        let name = until_null(&raw).rsplit(['\\', '/']).next().unwrap_or_default().trim().to_string();
-        if name.is_empty() || attrs & 0x10 != 0 {
-            continue;
-        }
-        if let Some(b) = fetch(d, contents, i as i32) {
-            out.push((name, b));
-        }
-    }
-    out
 }
 
 /// A Windows bitmap without its file header, as a PNG file.
@@ -381,7 +357,7 @@ pub fn name_for(text: &str) -> (&'static str, String) {
     ("txt", text.into())
 }
 
-/// Saves data that isn't files yet into a folder. Returns what was made.
+/// Saves a picture, a text or a link into a folder. Returns what was made.
 pub fn save(d: Data, dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let put = |name: &str, b: &[u8]| {
         let p = fileops::free_name(&dir.join(name));
@@ -400,14 +376,6 @@ pub fn save(d: Data, dir: &Path) -> std::io::Result<Vec<PathBuf>> {
                 name = "Link".into();
             }
             vec![put(&format!("{name}.url"), format!("[InternetShortcut]\r\nURL={url}\r\n").as_bytes())?]
-        }
-        Data::Loose(files) => {
-            let mut out = Vec::new();
-            for (name, b) in files {
-                let clean: String = name.chars().map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c }).collect();
-                out.push(put(&clean, &b)?);
-            }
-            out
         }
         _ => Vec::new(),
     })
@@ -516,10 +484,6 @@ mod tests {
     fn saving_never_leaves_the_folder() {
         let dir = std::env::temp_dir().join(format!("data-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let made = save(Data::Loose(vec![("a:b?.txt".into(), b"1".to_vec()), ("a_b_.txt".into(), b"2".to_vec())]), &dir).unwrap();
-        assert!(made.iter().all(|p| p.parent() == Some(dir.as_path()) && p.exists()));
-        assert_eq!(made.len(), 2);
-        assert_ne!(made[0], made[1]);
         let link = save(Data::Link { url: "https://x.y/".into(), title: "A / B: C".into() }, &dir).unwrap();
         assert_eq!(link[0].file_name().unwrap(), "A B C.url");
         std::fs::remove_dir_all(&dir).unwrap();

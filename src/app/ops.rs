@@ -13,8 +13,9 @@ use super::run::path_key;
 use super::undo::Change;
 use super::{thumbs, App, Focus, Rename};
 use crate::cmd::Cmd;
-use crate::helper::{Ask, Classic, Handler, Outcome, Role, Tell};
+use crate::helper::{Ask, Classic, Failure, Handler, Outcome, Role, Tell};
 use crate::sys::data::{self, Data};
+use crate::sys::loose::Loose;
 use crate::sys::{list, reg};
 use crate::ui::glyph;
 
@@ -164,9 +165,32 @@ impl App {
         }
     }
 
+    /// Copies files out of another program, with the progress in sight.
+    fn take_out(&mut self, files: Loose, to: PathBuf) {
+        let what = things(&files.names());
+        let cancel = connect::Cancel::new();
+        let id = self.own_job(format!("Copying {what} to {}", self.names().title(&Place::Folder(to.clone()))), glyph::COPY, cancel.clone());
+        self.work.slow(move |tx| {
+            let r = files.save(&to, &|| cancel.is_cancelled(), &mut |p, now| {
+                let now = name_of(now);
+                tx.send(move |app| app.job_progress(id, p, now));
+            });
+            tx.send(move |app| {
+                app.end_job(id);
+                let failed = r.failed.into_iter().map(|(path, e)| Failure { path, text: e.to_string(), denied: false }).collect();
+                let done = r.made.into_iter().map(|p| (p.clone(), p)).collect();
+                app.transferred(format!("copying {what}"), false, to, Outcome { done, failed, files: r.files, bytes: r.bytes, stopped: r.stopped, ..Default::default() });
+            });
+        });
+    }
+
     /// Makes files out of pasted or dropped text, pictures and links.
     pub fn save_data(&mut self, d: Data, to: PathBuf) {
-        let loose = matches!(d, Data::Loose(_) | Data::Link { .. });
+        let d = match d {
+            Data::Loose(files) => return self.take_out(files, to),
+            d => d,
+        };
+        let named = matches!(d, Data::Link { .. });
         self.work.run(
             move || data::save(d, &to),
             move |app, r| match r {
@@ -174,7 +198,7 @@ impl App {
                     app.want_paths(&made);
                     // Something with a made-up name should get a better one.
                     let pane = app.here_mut();
-                    if !loose && !pane.want.is_empty() {
+                    if !named && !pane.want.is_empty() {
                         pane.want_rename = true;
                     }
                     app.did(format!("pasting {}", things(&made)), Change::New(made));
@@ -920,6 +944,21 @@ mod tests {
         let warned = |a: &App| a.toasts.iter().any(|t| t.text().starts_with("Notepad"));
         assert!(!warned(&s.0));
         s.until(warned);
+    }
+
+    #[test]
+    fn files_out_of_other_programs_arrive_with_their_folders() {
+        let mut s = crate::app::stage::Stage::new("take-out", &["mail.txt"]);
+        let files = || Data::Loose(Loose::memory(&[("mail.txt", b"new"), ("Trip\\one.txt", b"1"), ("Trip\\Day 2\\two.txt", b"2")]));
+        s.0.set_clip(files());
+        s.0.paste();
+        s.until(|a| a.jobs.is_empty() && !a.undo.is_empty());
+        s.settle();
+        assert_eq!(s.on_disk(), ["Trip\\Day 2\\two.txt = 2", "Trip\\one.txt = 1", "mail (2).txt = new", "mail.txt = mail.txt"]);
+        assert_eq!(s.0.here().chosen_paths(), [s.1.join("Trip"), s.1.join("mail (2).txt")]);
+        s.0.undo();
+        s.settle();
+        assert_eq!(s.on_disk(), ["mail.txt = mail.txt"]);
     }
 
     #[test]

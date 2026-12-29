@@ -10,6 +10,7 @@ pub mod kind;
 pub mod list;
 pub mod lnk;
 pub mod locks;
+pub mod loose;
 pub mod office;
 pub mod png;
 pub mod reg;
