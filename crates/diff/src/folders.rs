@@ -184,7 +184,7 @@ fn compare(
         (None, _) => return Ok(OnlyRight),
         _ => return Ok(OnlyLeft),
     };
-    let (x, y) = a.side.zip(b.side).ok_or("The details couldn't be read.")?;
+    let (x, y) = a.side.zip(b.side).ok_or("The details couldn\u{2019}t be read.")?;
     if a.dir() != b.dir() {
         return Err("A file on one side and a folder on the other.");
     }
@@ -192,7 +192,7 @@ fn compare(
         if a.link != b.link {
             return Ok(Different);
         }
-        let read = |i: &Item| fs::read_link(&i.path).map_err(|_| "The link couldn't be read.");
+        let read = |i: &Item| fs::read_link(&i.path).map_err(|_| "The link couldn\u{2019}t be read.");
         return Ok(if read(a)?.as_os_str() == read(b)?.as_os_str() {
             Same
         } else {
@@ -206,7 +206,7 @@ fn compare(
         } else if x.size != y.size {
             Ok(Different)
         } else {
-            Err("Only in the cloud, so its contents weren't compared.")
+            Err("Only in the cloud, so its contents weren\u{2019}t compared.")
         };
     }
     if a.dir() {
@@ -218,7 +218,7 @@ fn compare(
     if likely && !how.contents {
         return Ok(Same);
     }
-    let same = bytes(&a.path, &b.path, buffer, stop).map_err(|_| "One of the two couldn't be read.")?;
+    let same = bytes(&a.path, &b.path, buffer, stop).map_err(|_| "One of the two couldn\u{2019}t be read.")?;
     Ok(if same { Same } else { Different })
 }
 
@@ -303,7 +303,7 @@ pub fn folders(
                     {
                         check(stop)?;
                         entry.state = State::Unclear;
-                        entry.why = Some("The folder couldn't be opened.".into())
+                        entry.why = Some("The folder couldn\u{2019}t be opened.".into())
                     }
                 }
                 out.push(entry)
@@ -347,7 +347,7 @@ mod tests {
         );
         assert_eq!(
             compare_pair(item(flags, 4, 1), item(0, 4, 20_000_002)),
-            Err("Only in the cloud, so its contents weren't compared.")
+            Err("Only in the cloud, so its contents weren\u{2019}t compared.")
         );
         assert_eq!(
             compare_pair(item(flags, 4, 1), item(0, 3, 1)),
