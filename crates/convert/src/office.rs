@@ -1,14 +1,16 @@
 //! Word, Excel and PowerPoint, when they are installed. They run invisibly with macros off, open
 //! files read-only, and are always closed again. A copy someone is working in is never touched.
 
-use std::path::Path;
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use windows::core::{BOOL, BSTR, GUID, HRESULT, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use windows::core::{w, BOOL, BSTR, GUID, HRESULT, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, E_ABORT, HANDLE, HWND, LPARAM, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+use windows::Win32::System::Threading::{CreateMutexW, OpenProcess, ReleaseMutex, TerminateProcess, WaitForSingleObject, PROCESS_TERMINATE};
 use windows::Win32::System::Variant::{VARIANT, VT_DISPATCH};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -91,10 +93,69 @@ impl Drop for Quit {
     }
 }
 
+/// Before Word turns a PDF into a document it says so and waits for an answer, in a window of a
+/// helper of its own that knows nothing about being used invisibly. This is the tick "Don't show
+/// this message again" in that window. It is only there while Word opens the file, as it's not up
+/// to us what Word says to people who open a PDF with it.
+struct Hush {
+    key: HSTRING,
+    old: Option<u32>,
+    turn: HANDLE,
+}
+const WARNING: PCWSTR = w!("DisableConvertPdfWarning");
+
+impl Hush {
+    fn new(given_up: &AtomicBool) -> Res<Hush> {
+        unsafe {
+            // One after another, or the first to be done would bring the message back for the rest.
+            let turn = CreateMutexW(None, false, w!("Local\\Sift opens a PDF with Word"))?;
+            while WaitForSingleObject(turn, 100) == WAIT_TIMEOUT {
+                if given_up.load(Ordering::Relaxed) {
+                    let _ = CloseHandle(turn);
+                    return Err(E_ABORT.into());
+                }
+            }
+            let key = HSTRING::from(format!("Software\\Microsoft\\Office\\{}.0\\Word\\Options", version()));
+            let (mut old, mut len) = (0u32, 4u32);
+            let known = RegGetValueW(HKEY_CURRENT_USER, &key, WARNING, RRF_RT_REG_DWORD, None, Some(&mut old as *mut _ as _), Some(&mut len)).is_ok();
+            let hush = Hush { key, old: known.then_some(old), turn };
+            hush.set(1);
+            Ok(hush)
+        }
+    }
+    fn set(&self, to: u32) {
+        let _ = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &self.key, WARNING, REG_DWORD.0, Some(&to as *const _ as _), 4) };
+    }
+}
+impl Drop for Hush {
+    fn drop(&mut self) {
+        match self.old {
+            Some(old) => self.set(old),
+            None => {
+                let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &self.key, WARNING) };
+            }
+        }
+        unsafe {
+            let _ = ReleaseMutex(self.turn);
+            let _ = CloseHandle(self.turn);
+        }
+    }
+}
+
+/// Which Word is installed, such as 16.
+fn version() -> u32 {
+    let (mut buf, mut len) = ([0u16; 64], 128u32);
+    let r = unsafe { RegGetValueW(HKEY_CLASSES_ROOT, w!("Word.Application\\CurVer"), None, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as _), Some(&mut len)) };
+    let text = String::from_utf16_lossy(&buf[..(len as usize / 2).min(buf.len())]);
+    let number = text.trim_end_matches('\0').rsplit('.').next().and_then(|n| n.parse().ok());
+    number.filter(|_| r.is_ok()).unwrap_or(16)
+}
+
 /// A password nobody uses. Files without one ignore it, and files with one fail instead of asking.
 const NO_PASSWORD: &str = "\u{1}none";
 
-fn word(src: &Path, out: &Path, to: &str, window: &mpsc::Sender<String>) -> Res<()> {
+fn word(src: &Path, out: &Path, to: &str, window: &mpsc::Sender<String>, given_up: &AtomicBool) -> Res<()> {
+    let hush = if src.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) { Some(Hush::new(given_up)?) } else { None };
     let app = Obj::start("Word.Application")?;
     let _quit = Quit(app.clone(), true);
     // The title is how its window is found again if it has to be stopped.
@@ -108,6 +169,7 @@ fn word(src: &Path, out: &Path, to: &str, window: &mpsc::Sender<String>) -> Res<
         "Open",
         vec![("FileName", text(src)), ("ConfirmConversions", false.into()), ("ReadOnly", true.into()), ("AddToRecentFiles", false.into()), ("PasswordDocument", NO_PASSWORD.into()), ("Visible", false.into())],
     )?)?;
+    drop(hush);
     let r = if to == "pdf" {
         // With links and bookmarks from the headings.
         doc.call("ExportAsFixedFormat", vec![("OutputFileName", text(out)), ("ExportFormat", 17.into()), ("OpenAfterExport", false.into()), ("CreateBookmarks", 1.into())])
@@ -169,6 +231,28 @@ fn powerpoint(src: &Path, out: &Path, to: &str) -> Res<()> {
     r.map(|_| ())
 }
 
+/// Office gets a copy to work with. Word remembers a file it was stopped with and asks about it the
+/// next time, and PowerPoint would hand over the very presentation that someone has open.
+fn own_copy(src: &Path, out: &Path) -> Result<PathBuf> {
+    let src = std::path::absolute(src)?;
+    // The pictures of a web page are next to it.
+    if src.extension().is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm")) {
+        return Ok(src);
+    }
+    let dir = super::parent(out).join("from");
+    std::fs::create_dir_all(&dir)?;
+    // With its own name, which documents can mention.
+    let to = dir.join(src.file_name().ok_or_else(super::bad)?);
+    std::fs::copy(&src, &to)?;
+    let mut rights = std::fs::metadata(&to)?.permissions();
+    if rights.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        rights.set_readonly(false);
+        std::fs::set_permissions(&to, rights)?;
+    }
+    Ok(to)
+}
+
 fn explain(e: windows::core::Error, app: &str) -> Error {
     match e.code() {
         // Whatever Office itself had to say was lost with the details, so guess the usual reason.
@@ -185,15 +269,17 @@ pub fn convert(engine: Engine, src: &Path, out: &Path, to: &str, c: &Control) ->
         _ => "Word",
     };
     (c.progress)(-1.0);
-    let (src, dest, kind) = (std::path::absolute(src)?, out.to_path_buf(), to.to_string());
+    let (src, dest, kind) = (own_copy(src, out)?, out.to_path_buf(), to.to_string());
     let (done, wait) = mpsc::channel();
     let (window, title) = mpsc::channel();
+    let given_up = Arc::new(AtomicBool::new(false));
+    let stopped = given_up.clone();
     // On a thread of its own, since a call into Office only returns when Office feels like it.
     std::thread::spawn(move || {
         let r = match engine {
             Engine::Excel => excel(&src, &dest, &kind, &window),
             Engine::PowerPoint => powerpoint(&src, &dest, &kind),
-            _ => word(&src, &dest, &kind, &window),
+            _ => word(&src, &dest, &kind, &window, &stopped),
         };
         let _ = done.send(r);
     });
@@ -206,6 +292,7 @@ pub fn convert(engine: Engine, src: &Path, out: &Path, to: &str, c: &Control) ->
         }
         let late = start.elapsed() > Duration::from_secs(600);
         if late || c.check().is_err() {
+            given_up.store(true, Ordering::Relaxed);
             if let Some(t) = title.try_iter().last() {
                 stop(&t);
             }
