@@ -484,9 +484,14 @@ impl App {
         let keys = self.keys.label(Cmd::Search).replace('+', " ");
         let f = self.ui.f.tiny;
         let kw = self.ui.c.measure(&keys, f);
-        let key = b.cut_right(kw);
-        self.ui.c.text(&keys, key, f, gfx::Align::Left, c3);
-        self.ui.text("Search everything", b, c3);
+        let label = "Search everything";
+        let lw = self.ui.c.measure(label, self.ui.f.body);
+        if !keys.is_empty() && lw + kw + 8.0 <= b.w {
+            let key = b.cut_right(kw);
+            b.cut_right(8.0);
+            self.ui.c.text(&keys, key, f, gfx::Align::Left, c3);
+        }
+        self.ui.text(label, b, c3);
 
         let mut foot = r.cut_bottom(44.0).inset(12.0, 6.0);
         foot.w -= 4.0;
