@@ -293,7 +293,21 @@ pub(crate) fn contains(name: &[u8], word: &str) -> bool {
             .windows(needle.len())
             .any(|v| v.eq_ignore_ascii_case(needle));
     }
-    String::from_utf8_lossy(name).to_lowercase().contains(word)
+    let low = String::from_utf8_lossy(name).to_lowercase();
+    low.contains(word) || name.iter().any(|b| matches!(b, 0xcc | 0xcd)) && composed(&low).contains(word)
+}
+
+/// Letters and their accents as one character each. Names that come from a Mac have them apart.
+fn composed(s: &str) -> String {
+    use windows::Win32::Globalization::{NormalizationC, NormalizeString};
+    let wide: Vec<u16> = s.encode_utf16().collect();
+    let mut out = vec![0; wide.len() + 8];
+    // It never gets longer in this direction, except for a few rare signs.
+    let n = unsafe { NormalizeString(NormalizationC, &wide, Some(&mut out)) };
+    if n <= 0 {
+        return s.into();
+    }
+    String::from_utf16_lossy(&out[..n as usize])
 }
 impl Query {
     pub fn parse(
@@ -311,7 +325,10 @@ impl Query {
             if original.is_empty() {
                 continue;
             }
-            let word = original.to_lowercase();
+            let mut word = original.to_lowercase();
+            if !word.is_ascii() {
+                word = composed(&word);
+            }
             if let Some((key, value)) = word.split_once(':') {
                 match key {
                     "ext" => {
@@ -565,6 +582,17 @@ mod tests {
         use About::*;
         for (s, about) in [("a", Name), ("-a", Name), ("in:b", Name), ("x\\y", Name), ("foo:bar", Name), ("kind:cow", Name), ("kind:image", Kind), ("*.pdf", Kind), ("is:file", Kind), ("size:>1kb", Size), ("date:may", Date), ("text:a", Text), ("is:hidden", Hidden)] {
             assert_eq!(q(s).about(), about, "{s}")
+        }
+    }
+
+    #[test]
+    fn accents_apart_or_together() {
+        let (one, two) = ("caf\u{e9}.txt", "Cafe\u{301}.txt");
+        for typed in ["\u{e9}", "e\u{301}", "CAF\u{c9}"] {
+            let q = Query::parse(typed, 0, |_| None, |_| 0);
+            assert!(q.matches(one.as_bytes(), b"txt", 1, 1, 0), "{typed}");
+            assert!(q.matches(two.as_bytes(), b"txt", 1, 1, 0), "{typed}");
+            assert!(!q.matches(b"cafe.txt", b"txt", 1, 1, 0));
         }
     }
 }
