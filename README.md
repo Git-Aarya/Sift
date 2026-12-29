@@ -55,7 +55,7 @@ Your files aren't only on your PC. Sift puts your cloud drives, your mail and yo
 - **One search.** <kbd>Ctrl</kbd> <kbd>K</kbd> finds what is in your accounts together with what is on your PC
 - **Safe.** You sign in in your browser, Sift never sees your Google or Microsoft password, and it can only read until you allow changes
 
-Google, Microsoft and GitHub need a free setup once: [how to connect](#accounts). These connections pass their tests, but Google and Microsoft haven't been tried with real accounts yet. If something doesn't work, [open an issue](https://github.com/Git-Aarya/Sift/issues/new/choose).
+Google, Microsoft and GitHub need a free setup once: [how to connect](#accounts). All of this passes its tests, but nobody has signed in with a real account yet. If something doesn't work, [open an issue](https://github.com/Git-Aarya/Sift/issues/new/choose).
 
 ## What it does
 
