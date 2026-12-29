@@ -7,10 +7,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use connect::{Cancel, Item};
 use gfx::{hash_of, Bitmap, FxMap};
 
 use super::pane::Pane;
-use super::App;
+use super::place::Place;
+use super::{copies, App};
 use crate::helper::{Ask, Role, Tell};
 use crate::sys::kind::Kind;
 use crate::sys::list::{Listing, CLOUD_ONLY};
@@ -21,6 +23,10 @@ const ROOM: usize = 24 << 20;
 const MOST: usize = 4000;
 /// Requests that are out at the same time. Enough to keep all threads of the helper busy.
 const OUT: usize = 16;
+/// The same for a phone. It answers one at a time, and the second one is there to follow at once.
+const CROSSING: usize = 2;
+/// Phones have one small picture of each photo, so it is only read once.
+const PHONE_SIZE: f32 = 256.0;
 /// Sizes in pixels. With a few fixed ones, dragging the size slider doesn't make every picture
 /// again at each step.
 const SIZES: [u32; 10] = [24, 32, 48, 64, 96, 128, 192, 256, 384, 512];
@@ -55,8 +61,10 @@ struct Thumb {
 }
 
 enum State {
-    /// Asked for under this number.
-    Coming(u32),
+    /// Asked for under this number. What came from a phone is in a file until it has been read.
+    Coming(u32, Option<PathBuf>),
+    /// On its way from a phone, under this number.
+    Crossing(u32, Cancel),
     /// There is none. Files that are still being written get another try.
     Missing { again: Option<f64> },
     Here { art: Art, since: f64 },
@@ -71,8 +79,14 @@ pub struct Art {
 
 struct Wish {
     key: Key,
-    path: PathBuf,
-    icon: bool,
+    of: Of,
+}
+
+/// What a picture is made from.
+enum Of {
+    File { path: PathBuf, icon: bool },
+    /// A photo on a phone or camera, which has a small picture of it.
+    Phone { account: String, item: Box<Item> },
 }
 
 /// What a file is shown as.
@@ -115,6 +129,13 @@ impl Thumbs {
     /// when it isn't here.
     pub fn get(&mut self, p: &Pane, i: usize, want: Want, px: f32, now: f64) -> Option<(Art, f32)> {
         let e = &p.list.entries[i];
+        if let (Place::Cloud { account, .. }, Some(item), true) = (&p.place, p.list.remote.get(i), p.caps.pictures) {
+            if want != Want::Thumb || !matches!(e.kind, Kind::Image | Kind::Video) {
+                return None;
+            }
+            let of = || Of::Phone { account: account.clone(), item: Box::new(item.clone()) };
+            return self.look(hash_of(&(account, &item.id, e.modified, e.size)), of, want, PHONE_SIZE, now);
+        }
         if !p.on_disk() || (e.attrs & CLOUD_ONLY != 0 && want != Want::TypeIcon) {
             // Reading a file that is only in the cloud would download all of it.
             return None;
@@ -124,15 +145,15 @@ impl Thumbs {
             Want::TypeIcon => hash_of(&p.list.ext(i).to_ascii_lowercase()),
             _ => contents(&p.list, i),
         };
-        self.look(file, || p.list.path(i), want, px, now)
+        self.look(file, || Of::File { path: p.list.path(i), icon: want != Want::Thumb }, want, px, now)
     }
 
     /// The same for a file that isn't in a list.
     pub fn of(&mut self, path: &Path, stamp: i64, want: Want, px: f32, now: f64) -> Option<(Art, f32)> {
-        self.look(hash_of(&(path.as_os_str().as_encoded_bytes(), stamp)), || path.to_path_buf(), want, px, now)
+        self.look(hash_of(&(path.as_os_str().as_encoded_bytes(), stamp)), || Of::File { path: path.to_path_buf(), icon: want != Want::Thumb }, want, px, now)
     }
 
-    fn look(&mut self, file: u64, path: impl FnOnce() -> PathBuf, want: Want, px: f32, now: f64) -> Option<(Art, f32)> {
+    fn look(&mut self, file: u64, of: impl FnOnce() -> Of, want: Want, px: f32, now: f64) -> Option<(Art, f32)> {
         let size = *SIZES.iter().find(|&&s| s as f32 >= px - 0.5).unwrap_or(&SIZES[SIZES.len() - 1]);
         let key = (hash_of(&(file, want as u8)), size);
         if let Some(t) = self.all.get_mut(&key) {
@@ -140,10 +161,10 @@ impl Thumbs {
             return match &t.state {
                 State::Here { art, since } => Some((art.clone(), ((now - since) / FADE).clamp(0.0, 1.0) as f32)),
                 // Better slightly blurred than gone for a moment.
-                State::Coming(_) => self.other(key),
+                State::Coming(..) | State::Crossing(..) => self.other(key),
                 State::Missing { again } => {
                     match *again {
-                        Some(at) if at <= now => self.wishes.push(Wish { key, path: path(), icon: want != Want::Thumb }),
+                        Some(at) if at <= now => self.wishes.push(Wish { key, of: of() }),
                         Some(at) => self.again = Some(self.again.map_or(at, |a| a.min(at))),
                         None => {}
                     }
@@ -151,7 +172,7 @@ impl Thumbs {
                 }
             };
         }
-        self.wishes.push(Wish { key, path: path(), icon: want != Want::Thumb });
+        self.wishes.push(Wish { key, of: of() });
         self.other(key)
     }
 
@@ -223,7 +244,7 @@ impl Thumbs {
 
     /// Lets go of those that weren't seen for the longest, but of nothing that is on screen.
     fn make_room(&mut self, bytes: usize, count: usize) {
-        let mut old: Vec<(u32, Key)> = self.all.iter().filter(|(_, t)| t.used != self.frame && !matches!(t.state, State::Coming(_))).map(|(k, t)| (self.frame.wrapping_sub(t.used), *k)).collect();
+        let mut old: Vec<(u32, Key)> = self.all.iter().filter(|(_, t)| t.used != self.frame && !matches!(t.state, State::Coming(..) | State::Crossing(..))).map(|(k, t)| (self.frame.wrapping_sub(t.used), *k)).collect();
         old.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         for (_, k) in old {
             if self.bytes <= bytes && self.all.len() <= count {
@@ -244,18 +265,32 @@ impl App {
     pub fn fetch_thumbs(&mut self) {
         let t = &mut self.thumbs;
         if t.out > 0 {
-            let gone: Vec<(Key, u32)> = t.all.iter().filter(|(_, v)| v.used != t.frame).filter_map(|(k, v)| if let State::Coming(id) = v.state { Some((*k, id)) } else { None }).collect();
-            for (key, id) in gone {
-                self.thumbs.all.remove(&key);
+            let gone: Vec<Key> = t.all.iter().filter(|(_, v)| v.used != t.frame && matches!(v.state, State::Coming(..) | State::Crossing(..))).map(|(k, _)| *k).collect();
+            for key in gone {
                 self.thumbs.out -= 1;
-                self.forget(Role::Shell, id);
+                match self.thumbs.all.remove(&key).map(|v| v.state) {
+                    Some(State::Coming(id, copy)) => {
+                        self.forget(Role::Shell, id);
+                        self.throw_away(copy);
+                    }
+                    Some(State::Crossing(_, cancel)) => cancel.cancel(),
+                    _ => {}
+                }
             }
         }
         let t = &mut self.thumbs;
         let room = if t.careful { 1 } else { OUT }.saturating_sub(t.out);
         let mut next = std::mem::take(&mut t.wishes);
-        // There is no file yet with a name that it is only just getting.
-        next.retain(|w| !self.names_to_come.contains(&w.path));
+        let mut lanes = CROSSING.saturating_sub(if t.out > 0 { t.all.values().filter(|v| matches!(v.state, State::Crossing(..))).count() } else { 0 });
+        next.retain(|w| match &w.of {
+            // There is no file yet with a name that it is only just getting.
+            Of::File { path, .. } => !self.names_to_come.contains(path),
+            Of::Phone { .. } => {
+                let free = lanes > 0;
+                lanes -= free as usize;
+                free
+            }
+        });
         next.truncate(room);
         for w in next {
             let tries = match self.thumbs.all.get(&w.key) {
@@ -264,14 +299,61 @@ impl App {
                 None => 0,
             };
             let (key, size) = (w.key, w.key.1);
-            let ask = if w.icon { Ask::Icon { path: w.path, size, dir: false } } else { Ask::Thumb { path: w.path, size } };
-            let id = self.ask(Role::Shell, ask, move |app, tell, blob| {
-                app.thumb_came(key, tell, blob);
-                false
-            });
+            let state = match w.of {
+                Of::Phone { account, item } => self.cross(key, &account, *item),
+                Of::File { path, icon } => {
+                    let ask = if icon { Ask::Icon { path, size, dir: false } } else { Ask::Thumb { path, size } };
+                    let id = self.ask(Role::Shell, ask, move |app, tell, blob| {
+                        app.thumb_came(key, tell, blob);
+                        false
+                    });
+                    State::Coming(id, None)
+                }
+            };
             let t = &mut self.thumbs;
             t.out += 1;
-            t.all.insert(key, Thumb { state: State::Coming(id), used: t.frame, tries });
+            t.all.insert(key, Thumb { state, used: t.frame, tries });
+        }
+    }
+
+    /// Gets the small picture of a photo from a phone.
+    fn cross(&mut self, key: Key, account: &str, item: Item) -> State {
+        let (id, cancel, source) = (self.id(), Cancel::new(), self.source(account));
+        let (stop, dir) = (cancel.clone(), copies::open_dir());
+        self.work.slow(move |tx| {
+            let got = source.open(&tx).and_then(|p| p.picture(&item, &stop));
+            // The program that reads pictures is another one, and it takes files.
+            let copy = got.ok().and_then(|bytes| {
+                let copy = dir.join(format!("small-{id}.jpg"));
+                std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&copy, bytes)).ok().map(|()| copy)
+            });
+            tx.send(move |app| app.crossed(key, id, copy));
+        });
+        State::Crossing(id, cancel)
+    }
+
+    fn crossed(&mut self, key: Key, id: u32, copy: Option<PathBuf>) {
+        if !matches!(self.thumbs.all.get(&key), Some(Thumb { state: State::Crossing(i, _), .. }) if *i == id) {
+            // It isn't on screen any more.
+            return self.throw_away(copy);
+        }
+        let Some(path) = copy.clone() else { return self.thumbs.put(key, None, false, self.ui.now) };
+        let done = copy.clone();
+        let id = self.ask(Role::Shell, Ask::Look { path, w: key.1, h: key.1, page: 0 }, move |app, tell, blob| {
+            // Reading it once more wouldn't show anything else.
+            let tell = if let Tell::NoPicture { .. } = tell { Tell::NoPicture { later: false } } else { tell };
+            app.thumb_came(key, tell, blob);
+            app.throw_away(done.clone());
+            false
+        });
+        if let Some(t) = self.thumbs.all.get_mut(&key) {
+            t.state = State::Coming(id, copy);
+        }
+    }
+
+    fn throw_away(&self, copy: Option<PathBuf>) {
+        if let Some(p) = copy {
+            self.work.run(move || drop(std::fs::remove_file(p)), |_, _| {});
         }
     }
 
@@ -304,6 +386,38 @@ impl App {
 mod tests {
     use super::*;
 
+    /// A phone answers one at a time, so what is on screen has to wait for its turn, and what
+    /// isn't there any more must not take one.
+    #[test]
+    fn phones_are_asked_for_a_few_at_a_time() {
+        use super::super::stage::Stage;
+        use connect::phone::{Phone, PRETEND};
+        let names: Vec<String> = (0..12).map(|n| format!("{n}.jpg")).collect();
+        let mut s = Stage::new("phone-small", &names.iter().map(String::as_str).collect::<Vec<_>>());
+        let id = format!("{PRETEND}{}", s.1.display());
+        s.0.world.phones = vec![Phone { id: id.clone(), name: "Phone".into() }];
+        s.settle();
+        s.0.thumbs.careful = false;
+        s.0.go(Place::phone(&id));
+        s.until(|a| a.here().len() == 12);
+        let crossing = |a: &App| a.thumbs.all.values().filter(|t| matches!(t.state, State::Crossing(..))).count();
+        s.until(|a| crossing(a) == CROSSING);
+        for _ in 0..40 {
+            s.frame();
+            assert!(crossing(&s.0) <= CROSSING && s.0.thumbs.out <= OUT);
+        }
+        s.0.go(Place::Home);
+        s.settle();
+        assert_eq!((crossing(&s.0), s.0.thumbs.out), (0, 0));
+        s.until(|a| !a.work.is_busy());
+        let left = std::fs::read_dir(copies::open_dir()).map_or(0, |d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("small-")).count());
+        assert_eq!(left, 0);
+    }
+
+    fn nothing() -> Of {
+        Of::File { path: PathBuf::new(), icon: false }
+    }
+
     fn square(n: u32) -> Option<Bitmap> {
         Some(Bitmap::new(n, n, vec![!0; (n * n) as usize].into_boxed_slice()))
     }
@@ -333,7 +447,7 @@ mod tests {
         t.put(key(1, 64), square(64), false, 0.0);
         t.put(key(1, 512), square(512), false, 0.0);
         t.put(key(2, 64), square(48), false, 0.0);
-        let side = |t: &mut Thumbs, file: u64| t.look(file, PathBuf::new, Want::Thumb, 64.0, 9.0).map(|a| (a.0.img.w, a.1));
+        let side = |t: &mut Thumbs, file: u64| t.look(file, nothing, Want::Thumb, 64.0, 9.0).map(|a| (a.0.img.w, a.1));
         t.renamed(&[(1, 2), (2, 1), (3, 4)]);
         assert_eq!((side(&mut t, 1), side(&mut t, 2), side(&mut t, 4)), (Some((48, 1.0)), Some((64, 1.0)), None));
         let used: usize = t.all.values().map(|v| if let State::Here { art, .. } = &v.state { art.img.bytes() } else { 0 }).sum();
@@ -348,17 +462,17 @@ mod tests {
         for wait in LATER {
             t.put(key, None, true, now);
             t.begin();
-            assert!(t.look(7, PathBuf::new, Want::Thumb, 64.0, now + wait / 2.0).is_none() && t.wishes.is_empty());
+            assert!(t.look(7, nothing, Want::Thumb, 64.0, now + wait / 2.0).is_none() && t.wishes.is_empty());
             assert_eq!(t.again, Some(now + wait), "the window wakes up for it");
             now += wait;
             t.begin();
-            t.look(7, PathBuf::new, Want::Thumb, 64.0, now);
+            t.look(7, nothing, Want::Thumb, 64.0, now);
             assert_eq!((t.wishes.len(), t.again), (1, None));
         }
         // Some files just don't have one.
         t.put(key, None, true, now);
         t.begin();
-        t.look(7, PathBuf::new, Want::Thumb, 64.0, now + 999.0);
+        t.look(7, nothing, Want::Thumb, 64.0, now + 999.0);
         assert!(t.wishes.is_empty() && t.again.is_none());
     }
 
