@@ -244,11 +244,15 @@ impl Reader {
     fn packed(&self) -> bool {
         unsafe { (self.lib.packing)(self.a, 0) != 0 }
     }
-    /// How large it is once it is unpacked, for something that doesn't say.
+    /// How large it is once it is unpacked, for something that doesn't say. A small file can hold
+    /// an endless one, so this gives up at some point.
     fn measure(&mut self, ctl: &Control) -> Result<u64> {
         let mut size = 0;
         while let Some((at, b)) = self.block()? {
             size = size.max(at + b.len() as u64);
+            if size > 1 << 30 {
+                return Ok(0);
+            }
             ctl.check()?
         }
         Ok(size)
@@ -263,11 +267,14 @@ pub struct Contents {
     pub place: Vec<usize>,
     pub links: usize,
 }
+/// How much memory the names in an archive may take.
+const NAMES: usize = 256 << 20;
+
 pub fn list(path: &Path, ctl: &Control) -> Result<Contents> {
     let mut r = Reader::open(path)?;
     let mut all = Contents::default();
     let mut known: HashMap<String, usize> = HashMap::new();
-    let mut budget = 256usize << 20;
+    let mut budget = NAMES;
     for place in 0.. {
         ctl.check()?;
         let Some(h) = r.next()? else { break };
@@ -452,9 +459,11 @@ pub fn pour(path: &Path, tree: &Path, free: u64, mark: Option<&[u8]>, ctl: &Cont
     let mut files: HashMap<String, u64> = HashMap::new();
     let mut links = 0;
     let mut used = 0u64;
+    let mut budget = NAMES;
     let poured = with_hands(mark, |hands| {
         while let Some(h) = r.next()? {
             ctl.check()?;
+            budget = budget.checked_sub(h.path.len() * 2 + 128).ok_or_else(bad)?;
             if h.link {
                 links += 1
             }

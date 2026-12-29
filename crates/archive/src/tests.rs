@@ -744,6 +744,40 @@ fn only_compressed() {
     assert!(list(&path, &CTL).is_err() && extract_here(&path, None, &CTL).is_err());
 }
 #[test]
+fn drives_that_keep_no_notes() {
+    let d = temp();
+    let p = d.0.join("a.zip");
+    fs::write(&p, "x").unwrap();
+    // A note about a note is turned down with the same number as any note on a USB stick.
+    assert_eq!(File::open(zone(&zone(&p))).unwrap_err().raw_os_error(), Some(123));
+    assert!(matches!(mark(&zone(&p)), Ok(None)));
+}
+
+#[test]
+fn swapped_halfway() {
+    let d = temp();
+    let [at, new, spare] = ["a.zip", "new.zip", "old.zip"].map(|n| d.0.join(n));
+    let say = |p: &Path| fs::read_to_string(p).unwrap_or_default();
+    fs::write(&at, "one").unwrap();
+    fs::write(&new, "two").unwrap();
+    swap(&at, &new, &spare).unwrap();
+    assert_eq!((say(&at), say(&spare)), ("two".into(), "one".into()));
+    // The old one is out of the way already.
+    fs::rename(&at, &spare).unwrap();
+    fs::write(&new, "three").unwrap();
+    swap(&at, &new, &spare).unwrap();
+    assert_eq!((say(&at), new.exists(), spare.exists()), ("three".into(), false, false));
+    // And something holds on to the new one: then it is as if nothing had happened.
+    fs::rename(&at, &spare).unwrap();
+    fs::write(&new, "four").unwrap();
+    use std::os::windows::fs::OpenOptionsExt;
+    let held = File::options().read(true).share_mode(1).open(&new).unwrap();
+    assert!(swap(&at, &new, &spare).is_err());
+    assert_eq!(say(&at), "three");
+    drop(held);
+}
+
+#[test]
 fn next_to_it() {
     let d = temp();
     for (name, short) in [("a.zip", "a"), ("a.b.rar", "a.b"), ("a.tar.gz", "a"), ("A.TAR.XZ", "A"), ("a.tgz", "a"), ("notes.txt.gz", "notes.txt"), (".tar.gz", ".tar"), ("ä.tar", "ä")] {

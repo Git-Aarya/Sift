@@ -140,7 +140,7 @@ use std::{
 use windows::{
     core::HSTRING,
     Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-    Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, MoveFileW, ReplaceFileW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, REPLACEFILE_IGNORE_MERGE_ERRORS},
+    Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, MoveFileW, ReplaceFileW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, REPLACEFILE_IGNORE_MERGE_ERRORS},
 };
 
 impl From<io::Error> for Error {
@@ -302,8 +302,9 @@ fn mark(archive: &Path) -> Result<Option<Vec<u8>>> {
             }
             Ok(Some(b))
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+        Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => Err(e.into()),
+        // USB sticks can't keep such a note, and don't even like the question.
+        Err(_) => Ok(None),
     }
 }
 struct Stage(PathBuf);
@@ -853,6 +854,26 @@ pub fn change_zip(archive: &Path, change: &Change, ctl: &Control) -> Result<()> 
         }
     })
 }
+/// Puts a finished file in the place of another one. It stays the same file for everybody: the day
+/// it was made, who may open it, and so on. `spare` is a free name next to the new one, where the
+/// old one can wait. After an error the old one is still in its place, unless something kept it from
+/// going back there. Then it is at `spare`, so nobody should clean up there.
+pub fn swap(at: &Path, new: &Path, spare: &Path) -> io::Result<()> {
+    if unsafe { ReplaceFileW(&wide(at), &wide(new), &wide(spare), REPLACEFILE_IGNORE_MERGE_ERRORS, None, None) }.is_ok() {
+        return Ok(());
+    }
+    // This can fail halfway, with the old one out of the way already. Programs that look at every
+    // new file let go of it after a moment.
+    for _ in 0..30 {
+        if at.exists() || fs::rename(spare, at).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // Not every drive can do it that way.
+    fs::rename(new, at)
+}
+
 /// Puts what `make` writes in place of an archive, once it is complete.
 fn replaced(archive: &Path, ctl: &Control, make: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let before = fs::metadata(archive)?;
@@ -860,20 +881,22 @@ fn replaced(archive: &Path, ctl: &Control, make: impl FnOnce(&Path) -> Result<()
     let new = stage.0.join("new.zip");
     make(&new)?;
     if let Some(b) = mark(archive)? {
-        fs::write(zone(&new), b)?
+        let _ = fs::write(zone(&new), b);
     }
     ctl.check()?;
     let now = fs::metadata(archive)?;
     if now.len() != before.len() || now.modified()? != before.modified()? || now.created()? != before.created()? {
         return Err(changed(archive));
     }
-    // It stays the same file for everybody: the day it was made, who may open it, and so on. Not
-    // every drive can do that.
-    if unsafe { ReplaceFileW(&wide(archive), &wide(&new), None, REPLACEFILE_IGNORE_MERGE_ERRORS, None, None) }.is_ok() {
-        return Ok(());
+    let done = swap(archive, &new, &stage.0.join("old.zip"));
+    let name = archive.file_name().unwrap_or_default().to_string_lossy();
+    if done.is_err() && !archive.exists() {
+        // The old and the new one are both in there, so it has to stay.
+        let dir = std::mem::ManuallyDrop::new(stage);
+        let _ = unsafe { SetFileAttributesW(&wide(&dir.0), FILE_ATTRIBUTE_NORMAL) };
+        return Err(Error::Io(format!("Another program got in the way. \u{201c}{name}\u{201d} is in the folder \u{201c}{}\u{201d} now.", dir.0.display())));
     }
-    fs::rename(new, archive).map_err(|e| {
-        let name = archive.file_name().unwrap_or_default().to_string_lossy();
+    done.map_err(|e| {
         match e.raw_os_error() {
             Some(32 | 33) => Error::Io(format!("Another program is using \u{201c}{name}\u{201d}.")),
             Some(5) => Error::Io(format!("You don't have permission to change \u{201c}{name}\u{201d}.")),
