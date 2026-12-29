@@ -126,6 +126,8 @@ impl Source {
             let at = self.text.as_bytes()[half..].iter().position(|b| *b == b'\n')
                 .map(|i| half + i + 1).filter(|&i| i < self.text.len()).unwrap_or_else(|| self.text.ceil_char_boundary(half));
             self.text.drain(..at);
+            // A click can come before the next frame makes rows for the shorter text.
+            self.rows.clear();
             let at = at as u32;
             self.parts.retain_mut(|p| {
                 p.0 = p.0.saturating_sub(at);
@@ -346,6 +348,16 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn click_while_a_log_is_trimmed() {
+        let mut s = plain("a\nb\n");
+        s.lay(None);
+        s.add(&("x".repeat(MOST) + "\n\u{754c}"), &[]);
+        // The next frame hasn't laid out the shorter text yet.
+        s.press(0.0, ROW, 1, false);
+        assert!(s.picked().is_empty());
+    }
 
     #[test]
     fn tabs_wrap_short_lines() {
