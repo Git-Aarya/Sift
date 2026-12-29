@@ -77,7 +77,7 @@ fn verdict(said: &str, sums: &[Sum]) -> Verdict {
 /// Never replaces something that got the name in the meantime.
 fn save_picture(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    std::fs::File::create_new(path)?.write_all(data)
+    fileops::create_file(path, |f| f.write_all(data))
 }
 
 impl App {

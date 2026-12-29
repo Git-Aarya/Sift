@@ -82,22 +82,16 @@ pub fn write(path: &Path, v: &impl Serialize) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "The settings are too large to save."));
     }
     // Nobody else may write to the same one. A crash can have left some of them.
-    let (new, mut f) = loop {
+    let new = loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let new = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
-        match std::fs::File::create_new(&new) {
-            Ok(f) => break (new, f),
+        // Otherwise a power cut could leave a file full of zeros under the right name.
+        match fileops::create_file(&new, |f| f.write_all(&text).and_then(|()| f.sync_all())) {
+            Ok(()) => break new,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n % 100 != 99 => {}
             Err(e) => return Err(e),
         }
     };
-    // Otherwise a power cut could leave a file full of zeros under the right name.
-    let written = f.write_all(&text).and_then(|()| f.sync_all());
-    drop(f);
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&new);
-        return Err(e);
-    }
     let mut done = std::fs::rename(&new, path);
     for _ in 0..TRIES {
         if done.is_ok() || !new.exists() {

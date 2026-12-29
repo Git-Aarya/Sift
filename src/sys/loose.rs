@@ -374,28 +374,21 @@ unsafe fn save_storage(s: &IStorage, to: &Path) -> Result<(), Error> {
 
 /// Writes a new file. When it doesn't become complete, there is none.
 fn pour(from: &mut dyn Read, to: &Path, go: &mut dyn FnMut(u64) -> bool) -> Result<(), Error> {
-    let mut file = File::options().write(true).create_new(true).open(to)?;
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut sum = 0;
-    let done = loop {
-        let n = match from.read(&mut buf) {
-            Ok(0) => break Ok(()),
-            Ok(n) => n,
-            Err(_) => break Err(not_given()),
-        };
-        if let Err(e) = file.write_all(&buf[..n]) {
-            break Err(e.into());
+    fileops::create_file(to, |file| {
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut sum = 0;
+        loop {
+            let n = from.read(&mut buf).map_err(|_| not_given())?;
+            if n == 0 {
+                return Ok(());
+            }
+            file.write_all(&buf[..n])?;
+            sum += n as u64;
+            if !go(sum) {
+                return Err(Error::Stopped);
+            }
         }
-        sum += n as u64;
-        if !go(sum) {
-            break Err(Error::Stopped);
-        }
-    };
-    drop(file);
-    if done.is_err() {
-        longpath::clear(to);
-    }
-    done
+    })
 }
 
 /// A copy that was made while it was dropped goes to its place.

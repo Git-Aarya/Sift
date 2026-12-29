@@ -365,8 +365,8 @@ pub fn write_new(at: &Path, b: &[u8]) -> std::io::Result<PathBuf> {
     let mut tries = 0;
     loop {
         let p = fileops::free_name(at);
-        match std::fs::File::create_new(&p) {
-            Ok(mut f) => return f.write_all(b).map(|()| p),
+        match fileops::create_file(&p, |f| f.write_all(b)) {
+            Ok(()) => return Ok(p),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => tries += 1,
             Err(e) => return Err(e),
         }
@@ -493,6 +493,32 @@ mod tests {
         }
         b.extend_from_slice(b"C:\\one.txt\0C:\\two.txt\0\0");
         assert_eq!(parse_hdrop(&b), vec![PathBuf::from("C:\\one.txt"), PathBuf::from("C:\\two.txt")]);
+    }
+
+    #[test]
+    fn failed_writes_leave_no_partial_file() {
+        use std::io::{self, Write};
+        let dir = std::env::temp_dir().join(format!("failed-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("picture");
+        let fail = |f: &mut std::fs::File| {
+            f.write_all(b"part")?;
+            Err(io::Error::other("full"))
+        };
+        assert!(fileops::create_file(&p, fail).is_err());
+        assert!(!p.exists());
+        let moved = dir.join("partial");
+        let swap = |f: &mut std::fs::File| {
+            f.write_all(b"part")?;
+            std::fs::rename(&p, &moved)?;
+            std::fs::write(&p, "mine")?;
+            Err(io::Error::other("full"))
+        };
+        assert!(fileops::create_file(&p, swap).is_err());
+        assert!(!moved.exists());
+        assert_eq!(fileops::create_file(&p, fail).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&p).unwrap(), b"mine");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
