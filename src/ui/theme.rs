@@ -184,7 +184,7 @@ pub const TAGS: [(&str, Color); 8] = [
     ("Teal", Color::hex(0x2dc5d6)),
     ("Blue", Color::hex(0x4b8bff)),
     ("Purple", Color::hex(0xb06cf0)),
-    ("Gray", Color::hex(0x8e8e93)),
+    ("Grey", Color::hex(0x8e8e93)),
 ];
 
 #[cfg(test)]

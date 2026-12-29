@@ -387,7 +387,7 @@ impl App {
         if p.picked.count > 1 {
             return hash_of(&(2u8, p.id, p.list.len(), p.picked.iter().fold(0u64, |h, i| (h.rotate_left(7) ^ i as u64 ^ p.list.entries.get(i).and_then(|e| e.known_size()).unwrap_or(0).rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15))));
         }
-        hash_of(&(3u8, p.id, p.place.to_text(), p.list.len(), p.list.entries.iter().all(|e| e.known_size().is_some())))
+        hash_of(&(3u8, p.id, p.place.to_text(), p.list.len(), p.list.entries.iter().all(|e| e.known_size().is_some()), matches!(p.state, State::Failed { .. })))
     }
 
     fn subject(&self) -> Subject {
@@ -434,6 +434,10 @@ impl App {
                 size += e.known_size().unwrap_or(0);
             }
             return Subject { key: 2, stamp: self.look_key_now(), name: fmt::plural(files + dirs, "item", "items"), size: Some(size), at: At::Many { files, dirs }, dir: false, kind: Kind::Other, ..none };
+        }
+        // Something that can't be opened has nothing to tell but its name.
+        if matches!(p.state, State::Failed { .. }) {
+            return Subject { key: 3, stamp: self.look_key_now(), name: self.names().title(&p.place), mark: Some(self.names().glyph(&p.place)), ..none };
         }
         let at = p.place.folder().map_or(At::Nothing, |f| At::Disk(f.to_path_buf()));
         let mark = p.place.folder().is_none().then(|| self.names().glyph(&p.place));

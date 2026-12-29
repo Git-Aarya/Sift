@@ -39,7 +39,7 @@ const CLASSES: [(&str, &str, Color); 8] = [
     ("Documents", "type:documents", TAGS[5].1),
     ("Code and data", "type:code type:data", TAGS[4].1),
     ("Archives", "type:archive type:installer type:diskimage", TAGS[1].1),
-    ("Apps", "type:app type:system type:font", TAGS[2].1),
+    ("Apps and system", "type:app type:system type:font", TAGS[2].1),
     ("Other", "", TAGS[7].1),
 ];
 
@@ -361,9 +361,9 @@ fn lay_out(sizes: &[u64], loose: u64, r: Rect) -> Vec<(Option<usize>, Rect)> {
 
 fn percent(part: u64, whole: u64) -> String {
     match part as f64 * 100.0 / whole.max(1) as f64 {
-        p if p >= 9.95 => format!("{p:.0} %"),
-        p if p >= 0.1 => format!("{p:.1} %"),
-        _ => "< 0.1 %".into(),
+        p if p >= 9.95 => format!("{p:.0}%"),
+        p if p >= 0.1 => format!("{p:.1}%"),
+        _ => "< 0.1%".into(),
     }
 }
 
@@ -667,7 +667,7 @@ impl App {
         self.ui.c.text(&fmt::size(size), s, small, Align::Right, c1);
         if t.w > 230.0 {
             let bar = t.cut_right(92.0).center(84.0, 5.0);
-            self.ui.bar(bar, part.clamp(0.02, 1.0), link);
+            self.ui.bar(bar, if size > 0 { part.clamp(0.02, 1.0) } else { 0.0 }, link);
         }
         t.cut_right(10.0);
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
@@ -770,6 +770,6 @@ mod tests {
             assert!(query.is_empty() || !q.kinds.is_empty() && q.words.is_empty(), "{title}");
         }
         assert_eq!(class_of(kind::of(b"mp4")), 0);
-        assert_eq!((percent(1, 2), percent(1, 100), percent(1, 100_000)), ("50 %".into(), "1.0 %".into(), "< 0.1 %".into()));
+        assert_eq!((percent(1, 2), percent(1, 100), percent(1, 100_000)), ("50%".into(), "1.0%".into(), "< 0.1%".into()));
     }
 }

@@ -849,8 +849,9 @@ impl App {
                 let tail = new.rfind('.').map_or(0, |d| new.len() - d);
                 if changed && !pale && why.is_empty() && w2 <= to.w {
                     let (from, end) = difference(&old, new);
-                    // When nothing of the old name is left, there is nothing to point out.
-                    if from < end && (from + (new.len() - end).saturating_sub(tail)) * 3 >= new.len() - tail {
+                    // When hardly anything of the old name is left, there is nothing to point out.
+                    let whole = from + (new.len() - end) == old.len();
+                    if from < end && (whole || (from + (new.len() - end).saturating_sub(tail)) * 3 >= new.len() - tail) {
                         ui.marks(new, &[(from, end)], to, body);
                     }
                 }

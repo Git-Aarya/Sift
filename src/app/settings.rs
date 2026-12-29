@@ -215,7 +215,7 @@ impl App {
         self.f_head("Starting up");
         self.flag("Continue where I left off", "Opens the tabs from the last time", |c| &mut c.restore_tabs, |_| {});
         let start = self.names().title(&self.start_place());
-        self.f_pick("New tabs start with", "Also what Alt+Home and the house lead to", &start, |app| app.start_items());
+        self.f_pick("New tabs start with", "Also where Alt+Home and the Home button lead", &start, |app| app.start_items());
         self.flag("Open folders from other programs in a tab", "Off gives each of them a window of its own", |c| &mut c.open_in_tab, |_| {});
 
         self.f_head("Programs");

@@ -55,7 +55,7 @@ impl App {
         const MODES: [ThemeMode; 3] = [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Auto];
         let mode = self.cfg.theme_mode;
         self.f_head("Theme");
-        self.f_choice("Dark or light", "", &["Dark", "Light", "Like Windows"], MODES.iter().position(|m| *m == mode).unwrap_or(0), |app, i| app.set_theme_mode(MODES[i]));
+        self.f_choice("Dark or light mode", "", &["Dark", "Light", "Like Windows"], MODES.iter().position(|m| *m == mode).unwrap_or(0), |app, i| app.set_theme_mode(MODES[i]));
         for dark in [true, false] {
             if mode == ThemeMode::Auto || dark == (mode == ThemeMode::Dark) {
                 self.theme_cards(dark, if mode != ThemeMode::Auto { "" } else if dark { "While Windows is dark" } else { "While Windows is light" });
@@ -108,8 +108,8 @@ impl App {
         let font = if self.cfg.font.is_empty() { "Segoe UI (standard)".to_string() } else { self.cfg.font.clone() };
         self.f_pick("Font", "", &font, |app| app.font_items());
         let zoom = self.cfg.zoom;
-        self.f_pick("Size of everything", "", &format!("{:.0} %", zoom * 100.0), move |_| {
-            [75, 80, 90, 100, 110, 125, 150, 175, 200].map(|p| Item::plain(format!("{p} %"), move |app| app.set(|c| c.zoom = p as f32 / 100.0)).on((zoom * 100.0).round() as i32 == p)).to_vec()
+        self.f_pick("Size of everything", "", &format!("{:.0}%", zoom * 100.0), move |_| {
+            [75, 80, 90, 100, 110, 125, 150, 175, 200].map(|p| Item::plain(format!("{p}%"), move |app| app.set(|c| c.zoom = p as f32 / 100.0)).on((zoom * 100.0).round() as i32 == p)).to_vec()
         });
         const SPACE: [Density; 3] = [Density::Compact, Density::Cozy, Density::Roomy];
         self.f_choice("Space between rows", "", &["Compact", "Cozy", "Roomy"], SPACE.iter().position(|d| *d == self.cfg.density).unwrap_or(1), |app, i| app.set_density(SPACE[i]));

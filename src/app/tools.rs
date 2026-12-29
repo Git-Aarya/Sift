@@ -358,6 +358,10 @@ impl App {
         if files.is_empty() {
             return self.toast(glyph::CONVERT, "Select some files first");
         }
+        let p = self.here();
+        if p.chosen().iter().any(|&c| p.entry(c).is_dir()) {
+            return self.tell("Folders can\u{2019}t be converted", "Open the folder and select the files in it instead. That works for all of them at once.");
+        }
         self.with_tools(move |app, t| app.convert_dialog(files, &t, small));
     }
 
@@ -434,7 +438,7 @@ impl App {
             }
             if photos && picture {
                 let t = s.clone();
-                app.f_check("Leave out where and with what it was taken", now.strip, move |_| {
+                app.f_check("Leave out the place and the camera", now.strip, move |_| {
                     let mut t = t.borrow_mut();
                     t.strip = !t.strip;
                 });
@@ -608,7 +612,7 @@ impl App {
         // One file shows every kind. For more, SHA-256 is the one people compare.
         let shown: Vec<Sum> = sums.iter().filter(|s| !many || s.1 == "SHA-256").cloned().collect();
         let list = shown.iter().map(|(p, k, v)| if many { format!("{v}  {}", name_of(p)) } else { format!("{k}  {v}") }).collect::<Vec<_>>().join("\r\n");
-        let title = if many { format!("Checksums of {} files", files.len()) } else { format!("Checksums of {}", name_of(&files[0])) };
+        let title = if many { format!("Checksums of {} files", files.len()) } else { format!("Checksums of \u{201c}{}\u{201d}", name_of(&files[0])) };
         let d = Dialog::new(title, glyph::HASH, move |app| {
             for (p, k, v) in &shown {
                 let label = if many { name_of(p) } else { k.clone() };

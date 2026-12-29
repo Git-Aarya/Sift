@@ -607,7 +607,7 @@ impl App {
                     return app.loaded(run, Err(Fault::new("Your files couldn\u{2019}t be listed", why, Fix::Retry)));
                 }
                 let (list, total) = got.unwrap_or_default();
-                let note = if total > list.len() { format!("The best {} of {}", fmt::count(list.len() as u64), fmt::count(total as u64)) } else { String::new() };
+                let note = if total > list.len() { format!("The best of {}", fmt::plural(total as u64, "result", "results")) } else { String::new() };
                 // Something may have changed since the index was last brought up to date. That takes
                 // a moment, and then this runs once more.
                 app.loaded(run, Ok(Loaded { list, note, partial: !ready || !fresh, ..Default::default() }));

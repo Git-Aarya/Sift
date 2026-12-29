@@ -490,7 +490,7 @@ impl App {
         self.f_gap(12.0);
         // Four next to each other, or two and two, but never three and one.
         let w = self.form.at.w;
-        let least = if w >= 4.0 * 186.0 { 176.0 } else if w >= 2.0 * 186.0 { (w - GAP) * 0.5 - 1.0 } else { w };
+        let least = if w >= 4.0 * 186.0 { (w - 3.0 * GAP) * 0.25 - 1.0 } else if w >= 2.0 * 186.0 { (w - GAP) * 0.5 - 1.0 } else { w };
         self.f_tiles(4, least, 58.0, 4, |app, i, r| {
             let (ch, title, note, cmd) = &steps[i];
             let cmd = *cmd;
