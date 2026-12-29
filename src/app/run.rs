@@ -72,6 +72,7 @@ impl App {
         match c {
             Restore if p.place != Place::Bin => Some("Only things in the Recycle Bin can be restored"),
             Rename | BulkRename if !disk && !p.caps.rename => Some("Names can\u{2019}t be changed here"),
+            MoveTo | MoveOther if !disk && !p.caps.delete => Some(if p.place == Place::Bin { "Restore it first" } else { "Things can only be copied from here" }),
             CopyPath if matches!(p.place, Place::Archive { .. }) => None,
             OpenWith | OpenAdmin | EditFile | Reveal | CopyPath | Duplicate | FolderFrom | Properties | WhoUses | Compress | CompressAs | ToPdf | ToGif | Wallpaper | Pin | Unpin | FolderColor | WindowsMenu if !disk => {
                 Some(if p.place == Place::Bin { "Restore it first" } else { "Only for files on this PC. Copy it to a folder first." })

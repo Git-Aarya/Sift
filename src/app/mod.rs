@@ -273,10 +273,11 @@ pub struct App {
     pub names_to_come: Vec<PathBuf>,
     /// Paths that were cut, drawn faded until they are pasted.
     pub cut: FxSet<PathBuf>,
-    /// The clipboard when there is no window, things copied out of an archive or account, and
-    /// Windows' count of changes to the clipboard after our last one.
+    /// The clipboard when there is no window.
     fake_clip: Data,
-    inner_clip: Option<Inner>,
+    /// Things copied in an archive or account, and whether they go away there when they are pasted.
+    inner_clip: Option<(Inner, bool)>,
+    /// Windows' count of changes to the clipboard after our last one.
     clip_seen: u32,
     pub undo: Vec<Past>,
     pub redo: Vec<Past>,

@@ -98,7 +98,7 @@ impl App {
             // The real thing is inside an archive or online. Other programs get the names.
             let names: Vec<String> = p.chosen().into_iter().map(|c| p.list.name(p.row(c)).into_owned()).collect();
             if let Some(inner) = Inner::of(p) {
-                self.take_inner(inner, names);
+                self.take_inner(inner, names, cut && p.caps.delete);
             }
             return;
         }
@@ -107,11 +107,12 @@ impl App {
     }
 
     /// Puts something from an archive or an account on the clipboard.
-    pub fn take_inner(&mut self, inner: Inner, names: Vec<String>) {
+    pub fn take_inner(&mut self, inner: Inner, names: Vec<String>, cut: bool) {
         let n = names.len();
         if self.set_clip(Data::Text(names.join("\r\n"))) {
-            self.inner_clip = Some(inner);
-            self.toast(glyph::COPY, format!("Copied {}. Paste it in any folder.", crate::sys::fmt::plural(n as u64, "item", "items")));
+            self.inner_clip = Some((inner, cut));
+            let (icon, done) = if cut { (glyph::CUT, "Cut") } else { (glyph::COPY, "Copied") };
+            self.toast(icon, format!("{done} {}. Paste {} in any folder.", crate::sys::fmt::plural(n as u64, "item", "items"), if n == 1 { "it" } else { "them" }));
         }
     }
 
@@ -143,8 +144,11 @@ impl App {
     }
 
     pub fn paste_into(&mut self, to: PathBuf) {
-        if let Some(inner) = self.inner_clip.clone() {
-            return self.bring_out(inner, to);
+        if let Some((inner, cut)) = self.inner_clip.clone() {
+            if cut {
+                self.set_clip(Data::Nothing);
+            }
+            return self.bring_out(inner, to, cut);
         }
         match self.clip() {
             Data::Nothing => self.toast(glyph::PASTE, "There is nothing to paste"),
@@ -303,7 +307,7 @@ impl App {
             return self.toast_with(glyph::SPLIT, "Open a folder on the other side first", "Split", |app| app.run(Cmd::Split));
         };
         match Inner::of(self.here()) {
-            Some(inner) => self.bring_out(inner, to),
+            Some(inner) => self.bring_out(inner, to, moving),
             None => {
                 let files = self.chosen_on_disk();
                 self.transfer(files, to, moving);

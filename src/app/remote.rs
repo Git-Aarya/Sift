@@ -30,7 +30,8 @@ use crate::ui::glyph;
 pub const FIND: &str = "\u{1}find:";
 
 /// What to do with files once they are here.
-pub type Then = Rc<dyn Fn(&mut App, Vec<PathBuf>)>;
+/// What to do with the files that came, and whether nothing is missing.
+pub type Then = Rc<dyn Fn(&mut App, Vec<PathBuf>, bool)>;
 
 /// What is in an archive, kept while one of its folders is open.
 #[derive(Clone)]
@@ -241,12 +242,23 @@ impl App {
 
     // Out of an archive or account
 
-    /// Copies things from inside something into a folder.
-    pub fn bring_out(&mut self, inner: Inner, to: PathBuf) {
-        let (what, dest) = (format!("copying {}", inner.what()), to.clone());
-        let then: Then = Rc::new(move |app, made| {
+    /// Copies things from inside something into a folder. With `moving` they go away where they
+    /// were, once all of it is here.
+    pub fn bring_out(&mut self, inner: Inner, to: PathBuf, moving: bool) {
+        let (what, dest, from) = (format!("copying {}", inner.what()), to.clone(), inner.clone());
+        let then: Then = Rc::new(move |app, made, whole| {
             app.want_paths(&made);
             app.touch(std::slice::from_ref(&dest));
+            if moving && whole {
+                // These are the only ones left now, so there is nothing to undo.
+                return match from.clone() {
+                    Inner::Cloud { account, items } => app.erase_remote(account, items),
+                    Inner::Zip { file, inner } => app.change_zip(format!("Deleting {} from {}", from.what(), name_of(&file)), file, archive::Change::Remove(inner), Vec::new(), |_| {}),
+                };
+            }
+            if moving {
+                app.warn("Not everything arrived, so nothing was deleted where it came from.");
+            }
             app.did(what.clone(), Change::New(made));
         });
         self.fetch(inner, to, then);
@@ -268,9 +280,10 @@ impl App {
                 return app.ask_password(&f, wrong, move |app| app.unzip(file.clone(), inner.clone(), to.clone(), then.clone()));
             }
             app.say_failures("Some files couldn't be extracted", &o);
+            let whole = o.failed.is_empty() && !o.stopped && o.skipped == 0;
             let made: Vec<PathBuf> = o.done.into_iter().map(|d| d.1).collect();
             if !made.is_empty() {
-                then(app, made);
+                then(app, made, whole);
             }
         });
     }
@@ -298,12 +311,13 @@ impl App {
     fn download(&mut self, account: String, items: Vec<Item>, to: PathBuf, then: Then) {
         let what = Inner::Cloud { account: account.clone(), items: items.clone() }.what();
         let cancel = Cancel::new();
-        let id = self.own_job(format!("Downloading {what}"), glyph::DOWNLOAD, cancel.clone());
+        let phone = account.starts_with(PHONE);
+        let id = if phone { self.own_job(format!("Copying {what}"), glyph::COPY, cancel.clone()) } else { self.own_job(format!("Downloading {what}"), glyph::DOWNLOAD, cancel.clone()) };
         // The rest happens on this thread again, when the files are here.
         self.after.insert(id, then);
         // Windows treats files from strangers with more care once they are marked.
         let service = self.cfg.accounts.iter().find(|a| a.id == account).map(|a| a.service);
-        let web = !account.starts_with(PHONE) && service.is_none_or(|s| s.is_mail() || s == Service::GitHub);
+        let web = !phone && service.is_none_or(|s| s.is_mail() || s == Service::GitHub);
         let source = self.source(&account);
         self.work.slow(move |tx| {
             let total = items.iter().filter_map(|i| i.size).fold(0, u64::saturating_add);
@@ -315,13 +329,14 @@ impl App {
                     Vec::new()
                 }
             };
+            let whole = t.failed.is_empty() && !t.cancel.is_cancelled() && made.len() == items.len();
             let failed = t.failed;
             tx.send(move |app| {
                 app.end_job(id);
                 let then = app.after.remove(&id);
-                app.say_failures("Some of it couldn't be downloaded", &Outcome { failed, ..Default::default() });
+                app.say_failures(if phone { "Some of it couldn\u{2019}t be copied" } else { "Some of it couldn\u{2019}t be downloaded" }, &Outcome { failed, ..Default::default() });
                 if let Some(f) = then.filter(|_| !made.is_empty()) {
-                    f(app, made);
+                    f(app, made, whole);
                 }
             });
         });
@@ -353,7 +368,7 @@ impl App {
                 Err(e) => return app.warn(fileops::Error::from(e).to_string()),
             };
             let into = dir.clone();
-            let then: Then = Rc::new(move |app, made| {
+            let then: Then = Rc::new(move |app, made, _| {
                 let (into, key) = (into.clone(), key.clone());
                 app.work.run(move || seal(&into), move |app, ()| {
                     app.opened.insert(key, made.clone());
@@ -462,8 +477,10 @@ impl App {
     }
     pub fn upload_to(&mut self, account: String, folder: String, paths: Vec<PathBuf>) {
         let cancel = Cancel::new();
-        let title = format!("Uploading {} to {}", things(&paths), self.names().account(&account));
-        let id = self.own_job(title, glyph::CLOUD, cancel.clone());
+        let phone = account.starts_with(PHONE);
+        let (verb, icon) = if phone { ("Copying", glyph::COPY) } else { ("Uploading", glyph::CLOUD) };
+        let title = format!("{verb} {} to {}", things(&paths), self.names().account(&account));
+        let id = self.own_job(title, icon, cancel.clone());
         let source = self.source(&account);
         self.work.slow(move |tx| {
             let (mut total, mut count) = (0, 0);
@@ -477,7 +494,7 @@ impl App {
             let failed = t.failed;
             tx.send(move |app| {
                 app.end_job(id);
-                app.say_failures("Some files couldn't be uploaded", &Outcome { failed, ..Default::default() });
+                app.say_failures(if phone { "Some files couldn\u{2019}t be copied" } else { "Some files couldn\u{2019}t be uploaded" }, &Outcome { failed, ..Default::default() });
                 app.account_changed(&account);
                 let there = |p: &Pane| matches!(&p.place, Place::Cloud { account: a, trail } if *a == account && trail.last().map_or("", |s| s.id.as_str()) == folder);
                 let mut open = false;
@@ -486,7 +503,7 @@ impl App {
                     open = true;
                 }
                 if !open && !names.is_empty() {
-                    app.toast(glyph::CLOUD, format!("Uploaded {}", fmt::plural(names.len() as u64, "item", "items")));
+                    app.toast(icon, format!("{} {}", if phone { "Copied" } else { "Uploaded" }, fmt::plural(names.len() as u64, "item", "items")));
                 }
             });
         });
@@ -518,39 +535,43 @@ impl App {
         } else {
             (format!("It goes to the trash of {name}, and can be brought back from there on the web."), "Delete")
         };
-        self.confirm(&format!("Delete {what}?"), &text, yes, move |app| {
-            let (items, account, cancel) = (items.clone(), account.clone(), Cancel::new());
-            let job = app.own_job(format!("Deleting {what}"), glyph::DELETE, cancel.clone());
-            let source = app.source(&account);
-            app.work.slow(move |tx| {
-                let mut o = Outcome::default();
-                let mut miss = |name: &str, e: connect::Error| {
-                    if e != connect::Error::Cancelled {
-                        o.failed.push(Failure { path: name.into(), text: e.to_string(), denied: false });
-                    }
-                };
-                match source.open(&tx) {
-                    Err(e) => miss("", e),
-                    Ok(p) => {
-                        for (n, i) in items.iter().enumerate() {
-                            let (at, name) = (Progress { files: n as u64, total_files: items.len() as u64, bytes: 0, total_bytes: 0, counting: false }, i.name.clone());
-                            tx.send(move |app| app.job_progress(job, at, name));
-                            if let Err(e) = p.delete(i, &cancel) {
-                                // Without a connection the others have no chance either.
-                                let over = matches!(e, connect::Error::Cancelled | connect::Error::Offline(_) | connect::Error::Auth(_));
-                                miss(&i.name, e);
-                                if over {
-                                    break;
-                                }
+        self.confirm(&format!("Delete {what}?"), &text, yes, move |app| app.erase_remote(account.clone(), items.clone()));
+    }
+
+    /// Deletes things in an account, without a question.
+    fn erase_remote(&mut self, account: String, items: Vec<Item>) {
+        let what = Inner::Cloud { account: account.clone(), items: items.clone() }.what();
+        let cancel = Cancel::new();
+        let job = self.own_job(format!("Deleting {what}"), glyph::DELETE, cancel.clone());
+        let source = self.source(&account);
+        self.work.slow(move |tx| {
+            let mut o = Outcome::default();
+            let mut miss = |name: &str, e: connect::Error| {
+                if e != connect::Error::Cancelled {
+                    o.failed.push(Failure { path: name.into(), text: e.to_string(), denied: false });
+                }
+            };
+            match source.open(&tx) {
+                Err(e) => miss("", e),
+                Ok(p) => {
+                    for (n, i) in items.iter().enumerate() {
+                        let (at, name) = (Progress { files: n as u64, total_files: items.len() as u64, bytes: 0, total_bytes: 0, counting: false }, i.name.clone());
+                        tx.send(move |app| app.job_progress(job, at, name));
+                        if let Err(e) = p.delete(i, &cancel) {
+                            // Without a connection the others have no chance either.
+                            let over = matches!(e, connect::Error::Cancelled | connect::Error::Offline(_) | connect::Error::Auth(_));
+                            miss(&i.name, e);
+                            if over {
+                                break;
                             }
                         }
                     }
                 }
-                tx.send(move |app| {
-                    app.end_job(job);
-                    app.say_failures("Some of it couldn\u{2019}t be deleted", &o);
-                    app.account_changed(&account);
-                });
+            }
+            tx.send(move |app| {
+                app.end_job(job);
+                app.say_failures("Some of it couldn\u{2019}t be deleted", &o);
+                app.account_changed(&account);
             });
         });
     }
@@ -843,9 +864,10 @@ mod tests {
         // Copied to this PC, they aren't from strangers.
         let (from, to) = (s.0.here().place.clone(), s.1.join("Internal storage/Documents"));
         s.0.here_mut().pick_only(1);
-        s.0.bring_out(Inner::of(s.0.here()).unwrap(), to.clone());
+        s.0.bring_out(Inner::of(s.0.here()).unwrap(), to.clone(), false);
         s.until(|a| a.jobs.is_empty() && to.join("b.jpg").exists());
         assert!(!std::path::PathBuf::from(format!("{}:Zone.Identifier", to.join("b.jpg").display())).exists());
+        assert!(s.1.join("Internal storage/DCIM/b.jpg").exists());
 
         // It is gone at once, so there is a question first.
         s.0.here_mut().pick_only(0);
@@ -867,6 +889,28 @@ mod tests {
         s.0.phones_changed(&[]);
         s.until(|a| a.here().len() == 4);
         assert!(s.0.here().place == from);
+    }
+
+    #[test]
+    fn photos_can_be_moved_off_a_phone() {
+        let (mut s, _) = phone("phone-move");
+        let (there, to) = (s.1.join("Internal storage/DCIM"), s.1.join("Internal storage/Documents"));
+        s.0.here_mut().pick_only(0);
+        s.keys("Ctrl+Right Ctrl+Space Ctrl+X");
+        assert!(s.0.toasts.last().unwrap().text().starts_with("Cut 2 items"));
+        s.0.paste_into(to.clone());
+        s.until(|a| a.here().len() == 3 && a.jobs.is_empty());
+        assert!(to.join("a.jpg").exists() && to.join("b.jpg").exists() && !there.join("a.jpg").exists() && !there.join("b.jpg").exists());
+        assert!(s.0.inner_clip.is_none(), "they can't be moved twice");
+
+        // When something doesn't arrive, everything stays where it is.
+        s.0.here_mut().pick_only(0);
+        s.keys("Shift+Right");
+        let two = Inner::of(s.0.here()).unwrap();
+        std::fs::remove_file(there.join("d.jpg")).unwrap();
+        s.0.bring_out(two, to.clone(), true);
+        s.until(|a| a.jobs.is_empty() && a.toasts.iter().any(|t| t.text().contains("nothing was deleted")));
+        assert!(to.join("c.jpg").exists() && there.join("c.jpg").exists());
     }
 
     #[test]
@@ -1029,6 +1073,23 @@ mod tests {
         s.0.run(Cmd::Back);
         s.settle();
         assert!(s.0.here().place.archive_results());
+    }
+
+    #[test]
+    fn cut_out_of_a_zip() {
+        let mut s = Stage::new("zip-cut", &["both/a.txt", "both/b.txt", "to/x.txt"]);
+        let zip = pack(&s, "both.zip", "both", None);
+        s.0.go(Place::Archive { file: zip.clone(), inner: String::new() });
+        s.settle();
+        s.0.go(Place::Archive { file: zip.clone(), inner: "both".into() });
+        s.settle();
+        assert_eq!(s.0.here().len(), 2);
+        s.0.here_mut().pick_only(0);
+        s.keys("Ctrl+X");
+        s.0.paste_into(s.1.join("to"));
+        s.until(|a| a.jobs.is_empty() && a.here().len() == 1);
+        assert!(s.1.join("to/a.txt").exists());
+        assert_eq!(s.0.here().path(0), zip.join("both\\b.txt"));
     }
 
     #[test]

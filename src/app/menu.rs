@@ -571,12 +571,13 @@ impl App {
         if one && !matches!(p.place, Place::Folder(_)) && disk {
             out.push(self.item(Cmd::Reveal));
         }
-        if disk {
+        let may_go = disk || p.caps.delete;
+        if may_go {
             out.push(self.item(Cmd::Cut).line());
         }
         let copy = self.item(Cmd::Copy);
-        out.push(if disk { copy } else { copy.line() });
-        if disk {
+        out.push(if may_go { copy } else { copy.line() });
+        if may_go {
             out.push(self.item(Cmd::MoveTo));
         }
         out.push(self.item(Cmd::CopyTo));

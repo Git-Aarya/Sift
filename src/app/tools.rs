@@ -255,7 +255,7 @@ impl App {
 
     pub fn extract_here(&mut self) {
         if let (Some(inner), Some(dir)) = (super::remote::Inner::of(self.here()), self.here().place.parent_folder()) {
-            return self.bring_out(inner, dir);
+            return self.bring_out(inner, dir, false);
         }
         if let Some(all) = self.chosen_archives() {
             self.extract(all, None);
@@ -290,7 +290,7 @@ impl App {
         .ok("Extract", move |app| {
             if let Some(Place::Folder(to)) = Place::typed(&app.said("to"), None) {
                 if let Some(inner) = selected.clone() {
-                    return app.bring_out(inner, to);
+                    return app.bring_out(inner, to, false);
                 }
                 app.extract(all.clone(), Some(to));
             }

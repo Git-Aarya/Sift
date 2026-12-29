@@ -315,7 +315,7 @@ impl App {
             return self.warn(*reason);
         }
         if let (Some(inner), Some(Over { effect: Effect::Copy, target: Target::Folder(to), .. })) = (inner, over) {
-            self.bring_out(inner, to);
+            self.bring_out(inner, to, false);
         }
     }
 

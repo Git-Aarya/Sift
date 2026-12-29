@@ -626,7 +626,7 @@ impl App {
                 Vec::new(),
                 Rc::new(move |app, to| {
                     noted(app, &to);
-                    app.bring_out(inner.clone(), to);
+                    app.bring_out(inner.clone(), to, moving);
                 }),
             ),
             None => {
@@ -1044,7 +1044,7 @@ impl App {
                 What::Make(f) => {
                     self.close_palette();
                     let id = self.id();
-                    self.after.insert(id, Rc::new(move |app, mut paths| {
+                    self.after.insert(id, Rc::new(move |app, mut paths, _| {
                         if let Some(path) = paths.pop() { then(app, path); }
                     }));
                     self.work.run(
@@ -1052,7 +1052,7 @@ impl App {
                         move |app, made| {
                             let then = app.after.remove(&id);
                             match made {
-                                Ok(f) => if let Some(then) = then { then(app, vec![f]); },
+                                Ok(f) => if let Some(then) = then { then(app, vec![f], true); },
                                 Err(e) => app.warn(fileops::Error::from(e).to_string()),
                             }
                         },
@@ -1167,7 +1167,7 @@ impl App {
             (What::File(f) | What::Folder(f), Cmd::MoveTo | Cmd::CopyTo) => self.send(None, vec![f], moving),
             (What::Remote(account, item), Cmd::Copy) => {
                 self.close_palette();
-                self.take_inner(Inner::Cloud { account, items: vec![*item.clone()] }, vec![item.name]);
+                self.take_inner(Inner::Cloud { account, items: vec![*item.clone()] }, vec![item.name], false);
             }
             (What::Remote(account, item), Cmd::CopyTo) => self.send(Some(Inner::Cloud { account, items: vec![*item] }), Vec::new(), false),
             _ => {}
