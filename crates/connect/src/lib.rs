@@ -1,4 +1,4 @@
-//! Cloud drives, mailboxes and GitHub, all behind one small trait.
+//! Cloud drives, mailboxes, GitHub and phones on a cable, all behind one small trait.
 //!
 //! Nothing in this crate touches the UI. Every call blocks, so the app runs it on a worker
 //! thread and shows partial results as they arrive. Nothing is cached on disk: lists live in
@@ -19,6 +19,7 @@ pub mod imap;
 pub mod oauth;
 pub mod onedrive;
 pub mod outlook;
+pub mod phone;
 pub mod rclone;
 pub mod secrets;
 
@@ -128,6 +129,10 @@ pub struct Caps {
     pub make_dir: bool,
     pub rename: bool,
     pub delete: bool,
+    /// There is no trash: what is deleted is gone.
+    pub for_good: bool,
+    /// [`Provider::picture`] works.
+    pub pictures: bool,
 }
 
 /// An alternative view of the same folder: a branch on GitHub, a folder or label in a mailbox.
@@ -176,8 +181,14 @@ pub trait Provider: Send + Sync {
     fn rename(&self, _item: &Item, _new_name: &str, _cancel: &Cancel) -> Result<Item> {
         Err(Error::Unsupported)
     }
-    /// Moves an item to the service's own trash. Never deletes permanently.
+    /// Moves an item to the service's own trash. Only deletes for good where [`Caps::for_good`]
+    /// says so.
     fn delete(&self, _item: &Item, _cancel: &Cancel) -> Result<()> {
+        Err(Error::Unsupported)
+    }
+    /// The small picture that a phone or camera keeps of a photo or video, usually a JPEG. It takes
+    /// a fraction of the time that the file does.
+    fn picture(&self, _item: &Item, _cancel: &Cancel) -> Result<Vec<u8>> {
         Err(Error::Unsupported)
     }
 }

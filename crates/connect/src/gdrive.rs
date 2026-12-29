@@ -134,6 +134,7 @@ pub(crate) mod common {
                 make_dir: self.write,
                 rename: self.write,
                 delete: self.write,
+                ..Default::default()
             }
         }
         pub fn call<T>(
