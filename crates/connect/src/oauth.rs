@@ -193,7 +193,7 @@ fn listen(listener: TcpListener, state: &str, c: &Cancel) -> Result<String> {
             .and_then(|s| callback(s, state));
         wipe(&mut buf[..used]);
         let page = match result {
-            Some(Ok(_)) => "You're signed in, you can close this tab.",
+            Some(Ok(_)) => "You\u{2019}re signed in, you can close this tab.",
             Some(Err(_)) => "Sign-in cancelled.",
             None => "Waiting for sign-in.",
         };

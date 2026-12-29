@@ -52,7 +52,7 @@ impl std::fmt::Display for Error {
             Error::Auth(m) | Error::Offline(m) | Error::NotFound(m) | Error::Denied(m) | Error::Other(m) => f.write_str(m),
             Error::RateLimited { retry_after_secs: Some(s) } => write!(f, "Too many requests. Try again in {s} seconds."),
             Error::RateLimited { retry_after_secs: None } => f.write_str("Too many requests. Try again in a few minutes."),
-            Error::Unsupported => f.write_str("This service doesn't support that."),
+            Error::Unsupported => f.write_str("This service doesn\u{2019}t support that."),
             Error::Cancelled => f.write_str("Cancelled."),
         }
     }

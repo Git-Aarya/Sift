@@ -168,7 +168,7 @@ pub(crate) fn atomic(
 }
 /// Someone else may have taken the name while the download was on its way.
 pub(crate) fn finish_download(tmp: &std::path::Path, dest: &std::path::Path) -> Result<()> {
-    longpath::move_new(tmp, dest).map_err(|_| Error::Other("Couldn't save the file here.".into()))
+    longpath::move_new(tmp, dest).map_err(|_| Error::Other("Couldn\u{2019}t save the file here.".into()))
 }
 fn write_atomic(
     dest: &std::path::Path,

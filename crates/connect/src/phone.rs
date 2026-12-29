@@ -135,13 +135,13 @@ fn missing() -> Error {
     Error::NotFound("This item is no longer on the device.".into())
 }
 fn denied() -> Error {
-    Error::Denied("The device doesn't allow this change.".into())
+    Error::Denied("The device doesn\u{2019}t allow this change.".into())
 }
 fn offline() -> Error {
-    Error::Offline("The device can't be reached. Check the cable, and unlock it.".into())
+    Error::Offline("The device can\u{2019}t be reached. Check the cable, and unlock it.".into())
 }
 fn incomplete() -> Error {
-    Error::Other("The file wasn't copied in full.".into())
+    Error::Other("The file wasn\u{2019}t copied in full.".into())
 }
 fn waiting<'a, T>(m: &'a Mutex<T>, c: &Cancel) -> Result<MutexGuard<'a, T>> {
     // Another transfer might be waiting for the phone to be unlocked.
@@ -839,7 +839,7 @@ mod wpd {
             0x80070005 | 0x80070013 | 0x80030005 | 0x80030013 => denied(),
             0x80004001 | 0x80070032 | 0x80030001 | 0x80004002 => Error::Unsupported,
             0x80070070 | 0x80070027 | 0x80030070 => {
-                Error::Other("There isn't enough room on the device.".into())
+                Error::Other("There isn\u{2019}t enough room on the device.".into())
             }
             0x80070006 | 0x80070014 | 0x8007006c | 0x800700d4 | 0x80070141 | 0x800701e3
             | 0x8007045d | 0x8007048c | 0x80070651 | 0x80070964 | 0x80070015 | 0x8007001f
@@ -1291,7 +1291,7 @@ mod wpd {
                 let wide: Vec<_> = key.encode_utf16().chain([0]).collect();
                 let p = CoTaskMemAlloc(std::mem::size_of_val(wide.as_slice())).cast::<u16>();
                 if p.is_null() {
-                    return Err(Error::Other("There isn't enough memory.".into()));
+                    return Err(Error::Other("There isn\u{2019}t enough memory.".into()));
                 }
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
                 let mut v = PROPVARIANT::default();
