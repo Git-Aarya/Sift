@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use connect::{Cancel, Service};
 use convert::How;
-use gfx::{hash_of, Bitmap, Rect};
+use gfx::{hash_of, Bitmap, Color, Rect};
 
 use super::doc::Doc;
 use super::pane::State;
@@ -27,6 +27,7 @@ use crate::sys::kind::Kind;
 use crate::sys::list::{self, Listing, CLOUD_ONLY};
 use crate::sys::sort::natural;
 use crate::sys::wide::os;
+use crate::ui::theme::Theme;
 use crate::ui::{glyph, Scroll};
 
 /// When things change quickly, the last one has to stay this long before it is loaded.
@@ -174,6 +175,8 @@ pub struct View {
     /// The size in pixels and the page that were asked for last, and when a better one should be.
     asked: (u32, u32, u32),
     ask_at: Option<f64>,
+    /// The theme's colours behind it, to notice when the theme changes.
+    squares: Option<(Color, Color)>,
     /// The picture is all there is, and not made smaller.
     pub whole: bool,
     /// What the helper is still busy with: the picture, the text, and the rest.
@@ -290,10 +293,28 @@ fn length(s: &str) -> String {
     }
 }
 
+/// The two colours of the pattern: close to the theme, or to its opposite.
+fn square_colors(theme: &Theme, turned: bool) -> (Color, Color) {
+    let surface = theme.surface.opaque();
+    let ink = if theme.dark { Color::WHITE } else { Color::BLACK };
+    let from = if turned { 0.78 } else { 0.0 };
+    (surface.mix(ink, from), surface.mix(ink, from + 0.037))
+}
+
+/// Whether what can be seen in a picture is as dark as a dark theme, or as light as a light one.
+fn drowns(px: &[u32], dark: bool) -> bool {
+    let (mut light, mut seen) = (0u64, 0u64);
+    for p in px.iter().filter(|p| **p >> 24 > 0) {
+        light += u64::from((p >> 16 & 255) * 54 + (p >> 8 & 255) * 183 + (p & 255) * 19) >> 8;
+        seen += u64::from(p >> 24);
+    }
+    if dark { light * 100 < seen * 28 } else { light * 100 > seen * 82 }
+}
+
 /// A pattern behind pictures with transparent parts, so that what is in them can be seen whatever
 /// colour it has.
-fn on_squares(px: &mut [u32], w: usize, side: usize, dark: bool) {
-    let (a, b) = if dark { (0xff50535bu32, 0xff5c5f68u32) } else { (0xffffffff, 0xffe6e8ec) };
+fn on_squares(px: &mut [u32], w: usize, side: usize, (a, b): (Color, Color)) {
+    let (a, b) = (a.premul(), b.premul());
     for (y, row) in px.chunks_exact_mut(w.max(1)).enumerate() {
         for (x, p) in row.iter_mut().enumerate().filter(|(_, p)| **p >> 24 < 255) {
             let back = if (x / side + y / side).is_multiple_of(2) { a } else { b };
@@ -340,6 +361,7 @@ impl View {
             turn: 0.0,
             asked: (0, 0, 0),
             ask_at: None,
+            squares: None,
             whole: false,
             picture: None,
             reading: None,
@@ -820,8 +842,9 @@ impl App {
         let Some(v) = self.look.view(run) else { return };
         v.ask_at = None;
         let want = wanted(room, scale, v.zoom, v.page);
-        let Some(path) = v.file.clone().filter(|_| v.asked != want) else { return };
-        v.asked = want;
+        let squares = (v.of.kind == Kind::Image).then(|| square_colors(&self.ui.t, false));
+        let Some(path) = v.file.clone().filter(|_| v.asked != want || v.squares != squares) else { return };
+        (v.asked, v.squares) = (want, squares);
         let old = v.picture.take();
         let (w, h, page) = want;
         if let Some(id) = old {
@@ -837,7 +860,7 @@ impl App {
     }
 
     fn picture_came(&mut self, run: u32, asked: (u32, u32, u32), tell: Tell, blob: Vec<u8>) {
-        let (dark, side, now) = (self.ui.t.dark, (9.0 * self.ui.c.scale) as usize, self.ui.now);
+        let (side, now) = ((9.0 * self.ui.c.scale) as usize, self.ui.now);
         let Some(v) = self.look.view(run) else { return };
         v.picture = None;
         match tell {
@@ -845,7 +868,9 @@ impl App {
                 let mut px: Vec<u32> = blob.chunks_exact(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect();
                 drop(blob);
                 if v.of.kind == Kind::Image {
-                    on_squares(&mut px, w as usize, side.max(4), dark);
+                    let turned = drowns(&px, self.ui.t.dark);
+                    on_squares(&mut px, w as usize, side.max(4), square_colors(&self.ui.t, turned));
+                    v.squares = Some(square_colors(&self.ui.t, false));
                 }
                 let solid = [0, w - 1, w * (h - 1), w * h - 1].iter().all(|&at| px[at as usize] >> 24 > 250);
                 v.pages = pages.max(1);
@@ -881,12 +906,13 @@ impl App {
         let (w, h) = (a.img.w as f32, a.img.h as f32);
         let k = (want.0 as f32 / w).min(want.1 as f32 / h);
         let fits = (k - 1.0).abs() * w.max(h) < 2.0 || v.whole && k >= 1.0;
-        if want == v.asked || fits && want.2 == v.asked.2 {
+        let recolor = v.of.kind == Kind::Image && v.squares != Some(square_colors(&self.ui.t, false));
+        if !recolor && (want == v.asked || fits && want.2 == v.asked.2) {
             v.ask_at = None;
             return;
         }
         let at = *v.ask_at.get_or_insert(if want.2 != v.asked.2 { now } else { now + 0.14 });
-        if at <= now {
+        if recolor || at <= now {
             v.ask_at = None;
             let run = v.run;
             // The view is being drawn, and only comes back afterwards.
@@ -1347,8 +1373,24 @@ mod tests {
 
     #[test]
     fn squares_only_show_through_what_is_clear() {
-        let mut px = vec![0u32, 0xff112233, 0, 0];
-        on_squares(&mut px, 2, 1, true);
-        assert_eq!(px, [0xff50535b, 0xff112233, 0xff5c5f68, 0xff50535b]);
+        let (a, b) = (Color::hex(0x0f1013), Color::hex(0x17181b));
+        let mut px = [0, 0xff112233, 0, 0];
+        on_squares(&mut px, 2, 1, (a, b));
+        assert_eq!(px, [0xff0f1013, 0xff112233, 0xff17181b, 0xff0f1013]);
+    }
+
+    #[test]
+    fn squares_never_hide_the_picture() {
+        let level = |c: Color| (c.premul() >> 8 & 255) as i32;
+        for theme in crate::ui::theme::presets().into_iter().map(Theme::new) {
+            for ink in [0xff000000u32, 0xff1c1c1c, 0xffd8d8d8, 0xffffffff] {
+                let px = [0, ink, 0, ink];
+                let (a, b) = square_colors(&theme, drowns(&px, theme.dark));
+                for square in [a, b] {
+                    assert!((level(square) - (ink >> 8 & 255) as i32).abs() > 100, "{ink:x} on {square:?}");
+                }
+                assert!((level(a) - level(b)).abs() <= 12);
+            }
+        }
     }
 }
