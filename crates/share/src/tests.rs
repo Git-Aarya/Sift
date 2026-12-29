@@ -331,3 +331,29 @@ fn connection_limit() {
     last.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"HTTP/1.1 503");
 }
+
+#[test]
+fn duplicate_long_name() {
+    let name = format!("a{}.txt", "\u{1f331}".repeat(125));
+    assert!(http::safe(&name));
+    let next = http::unique(&name, 2, false);
+    assert!(next.ends_with(" (2).txt") && http::safe(&next));
+}
+
+#[test]
+fn head_reports_whole_file() {
+    let dir = Folder::new();
+    let (srv, _) = dir.start(10000);
+    let reply = srv.raw(&srv.req("HEAD", "f/0/a", "Range: bytes=0-1\r\n\r\n"));
+    let text = String::from_utf8(reply).unwrap();
+    assert!(text.starts_with("HTTP/1.1 200") && text.contains("Content-Length: 10\r\n"));
+    assert!(text.ends_with("\r\n\r\n"));
+}
+
+#[test]
+fn range_unit_case() {
+    let dir = Folder::new();
+    let (srv, _) = dir.start(10000);
+    let text = srv.get("f/0/a", "Range: Bytes=3-5\r\n\r\n");
+    assert!(text.starts_with("HTTP/1.1 206") && text.ends_with("\r\n\r\n345"));
+}

@@ -361,7 +361,20 @@ pub fn unique(name: &str, n: usize, dir: bool) -> String {
             .filter(|&i| i > 0)
             .map_or((name, ""), |i| name.split_at(i))
     };
-    format!("{stem} ({n}){ext}")
+    let suffix = format!(" ({n})");
+    let room = 255 - suffix.len();
+    let (mut stem, ext) = if ext.encode_utf16().count() >= room {
+        (name, "")
+    } else {
+        (stem, ext)
+    };
+    let mut length = stem.encode_utf16().count() + ext.encode_utf16().count();
+    while length > room {
+        let Some(c) = stem.chars().next_back() else { break };
+        stem = &stem[..stem.len() - c.len_utf8()];
+        length -= c.len_utf16();
+    }
+    format!("{stem}{suffix}{ext}")
 }
 pub fn open(path: &Path) -> io::Result<File> {
     // Pin the directory while walking it. A junction in its place could lead outside the offer.
@@ -569,7 +582,11 @@ fn disposition(name: &str, inline: bool) -> String {
 }
 
 fn range(value: &str, size: u64) -> Option<(u64, u64)> {
-    let (a, b) = value.strip_prefix("bytes=")?.split_once('-')?;
+    let (unit, spec) = value.split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
     let number = |v: &str| {
         if v.bytes().all(|b| b.is_ascii_digit()) {
             v.parse::<u64>().ok()
@@ -643,7 +660,7 @@ fn download(s: &TcpStream, state: &State, q: &Request<'_>) -> io::Result<bool> {
         };
         let size = file.metadata()?.len();
         extra.push_str("Accept-Ranges: bytes\r\n");
-        let (status, len) = if let Some(value) = q.range {
+        let (status, len) = if let Some(value) = q.range.filter(|_| !q.head) {
             let Some((start, end)) = range(value, size) else {
                 headers(
                     s,
