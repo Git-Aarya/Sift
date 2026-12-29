@@ -264,7 +264,11 @@ fn fit(title: &str, more: &str, typed: &[String]) -> Option<(i32, Vec<(usize, us
 /// Whether a folder is another one or somewhere in it. The one on screen only counts itself, since
 /// moving things from there to a folder in it is common.
 fn same_or_below(p: &Path, other: &Path, here: Option<&Path>) -> bool {
-    p == other || here != Some(other) && p.starts_with(other)
+    let mut parts = p.components();
+    if !other.components().all(|c| parts.next().is_some_and(|a| a.as_os_str().eq_ignore_ascii_case(c.as_os_str()))) {
+        return false;
+    }
+    parts.next().is_none() || here != Some(other)
 }
 
 /// Whether something typed is meant as an address and not as words to look for.
@@ -432,7 +436,7 @@ impl Look {
 
     /// Whether something can be chosen, or leads to what can be.
     fn wanted(&self, p: &Path, dir: bool) -> bool {
-        self.picking.is_none_or(|e| dir || ends_with(p, e))
+        !self.skipped(p) && self.picking.is_none_or(|e| dir || ends_with(p, e))
     }
 
     /// Before anything is typed: what was opened last, and where someone goes the most.
@@ -488,7 +492,7 @@ impl Look {
         below.retain(|r| !matches!(&r.what, What::Folder(q) | What::File(q) if q == p));
         below.truncate(if self.picking.is_some() { 400 } else { MOST });
         got.rows.append(&mut below);
-        let new = there.is_none() && self.make && dir.is_dir();
+        let new = there.is_none() && self.make && !self.skipped(p) && dir.is_dir();
         if new && p.file_name().is_some_and(|n| fileops::name_problem(&n.to_string_lossy()).is_none()) {
             got.rows.push(Row::new(What::Make(p.to_path_buf()), format!("Create {text}"), glyph::NEW_FOLDER, "New folder"));
         }
@@ -692,6 +696,7 @@ impl App {
         let text = p.field.text.trim().to_string();
         let commands = p.only == Only::Commands || text.starts_with('>');
         p.ask_at = (ask && !commands && p.pick.is_none() && matches!(p.only, Only::All | Only::Files) && text.chars().count() >= 3).then_some(now + 0.4);
+        // Until there is something new, what was found for the letters before stays on screen.
         if commands {
             p.far.clear();
             p.waiting = false;
@@ -1094,13 +1099,25 @@ impl App {
         }
         p.at = i;
         p.chosen = Some(p.rows[i].what.clone());
-        let with = |m: Mods| move |app: &mut App| app.palette_open(i, m);
+        // More results can move the row while the menu is open.
+        let target = p.rows[i].what.clone();
+        let locate = move |app: &App| {
+            let p = app.palette.as_ref().filter(|p| p.pick.is_none())?;
+            p.rows.iter().position(|r| std::mem::discriminant(&r.what) == std::mem::discriminant(&target) && r.what.same(&target))
+        };
+        let with = |m: Mods| {
+            let locate = locate.clone();
+            move |app: &mut App| if let Some(at) = locate(app) { app.palette_open(at, m); }
+        };
         let none = Mods::default();
         let mut items = vec![Item::new("Open", glyph::OPEN, with(none)).keys("Enter")];
         if let What::Program(_) = &p.rows[i].what {
             items.push(Item::new("Run as administrator", glyph::SHIELD, with(Mods { ctrl: true, shift: true, ..none })).keys("Ctrl+Shift+Enter"));
         }
-        let does = |c: Cmd| move |app: &mut App| app.palette_run(i, c);
+        let does = |c: Cmd| {
+            let locate = locate.clone();
+            move |app: &mut App| if let Some(at) = locate(app) { app.palette_run(at, c); }
+        };
         if let What::File(f) | What::Folder(f) = &p.rows[i].what {
             items.push(Item::new("Show in its folder", glyph::FOLDER, with(Mods { ctrl: true, ..none })).keys("Ctrl+Enter"));
             if matches!(p.rows[i].what, What::Folder(_)) {
@@ -1532,6 +1549,30 @@ fn row_top(rows: &[Row], i: usize) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_after_reorder() {
+        let mut s = super::super::stage::Stage::new("palette-menu", &["one", "two"]);
+        let a = &mut s.0;
+        a.programs.since = Some(a.ui.now);
+        a.open_palette();
+        a.palette.as_mut().unwrap().rows = ["one", "two"].map(|n| file_row(s.1.join(n), false, 0, "Files")).to_vec();
+        a.palette_menu(0, true);
+        a.palette.as_mut().unwrap().rows.swap(0, 1);
+        a.menu_click(Wid::Menu(0, 4)); // Move to
+        assert_eq!(a.palette.as_ref().unwrap().pick.as_ref().unwrap().skip[0], s.1.join("one"));
+    }
+
+    #[test]
+    fn skip_typed_destination() {
+        let s = super::super::stage::Stage::new("palette-skip", &["source/inside/x"]);
+        for name in ["source", "SOURCE/inside", "source/new"] {
+            let p = s.1.join(name);
+            let text = p.to_string_lossy().into_owned();
+            let look = Look { text, only: Only::Folders, typed: Some(p), recent: Vec::new(), visits: Default::default(), make: true, picking: Some(&[]), here: Some(s.1.clone()), notes: Vec::new(), skip: vec![s.1.join("source")], programs: false, index: Default::default(), stop: Default::default() };
+            assert!(look.find().rows.is_empty(), "{name}");
+        }
+    }
 
     #[test]
     fn highlight_boundaries() {
