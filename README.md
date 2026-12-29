@@ -4,8 +4,8 @@
 
 # Sift
 
-**A light, quick file explorer for Windows.**<br>
-It opens at once, stays out of the way, and does more than the one that comes with Windows.
+**The ultra-lightweight, native replacement for Windows File Explorer.**<br>
+~6 MB of memory when idle, no telemetry, no Electron. It opens at once, stays out of the way, and does more than the one that comes with Windows.
 
 [![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0047ff?style=flat-square)](#get-it)
 [![Written in Rust](https://img.shields.io/badge/written%20in-Rust-0047ff?style=flat-square)](#how-it-is-built)
@@ -124,7 +124,14 @@ One window in all 11 themes, and there is an editor for your own colours. Put th
 
 ## Get it
 
-There is no download yet. Building it takes a few minutes, with [Rust](https://rustup.rs) and the C++ build tools of Visual Studio installed:
+**[Download Sift.exe](https://github.com/Git-Aarya/Sift/releases/latest/download/Sift.exe)** and start it. That is the whole program: one file of 10 MB for Windows 10 and 11 (64-bit), with nothing to install first. There is a [ZIP](https://github.com/Git-Aarya/Sift/releases/latest/download/Sift.zip) as well, and every version is on the [releases page](https://github.com/Git-Aarya/Sift/releases).
+
+> [!NOTE]
+> The first time, Windows may say that it protected your PC. It does that for programs that few people have downloaded and that aren't signed with a paid certificate. **More info > Run anyway** starts it. The page of each release has the checksum of the file, so that you can check it.
+
+Sift runs from anywhere, without installing. **Settings > Windows** installs it for your account and lets you choose what it takes over from Explorer: Win+E, folders that other programs open, an entry in the right-click menu. Every switch works both ways, uninstalling is on the same page, and none of it needs administrator rights.
+
+To build it yourself instead, you need [Rust](https://rustup.rs) and the C++ build tools of Visual Studio, and a few minutes:
 
 ```
 git clone https://github.com/Git-Aarya/Sift.git
@@ -132,8 +139,6 @@ cd Sift
 cargo build --release
 target\release\sift.exe
 ```
-
-It runs from anywhere, without installing. **Settings > Windows** installs it for your account and lets you choose what it takes over from Explorer: Win+E, folders that other programs open, an entry in the right-click menu. Every switch works both ways, uninstalling is on the same page, and none of it needs administrator rights.
 
 To try it without touching the settings you have, start it with `SIFT_HOME` set to the full path of any empty folder.
 
