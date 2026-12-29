@@ -99,18 +99,33 @@ fn friendly(id: &str) -> String {
 
 /// Only ask Windows for what it knows already. A locked phone can wait for an answer for minutes.
 pub fn list() -> Vec<Phone> {
-    interfaces()
+    let all = interfaces()
         .into_iter()
         .filter(|id| !id.to_ascii_lowercase().contains("wpdbusenum"))
         .map(|id| Phone {
             name: friendly(&id),
             id,
-        })
-        .collect()
+        });
+    #[cfg(debug_assertions)]
+    let all = all.chain(std::env::var("SIFT_PHONE").ok().map(|dir| Phone {
+        id: format!("{PRETEND}{dir}"),
+        name: "Pixel 9".into(),
+    }));
+    all.collect()
 }
+
+/// What the name of a folder that stands for a phone starts with.
+#[cfg(debug_assertions)]
+pub const PRETEND: &str = "folder:";
+#[cfg(debug_assertions)]
+mod folder;
 
 /// The connection waits until someone opens a folder.
 pub fn open(id: &str) -> Arc<dyn Provider> {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = id.strip_prefix(PRETEND) {
+        return Arc::new(folder::Folder(dir.into()));
+    }
     let id = id.to_owned();
     Arc::new(Cable::new(move || wpd::Device::open(&id, false)))
 }
