@@ -729,7 +729,7 @@ impl<W: Wire> Provider for Cable<W> {
             secrets::finish_download(&tmp, dest)
         })();
         if result.is_err() {
-            let _ = fs::remove_file(tmp);
+            longpath::clear(&tmp);
         }
         result
     }

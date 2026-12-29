@@ -399,7 +399,7 @@ impl Provider for Rclone {
             .and_then(|_| c.check())
             .and_then(|_| secrets::finish_download(&tmp, dest));
         if result.is_err() {
-            let _ = fs::remove_file(tmp);
+            longpath::clear(&tmp);
         }
         result
     }
