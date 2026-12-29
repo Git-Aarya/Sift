@@ -520,6 +520,13 @@ impl App {
         out
     }
 
+    pub fn readable_archive(&self, pos: usize) -> bool {
+        let p = self.here();
+        if !p.on_disk() || !matches!(p.entry(pos).kind, Kind::Archive | Kind::DiskImage) { return false; }
+        let path = p.path(pos);
+        archive::is_archive(&path) && !matches!(super::openers::ending(&path).as_str(), "jar" | "war" | "xpi")
+    }
+
     /// The menu for the files that are selected.
     pub fn file_items(&self) -> Vec<Item> {
         let p = self.here();
@@ -536,6 +543,12 @@ impl App {
             out.push(self.item(Cmd::OpenInTab));
             out.push(self.item(Cmd::OpenBeside));
         } else if one && disk {
+            if self.readable_archive(first) && self.opener(&p.path(first)) != super::openers::By::Sift {
+                if e.kind == Kind::DiskImage && self.opener(&p.path(first)) == super::openers::By::Windows {
+                    out[0].label = "Mount".into();
+                }
+                out.push(self.item(Cmd::LookInside));
+            }
             out.push(self.item(Cmd::OpenWith));
             if matches!(e.kind, Kind::App | Kind::Installer | Kind::Shortcut) {
                 out.push(self.item(Cmd::OpenAdmin));
@@ -577,7 +590,7 @@ impl App {
             out.push(Item { danger: true, ..self.item(Cmd::Delete) });
         }
         if disk {
-            if all(&|e| e.kind == Kind::Archive) {
+            if chosen.iter().all(|&c| self.readable_archive(c)) {
                 out.push(self.item(Cmd::Extract).line());
                 out.push(self.item(Cmd::ExtractTo));
                 out.push(self.item(Cmd::Compress));
@@ -864,7 +877,7 @@ impl App {
         let p: &Pane = self.here();
         let chosen = p.chosen();
         let files = !chosen.is_empty() && chosen.iter().all(|&c| !p.entry(c).is_dir());
-        let archives = !chosen.is_empty() && chosen.iter().all(|&c| p.entry(c).kind == Kind::Archive);
+        let archives = !chosen.is_empty() && chosen.iter().all(|&c| self.readable_archive(c));
         if p.place == Place::Bin {
             return vec![Cmd::Restore, Cmd::Erase];
         }
@@ -886,6 +899,9 @@ impl App {
         }
         let mut v = vec![Cmd::Cut, Cmd::Copy, Cmd::MoveTo, if chosen.len() > 1 { Cmd::BulkRename } else { Cmd::Rename }];
         v.push(if archives { Cmd::Extract } else { Cmd::Compress });
+        if archives && chosen.len() == 1 && self.opener(&p.path(chosen[0])) != super::openers::By::Sift {
+            v.push(Cmd::LookInside);
+        }
         if files {
             v.push(Cmd::Convert);
         }
@@ -899,6 +915,25 @@ impl App {
 mod tests {
     use super::super::stage::Stage;
     use super::*;
+
+    #[test]
+    fn archive_menu_respects_default_apps() {
+        let mut s = Stage::new("archive-menu", &["a.iso", "b.img", "c.zip", "d.jar", "e.apk", "f.exe", "g.docx", "h.vhdx"]);
+        for pos in 0..s.0.here().len() {
+            s.0.here_mut().pick_only(pos);
+            let path = s.0.here().path(pos);
+            let ext = super::super::openers::ending(&path);
+            let image = matches!(ext.as_str(), "iso" | "img");
+            let archive = image || ext == "zip";
+            let menu = s.0.file_items();
+            let has = |cmd: Cmd| menu.iter().any(|i| i.label == cmd.title());
+            assert_eq!(has(Cmd::Extract), archive, "{ext}");
+            assert_eq!(has(Cmd::ExtractTo), archive);
+            assert_eq!(has(Cmd::LookInside), image);
+            assert_eq!(s.0.actions().contains(&Cmd::Extract), archive);
+            if image { assert_eq!(menu[0].label, "Mount"); }
+        }
+    }
 
     #[test]
     fn submenus_and_the_mouse() {

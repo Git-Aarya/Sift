@@ -263,6 +263,7 @@ impl App {
     }
 
     pub fn extract_to(&mut self) {
+        let selected = super::remote::Inner::of(self.here());
         let Some(all) = self.chosen_archives() else { return };
         let Some(dir) = all[0].parent().map(Path::to_path_buf) else { return };
         let start = if all.len() == 1 { dir.join(archive::stem(&all[0])) } else { dir.clone() };
@@ -288,6 +289,9 @@ impl App {
         .ready(|app| matches!(Place::typed(&app.said("to"), None), Some(Place::Folder(_))))
         .ok("Extract", move |app| {
             if let Some(Place::Folder(to)) = Place::typed(&app.said("to"), None) {
+                if let Some(inner) = selected.clone() {
+                    return app.bring_out(inner, to);
+                }
                 app.extract(all.clone(), Some(to));
             }
         });

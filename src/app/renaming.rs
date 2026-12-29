@@ -120,7 +120,7 @@ enum Home {
     /// The account, and what it calls them.
     Account(String, Vec<connect::Item>),
     /// A folder of a ZIP file.
-    Zip(PathBuf, String),
+    Zip(PathBuf),
 }
 
 /// The dialog that is open.
@@ -286,7 +286,7 @@ impl App {
         let p = self.here();
         let mut home = match &p.place {
             Place::Cloud { account, .. } if p.caps.rename => Home::Account(account.clone(), Vec::new()),
-            Place::Archive { file, inner } if p.caps.rename => Home::Zip(file.clone(), inner.clone()),
+            Place::Archive { file, .. } if p.caps.rename => Home::Zip(file.clone()),
             _ if p.on_disk() => Home::Drive,
             _ => return self.toast(glyph::RENAME, "Names can\u{2019}t be changed here"),
         };
@@ -306,8 +306,7 @@ impl App {
         let mut dirs: Vec<PathBuf> = files.iter().filter_map(|f| f.path.parent().map(Path::to_path_buf)).collect();
         dirs.sort();
         dirs.dedup();
-        // Files that aren't on a drive are all in the folder that is open.
-        let names = (!matches!(home, Home::Drive)).then(|| Arc::new((0..p.list.len()).map(|i| key(Path::new(&*p.list.name(i)))).collect()));
+        let names = (!matches!(home, Home::Drive)).then(|| Arc::new((0..p.list.len()).map(|i| key(&p.list.path(i))).collect()));
         if let Home::Account(_, items) = &mut home {
             items.extend(chosen.iter().filter_map(|&i| p.list.remote.get(p.row(i)).cloned()));
             if items.len() != files.len() {
@@ -919,9 +918,15 @@ impl App {
                 let list = changed.iter().map(|&i| (items[ids[i]].clone(), plan.rows[i].name.clone())).collect();
                 return self.rename_many_remote(account, list);
             }
-            Home::Zip(file, inner) => {
-                let list = changed.iter().map(|&i| (name_of(&files[i].path), plan.rows[i].name.clone())).collect();
-                return self.rename_inside(file, &inner, list);
+            Home::Zip(file) => {
+                let mut list = Vec::with_capacity(changed.len());
+                for i in changed {
+                    let path = &files[i].path;
+                    let Some(old) = super::remote::archive_path(&file, path) else { return };
+                    let Some(new) = super::remote::archive_path(&file, &path.with_file_name(&plan.rows[i].name)) else { return };
+                    list.push((old, new));
+                }
+                return self.rename_inside(file, "", list);
             }
         }
         let pairs: Vec<(PathBuf, PathBuf)> = changed.iter().map(|&i| (all[ids[i]].path.clone(), all[ids[i]].path.with_file_name(&plan.rows[i].name))).collect();

@@ -48,7 +48,16 @@ fn unescape(s: &str) -> String {
     s.replace("%7C", "|").replace("%25", "%")
 }
 
+// A control character cannot occur in a folder name. The query itself can contain slashes.
+pub fn archive_parts(inner: &str) -> (&str, Option<&str>) {
+    inner.split_once(super::remote::FIND).map_or((inner, None), |(dir, text)| (dir, Some(text)))
+}
+
 impl Place {
+    pub fn archive_results(&self) -> bool {
+        matches!(self, Place::Archive { inner, .. } if archive_parts(inner).1.is_some())
+    }
+
     /// A path is a folder, unless it is only the name of another computer.
     pub fn at(p: PathBuf) -> Place {
         match server(&p) {
@@ -204,6 +213,7 @@ impl Place {
             Place::Folder(p) => p.to_string_lossy().to_lowercase(),
             // The list of projects or folders at the top has little to do with what is in them.
             Place::Cloud { account, trail } => format!("app:cloud|{account}{}", if trail.is_empty() { "|" } else { "" }),
+            Place::Archive { .. } if self.archive_results() => "app:archive-search".into(),
             Place::Archive { .. } => "app:archive".into(),
             Place::Search { .. } => "app:search".into(),
             Place::Tag(_) => "app:tag".into(),
@@ -220,6 +230,7 @@ impl Place {
                 None => share(p).map_or(Place::Home, |s| Place::Net(s.0.into())),
             }),
             Place::Net(host) if !host.is_empty() => Some(Place::Net(String::new())),
+            Place::Archive { file, inner } if self.archive_results() => Some(Place::Archive { file: file.clone(), inner: archive_parts(inner).0.into() }),
             Place::Archive { file, inner } if inner.is_empty() => file.parent().map(|p| Place::Folder(p.into())),
             Place::Archive { file, inner } => {
                 let up = inner.rsplit_once('/').map(|(a, _)| a).unwrap_or("");
@@ -237,6 +248,7 @@ impl Place {
     /// What it is called in the place it is in.
     pub fn leaf(&self) -> Option<OsString> {
         match self {
+            Place::Archive { .. } if self.archive_results() => None,
             Place::Archive { file, inner } => match inner.rsplit('/').next() {
                 Some(n) if !n.is_empty() => Some(n.into()),
                 _ => file.file_name().map(|n| n.to_os_string()),
@@ -261,8 +273,10 @@ impl Place {
             Place::Archive { file, inner } => {
                 let mut v = Place::Folder(file.parent().map(Into::into).unwrap_or_default()).trail();
                 v.push(Place::Archive { file: file.clone(), inner: String::new() });
+                let (inner, search) = archive_parts(inner);
                 let ends = inner.match_indices('/').map(|(i, _)| i).chain((!inner.is_empty()).then_some(inner.len()));
                 v.extend(ends.map(|i| Place::Archive { file: file.clone(), inner: inner[..i].into() }));
+                if search.is_some() { v.push(self.clone()); }
                 v
             }
             Place::Cloud { account, trail } => (0..=trail.len()).map(|n| Place::Cloud { account: account.clone(), trail: trail[..n].to_vec() }).collect(),
@@ -431,6 +445,7 @@ impl Names<'_> {
             Place::Tag(n) => self.tag(*n),
             Place::Recent => "Recent".into(),
             Place::Bin => "Recycle Bin".into(),
+            Place::Archive { inner, .. } if p.archive_results() => format!("\u{201c}{}\u{201d}", archive_parts(inner).1.unwrap_or_default()),
             Place::Archive { file, inner } => match inner.rsplit('/').next() {
                 Some(n) if !n.is_empty() => n.into(),
                 _ => name(file).unwrap_or_default(),
@@ -501,6 +516,7 @@ impl Names<'_> {
             Place::Tag(_) => glyph::TAG,
             Place::Recent => glyph::RECENT,
             Place::Bin => glyph::DELETE,
+            Place::Archive { .. } if p.archive_results() => glyph::SEARCH,
             Place::Archive { .. } => glyph::ZIP,
             Place::Cloud { account, .. } if account.starts_with(PUBLIC_GITHUB) => glyph::CODE,
             Place::Cloud { account, .. } => self.cfg.accounts.iter().find(|a| a.id == *account).map(|a| service_glyph(a.service)).unwrap_or(glyph::CLOUD),

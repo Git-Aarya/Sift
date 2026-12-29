@@ -127,6 +127,19 @@ impl App {
     /// Goes up and selects the folder that was just left.
     pub fn go_up(&mut self) {
         let p = self.here();
+        // An archive opened from another one lives in a temporary folder.
+        if let Place::Archive { file, inner } = &p.place {
+            if inner.is_empty() && file.starts_with(super::copies::open_dir()) {
+                if let Some(origin) = p.back.iter().rev().find(|s| !s.place.is_in_archive(file)) {
+                    if matches!(origin.place, Place::Archive { .. } | Place::Cloud { .. }) {
+                        let spot = origin.clone();
+                        self.go_in(p.id, spot.place);
+                        self.here_mut().want = spot.name.into_iter().collect();
+                        return;
+                    }
+                }
+            }
+        }
         let Some(up) = p.place.parent() else { return };
         let (id, from) = (p.id, p.place.leaf());
         self.go_in(id, up);
@@ -353,6 +366,15 @@ impl App {
     }
 
     fn load_archive(&mut self, run: Run, file: PathBuf, inner: String) {
+        if !self.world.is_slow(&file) && !self.world.is_removable(&file) && self.pane_by_id(run.id).is_some_and(|p| p.watch.is_none()) {
+            let path = file.clone();
+            self.work.run(move || path.parent().and_then(Watch::new), move |app, watch| {
+                if let (Some(p), Some(mut w)) = (app.pane_by_id(run.id).filter(|p| run.is_of(p)), watch) {
+                    w.start();
+                    p.watch = Some(w);
+                }
+            });
+        }
         // Forget archives that nobody is looking at any more.
         let open: Vec<PathBuf> = self.tabs.iter().flat_map(|t| &t.panes).filter_map(|p| if let Place::Archive { file, .. } = &p.place { Some(file.clone()) } else { None }).collect();
         self.archives.retain(|a| open.contains(&a.file));
@@ -367,27 +389,45 @@ impl App {
         self.look_inside(file, known, hold, move |app, got| match got {
             Err(f) => app.loaded(run, Err(f)),
             Ok(all) => {
-                let mut inner = inner;
-                if !inner.is_empty() {
-                    // A path that was typed can be written in other letters, or lead to a file. That
-                    // gets selected in its folder.
-                    let low = inner.to_lowercase();
-                    let Some(e) = all.entries.iter().find(|e| e.path == inner).or_else(|| all.entries.iter().find(|e| e.path.to_lowercase() == low)) else {
-                        return app.loaded(run, Err(Fault::new("This folder isn\u{2019}t there any more", "The archive has nothing with that name. Something may have changed it.", Fix::Nothing)));
-                    };
-                    let (dir, name) = if e.is_dir { (&*e.path, "") } else { e.path.rsplit_once('/').unwrap_or(("", &e.path)) };
-                    let Some(p) = app.pane_by_id(run.id).filter(|p| run.is_of(p)) else { return };
-                    if !name.is_empty() {
-                        p.want = vec![name.into()];
-                    }
-                    inner = dir.to_string();
-                    p.place = Place::Archive { file: all.file.clone(), inner: inner.clone() };
-                }
+                if !app.pane_by_id(run.id).is_some_and(|p| run.is_of(p)) { return; }
                 app.archives.retain(|a| a.file != all.file);
                 app.archives.push(all.clone());
-                let can = all.zip && all.file.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-                let caps = connect::Caps { make_dir: can, rename: can, delete: can, ..Default::default() };
-                app.work.run(move || super::remote::rows(&all.entries, &all.file, &inner), move |app, list| app.loaded(run, Ok(Loaded { list, caps, ..Default::default() })));
+                let can = all.read_only.is_none();
+                let caps = connect::Caps { search: true, make_dir: can, rename: can, delete: can, ..Default::default() };
+                app.work.run(move || {
+                    let (folder, search) = super::place::archive_parts(&inner);
+                    let (dir, name) = if folder.is_empty() {
+                        ("", "")
+                    } else {
+                        // A typed path can use different letters or lead to a file.
+                        let low = folder.to_lowercase();
+                        let Some(e) = all.entries.iter().find(|e| e.path == folder).or_else(|| all.entries.iter().find(|e| e.path.to_lowercase() == low)) else {
+                            return Err(Fault::new("This folder isn\u{2019}t there any more", "The archive has nothing with that name. Something may have changed it.", Fix::Nothing));
+                        };
+                        if e.is_dir { (&*e.path, "") } else { e.path.rsplit_once('/').unwrap_or(("", &e.path)) }
+                    };
+                    let mut note = String::new();
+                    let (inner, list) = if let Some(text) = search {
+                        let q = super::parse_query(text);
+                        if q.text.is_some() {
+                            return Err(Fault::new("Can\u{2019}t search inside these files", "Extract the archive first to search file contents.", Fix::Nothing));
+                        }
+                        let list = super::remote::archive_hits(&all.entries, &all.file, dir, &q, MOST_HITS);
+                        if list.len() >= MOST_HITS { note = format!("The first {}", fmt::count(MOST_HITS as u64)); }
+                        (format!("{dir}{}{text}", super::remote::FIND), list)
+                    } else {
+                        (dir.to_string(), super::remote::rows(&all.entries, &all.file, dir))
+                    };
+                    Ok((Place::Archive { file: all.file, inner }, name.to_string(), Loaded { list, caps, note, ..Default::default() }))
+                }, move |app, got| {
+                    let Some(p) = app.pane_by_id(run.id).filter(|p| run.is_of(p)) else { return };
+                    let loaded = got.map(|(place, name, loaded)| {
+                        p.place = place;
+                        if !name.is_empty() { p.want = vec![name.into()]; }
+                        loaded
+                    });
+                    app.loaded(run, loaded);
+                });
             }
         });
     }
@@ -400,8 +440,8 @@ impl App {
         self.work.run(
             move || {
                 let m = list::stat(&file).map_err(Fault::from)?;
-                let empty = Catalog { file, size: m.size, modified: m.modified, entries: [].into(), zip: false };
-                if let Some(k) = known.filter(|k| (k.size, k.modified) == (m.size, m.modified)) {
+                let empty = Catalog { file, size: m.size, modified: m.modified, entries: [].into(), read_only: Some(super::remote::ZIP_ONLY) };
+                if let Some(k) = known.filter(|k| (k.size, k.modified, k.read_only == Some(super::remote::READ_ONLY)) == (m.size, m.modified, m.attrs & 1 != 0)) {
                     return Ok((k, true));
                 }
                 if !archive::is_zip(&empty.file) {
@@ -409,7 +449,18 @@ impl App {
                 }
                 let stop = AtomicBool::new(false);
                 let all = archive::list(&empty.file, &archive::Control { cancel: &stop, progress: &|_, _, _| {} }).map_err(|e| fault(e.to_string()))?;
-                Ok((Catalog { entries: all.into(), zip: true, ..empty }, true))
+                let read_only = if all.iter().any(|e| e.encrypted) {
+                    Some(super::remote::PASSWORD)
+                } else if !empty.file.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+                    Some(super::remote::ZIP_ONLY)
+                } else if archive::has_prefix(&empty.file).map_err(|e| fault(e.to_string()))? {
+                    Some("There is a program in front of this ZIP file. It can't be changed.")
+                } else if m.attrs & 1 != 0 {
+                    Some(super::remote::READ_ONLY)
+                } else {
+                    None
+                };
+                Ok((Catalog { entries: all.into(), read_only, ..empty }, true))
             },
             move |app, got: Result<(Catalog, bool), Fault>| {
                 let empty = match got {
@@ -716,7 +767,7 @@ impl App {
     /// Reads the folders on screen again that can't be watched, such as those on a USB stick.
     pub fn read_unwatched(&mut self) {
         let on_screen = &self.tabs[self.tab].panes;
-        let ids: Vec<u32> = on_screen.iter().filter(|p| matches!(p.place, Place::Folder(_)) && p.watch.is_none() && matches!(p.state, State::Ready)).map(|p| p.id).collect();
+        let ids: Vec<u32> = on_screen.iter().filter(|p| matches!(p.place, Place::Folder(_) | Place::Archive { .. }) && p.watch.is_none() && matches!(p.state, State::Ready)).map(|p| p.id).collect();
         ids.into_iter().for_each(|id| self.reload(id));
     }
 

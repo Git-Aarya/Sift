@@ -77,6 +77,7 @@ fn usual_view(place: &Place, cfg: &Config) -> View {
     let newest = View { sort: Column::Modified, down: true, ..list.clone() };
     match place {
         Place::Recent | Place::Bin => View { group: Group::Date, ..newest },
+        _ if place.archive_results() => list,
         Place::Search { .. } => View { sort: Column::Rank, down: false, ..list },
         Place::Cloud { account, trail } => match cfg.accounts.iter().find(|a| a.id == *account).map(|a| a.service) {
             Some(s) if s.is_mail() => View { group: Group::Date, ..newest },
@@ -91,7 +92,7 @@ fn usual_view(place: &Place, cfg: &Config) -> View {
 /// Whether folders can be shown beside each other there.
 fn has_columns(place: &Place, cfg: &Config) -> bool {
     match place {
-        Place::Folder(_) | Place::Archive { .. } => true,
+        Place::Folder(_) | Place::Archive { .. } => !place.archive_results(),
         Place::Cloud { account, .. } => !cfg.accounts.iter().any(|a| a.id == *account && a.service.is_mail()),
         _ => false,
     }
@@ -295,9 +296,9 @@ impl Pane {
             return None;
         }
         match &self.place {
-            Place::Archive { file, inner } => {
-                let name = self.list.name(self.row(pos));
-                Some(Place::Archive { file: file.clone(), inner: if inner.is_empty() { name.into() } else { format!("{inner}/{name}") } })
+            Place::Archive { file, .. } => {
+                let inner = super::remote::archive_path(file, &self.path(pos))?;
+                Some(Place::Archive { file: file.clone(), inner })
             }
             Place::Cloud { account, trail } => {
                 let item = self.list.remote.get(self.row(pos))?;
@@ -395,7 +396,7 @@ impl Pane {
         self.extra = Extra::default();
         self.state = if got.partial { State::Loading } else { State::Ready };
         self.picked.clear();
-        if !measured.is_empty() {
+        if !measured.is_empty() && !matches!(self.place, Place::Archive { .. }) {
             for i in 0..self.list.len() {
                 if self.list.entries[i].is_dir() {
                     if let Some(&s) = measured.get(&self.key_of(i)) {
@@ -460,13 +461,18 @@ impl Pane {
         }
         let want = std::mem::take(&mut self.want);
         let mut found: Vec<usize> = want.iter().filter_map(|n| {
+            if self.place.archive_results() {
+                return (0..self.list.len()).find(|&i| self.list.path(i).as_os_str() == n);
+            }
             if matches!(self.place, Place::Archive { .. }) {
                 return (0..self.list.len()).find(|&i| self.list.name_bytes(i) == n.as_encoded_bytes());
             }
             self.list.find(n)
         }).collect();
         if found.is_empty() {
-            self.want = want;
+            if !self.place.archive_results() || matches!(self.state, State::Loading) {
+                self.want = want;
+            }
             return false;
         }
         let shown = |p: &Self| {
@@ -608,7 +614,7 @@ impl Pane {
     }
 
     pub fn spot(&self) -> Spot {
-        Spot { place: self.place.clone(), scroll: self.scroll.to, name: self.cursor.filter(|&c| c < self.len()).map(|c| self.name_at(c)) }
+        Spot { place: self.place.clone(), scroll: self.scroll.to, name: self.cursor.filter(|&c| c < self.len()).map(|c| if self.place.archive_results() { self.path(c).into_os_string() } else { self.name_at(c) }) }
     }
 
     /// Scrolls so that the cursor can be seen.

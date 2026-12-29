@@ -472,13 +472,12 @@ impl App {
             return Some(problem);
         }
         let p = self.tabs.iter().flat_map(super::Tab::lists).find(|p| p.id == r.pane)?;
-        // Only there all of them are in one folder.
         if !matches!(p.place, Place::Folder(_) | Place::Archive { .. }) {
             return None;
         }
         let low = new.to_lowercase();
         let same = |i: usize| if new.is_ascii() { p.list.name_bytes(i).eq_ignore_ascii_case(new.as_bytes()) } else { p.list.name(i).to_lowercase() == low };
-        (0..p.list.len()).any(|i| i != r.row && same(i)).then_some("There is something else with that name already.")
+        (0..p.list.len()).any(|i| i != r.row && p.list.entries[i].dir == p.list.entries[r.row].dir && same(i)).then_some("There is something else with that name already.")
     }
 
     pub fn finish_rename(&mut self, save: bool) {

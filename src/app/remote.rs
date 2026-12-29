@@ -38,8 +38,20 @@ pub struct Catalog {
     pub size: u64,
     pub modified: i64,
     pub entries: Arc<[archive::Entry]>,
-    /// Whether it is a ZIP file, which can be changed.
-    pub zip: bool,
+    pub read_only: Option<&'static str>,
+}
+
+pub const ZIP_ONLY: &str = "Files can only be added to ZIP archives.";
+pub const READ_ONLY: &str = "This archive is read-only, so it can't be changed.";
+pub const PASSWORD: &str = "This archive has a password, so it can't be changed.";
+
+impl App {
+    pub fn archive_limit(&self, file: &Path) -> Option<&'static str> {
+        if !file.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+            return Some(ZIP_ONLY);
+        }
+        self.archives.iter().find(|a| a.file == file).and_then(|a| a.read_only)
+    }
 }
 
 /// Things to get out of an archive or an account.
@@ -59,12 +71,9 @@ impl Inner {
             return None;
         }
         match &p.place {
-            Place::Archive { file, inner } => {
-                let path = |&c: &usize| {
-                    let name = p.list.name(p.row(c));
-                    if inner.is_empty() { name.into_owned() } else { format!("{inner}/{name}") }
-                };
-                Some(Inner::Zip { file: file.clone(), inner: positions.iter().map(path).collect() })
+            Place::Archive { file, .. } => {
+                let inner = positions.iter().map(|&c| archive_path(file, &p.path(c))).collect::<Option<_>>()?;
+                Some(Inner::Zip { file: file.clone(), inner })
             }
             Place::Cloud { account, .. } => Some(Inner::Cloud { account: account.clone(), items: positions.iter().filter_map(|&c| p.list.remote.get(p.row(c)).cloned()).collect() }),
             _ => None,
@@ -77,6 +86,42 @@ impl Inner {
             Inner::Cloud { items, .. } => things(&items.iter().map(|i| PathBuf::from(&i.name)).collect::<Vec<_>>()),
         }
     }
+}
+
+pub fn archive_path(file: &Path, path: &Path) -> Option<String> {
+    Some(path.strip_prefix(file).ok()?.to_string_lossy().replace('\\', "/"))
+}
+
+pub fn archive_hits(entries: &[archive::Entry], file: &Path, folder: &str, q: &index::Query, limit: usize) -> Listing {
+    let mut out = Listing::default();
+    let mut dirs = FxMap::default();
+    let mut sizes: FxMap<&str, u64> = FxMap::default();
+    let below = |path: &str| folder.is_empty() || path.strip_prefix(folder).is_some_and(|s| s.starts_with('/'));
+    for e in entries.iter().filter(|e| !e.is_dir && below(&e.path)) {
+        let mut path = e.path.as_str();
+        while let Some((parent, _)) = path.rsplit_once('/') {
+            if parent == folder { break; }
+            let n = sizes.entry(parent).or_default();
+            *n = n.saturating_add(e.size);
+            path = parent;
+        }
+    }
+    for e in entries.iter().filter(|e| below(&e.path)) {
+        let (parent, name) = e.path.rsplit_once('/').unwrap_or(("", &e.path));
+        let size = if e.is_dir { sizes.get(e.path.as_str()).copied().unwrap_or(0) } else { e.size };
+        let modified = fmt::from_unix(e.modified);
+        let attrs = if e.is_dir { DIRECTORY } else { 0 };
+        let ext = if e.is_dir { &[][..] } else { crate::sys::list::extension(name.as_bytes()) };
+        if q.matches(name.as_bytes(), ext, size, modified as u64, attrs) {
+            let dir = *dirs.entry(parent).or_insert_with(|| {
+                out.dirs.push(Place::path_in(file, parent));
+                out.dirs.len() as u32 - 1
+            });
+            out.push(name, Meta { size, modified, attrs, dir, ..Default::default() });
+            if out.len() >= limit { break; }
+        }
+    }
+    out
 }
 
 /// One folder of an archive as rows.
@@ -288,7 +333,7 @@ impl App {
             std::fs::create_dir_all(&dir).map(|_| Copies::Needed(dir))
         }, move |app, result| {
             let dir = match result {
-                Ok(Copies::Ready(there)) => return app.open_paths(there),
+                Ok(Copies::Ready(there)) => return app.open_copies(there),
                 Ok(Copies::Needed(dir)) => dir,
                 Err(e) => return app.warn(fileops::Error::from(e).to_string()),
             };
@@ -297,19 +342,35 @@ impl App {
                 let (into, key) = (into.clone(), key.clone());
                 app.work.run(move || seal(&into), move |app, ()| {
                     app.opened.insert(key, made.clone());
-                    app.open_paths(made);
+                    app.open_copies(made);
                 });
             });
             app.fetch(inner, dir, then);
         });
     }
 
+    fn open_copies(&mut self, paths: Vec<PathBuf>) {
+        let one = paths.len() == 1;
+        let mut plain = Vec::new();
+        for path in paths {
+            if self.opener(&path) == super::openers::By::Sift {
+                let place = Place::Archive { file: path, inner: String::new() };
+                if one { return self.go(place); }
+                self.add_tab(vec![place], false);
+            } else {
+                plain.push(path);
+            }
+        }
+        self.open_paths(plain);
+    }
+
     // Into an archive or account
 
     pub fn add_to_zip(&mut self, file: PathBuf, folder: String, paths: Vec<PathBuf>) {
-        if !file.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
-            return self.warn("Files can only be added to ZIP archives.");
+        if let Some(reason) = self.archive_limit(&file) {
+            return self.warn(reason);
         }
+        let folder = super::place::archive_parts(&folder).0.to_owned();
         let what = format!("adding {} to {}", things(&paths), name_of(&file));
         self.start(super::ops::capital(&what), glyph::ZIP, Ask::AddToZip { archive: file.clone(), folder, from: paths }, move |app, o| {
             app.say_failures("That couldn't be added", &o);
@@ -333,6 +394,9 @@ impl App {
                 continue;
             }
             let name = |path: &String| {
+                if p.place.archive_results() {
+                    return Some(Place::path_in(file, path).into_os_string());
+                }
                 let rest = if inner.is_empty() { path } else { path.strip_prefix(inner.as_str())?.strip_prefix('/')? };
                 rest.split('/').next().map(Into::into)
             };
@@ -367,9 +431,10 @@ impl App {
     fn follow_inside(&mut self, file: &Path, names: &[(String, String)]) {
         for p in self.tabs.iter_mut().flat_map(super::Tab::lists_mut).filter(|p| p.place.is_in_archive(file)) {
             let Place::Archive { inner, .. } = &mut p.place else { continue };
-            let new = names.iter().find_map(|(a, b)| inner.strip_prefix(a.as_str()).filter(|r| r.is_empty() || r.starts_with('/')).map(|r| format!("{b}{r}")));
+            let (folder, search) = super::place::archive_parts(inner);
+            let new = names.iter().find_map(|(a, b)| folder.strip_prefix(a.as_str()).filter(|r| r.is_empty() || r.starts_with('/')).map(|r| format!("{b}{r}")));
             if let Some(new) = new {
-                *inner = new;
+                *inner = search.map_or_else(|| new.clone(), |q| format!("{new}{FIND}{q}"));
             }
         }
     }
@@ -452,6 +517,7 @@ impl App {
         let (account, trail) = match self.here().place.clone() {
             Place::Cloud { account, trail } => (account, trail),
             Place::Archive { file, inner } => {
+                let inner = super::place::archive_parts(&inner).0.to_owned();
                 return self.prompt("New folder", glyph::NEW_FOLDER, "Name", "New folder", "Create", move |app, name| {
                     let path = if inner.is_empty() { name } else { format!("{inner}/{name}") };
                     let (zip, new) = (file.clone(), vec![path.clone()]);
@@ -484,7 +550,8 @@ impl App {
 
     pub fn rename_remote(&mut self, pane: u32, row: usize, new: String) {
         let Some(p) = self.pane_by_id(pane) else { return };
-        if let Place::Archive { file, inner } = p.place.clone() {
+        if let Place::Archive { file, .. } = p.place.clone() {
+            let Some(inner) = archive_path(&file, &p.list.dirs[p.list.entries[row].dir as usize]) else { return };
             let name = p.list.name(row).into_owned();
             self.rename_row(pane, row, &new);
             return self.rename_inside(file, &inner, vec![(name, new)]);
@@ -769,6 +836,139 @@ mod tests {
         s.0.here_mut().want = vec!["mine".into()];
         s.0.work.wait(Duration::from_secs(5)).unwrap()(&mut s.0);
         assert_eq!(s.0.here().want, [std::ffi::OsString::from("mine")]);
+    }
+
+    use crate::app::stage::Stage;
+    use crate::cmd::{Cmd, Key};
+
+    fn pack(s: &Stage, name: &str, from: &str, pass: Option<&str>) -> PathBuf {
+        let file = s.1.join(name);
+        let ctl = archive::Control { cancel: &Default::default(), progress: &|_, _, _| {} };
+        archive::create(&file, &[s.1.join(from)], archive::Format::Zip, archive::Level::Normal, pass, &ctl).unwrap();
+        file
+    }
+
+    fn find(s: &mut Stage, text: &str) {
+        s.0.run(Cmd::FindHere);
+        text.chars().for_each(|c| s.0.typed(c));
+        s.0.filter_enter(Key::parse("Ctrl+Enter").unwrap());
+        s.settle();
+        assert!(s.0.here().place.archive_results());
+    }
+
+    #[test]
+    fn archive_search_scope_and_limit() {
+        let all = [entry("a/b/x.pdf", 4000), entry("a/b/y.pdf", 4000), entry("ab/x.pdf", 5000), entry("a/x.pdf", 1), entry("a/b", 0)];
+        let hits = |text, cap| archive_hits(&all, Path::new("test.zip"), "a", &crate::app::parse_query(text), cap);
+        assert_eq!(hits("*.pdf -y size:>1kb", 10).path(0), PathBuf::from("test.zip\\a\\b\\x.pdf"));
+        assert_eq!(hits("ext:pdf", 10).len(), 3);
+        assert_eq!(hits("*.pdf", 2).len(), 2);
+        assert_eq!(hits("b", 10).entries[0].size, 8000);
+        let p = Place::Archive { file: "test.zip".into(), inner: format!("a/b{FIND}a/b|%") };
+        assert_eq!(Place::parse(&p.to_text()), Some(p.clone()));
+        assert_eq!(p.trail().last(), Some(&p));
+        assert_eq!(p.parent(), Some(Place::Archive { file: "test.zip".into(), inner: "a/b".into() }));
+    }
+
+    #[test]
+    fn archive_result_actions() {
+        let mut s = Stage::new("archive-results", &["Set\\one\\same.txt", "Set\\two\\same.txt", "Set\\top.txt", "extra.txt"]);
+        let zip = pack(&s, "test.zip", "Set", None);
+        let base = Place::Archive { file: zip.clone(), inner: "Set".into() };
+        s.0.go(base.clone());
+        s.settle();
+        assert!(s.0.here().caps.search);
+        find(&mut s, "*.txt");
+        assert_eq!(s.0.here().len(), 3);
+        let pos = (0..3).find(|&i| s.0.here().path(i) == zip.join("Set\\two\\same.txt")).unwrap();
+        s.0.here_mut().pick_only(pos);
+        let Some(Inner::Zip { inner, .. }) = Inner::of(s.0.here()) else { panic!() };
+        assert_eq!(inner, ["Set/two/same.txt"]);
+        s.0.run(Cmd::Extract);
+        s.settle();
+        assert_eq!(std::fs::read_to_string(s.1.join("same.txt")).unwrap(), "Set\\two\\same.txt");
+        s.0.run(Cmd::Rename);
+        "different".chars().for_each(|c| s.0.typed(c));
+        s.0.finish_rename(true);
+        s.settle();
+        assert_eq!(s.0.here().chosen_paths(), [zip.join("Set\\two\\different.txt")]);
+        s.0.undo();
+        s.settle();
+        assert_eq!(s.0.here().chosen_paths(), [zip.join("Set\\two\\same.txt")]);
+        let ctl = archive::Control { cancel: &Default::default(), progress: &|_, _, _| {} };
+        archive::add_to_zip(&zip, "Set", &[s.1.join("extra.txt")], archive::Conflict::KeepBoth, &ctl).unwrap();
+        s.until(|a| a.here().len() == 4);
+        s.0.run(Cmd::Up);
+        s.settle();
+        assert_eq!(s.0.here().place, base);
+        find(&mut s, "two");
+        s.0.here_mut().pick_only(0);
+        s.0.run(Cmd::Open);
+        s.settle();
+        assert_eq!(s.0.here().place, Place::Archive { file: zip, inner: "Set/two".into() });
+        s.0.run(Cmd::Back);
+        s.settle();
+        assert!(s.0.here().place.archive_results());
+    }
+
+    #[test]
+    fn archive_batch_and_delete() {
+        let mut s = Stage::new("archive-batch", &["Set\\one\\same.txt", "Set\\two\\same.txt"]);
+        let file = pack(&s, "set.zip", "Set", None);
+        s.0.go(Place::Archive { file: file.clone(), inner: String::new() });
+        s.settle();
+        find(&mut s, "ext:txt");
+        s.0.here_mut().pick_all();
+        s.0.run(Cmd::BulkRename);
+        s.settle();
+        s.write(super::super::renaming::FIND, "same");
+        s.write(super::super::renaming::WITH, "new");
+        s.settle();
+        s.0.accept_dialog();
+        s.settle();
+        let mut got = s.0.here().chosen_paths();
+        got.sort();
+        assert_eq!(got, [file.join("Set\\one\\new.txt"), file.join("Set\\two\\new.txt")]);
+        let keep = s.0.here().path(1);
+        s.0.here_mut().pick_only(0);
+        s.0.run(Cmd::Delete);
+        s.0.accept_dialog();
+        s.settle();
+        assert_eq!(s.0.here().len(), 1);
+        assert_eq!(s.0.here().path(0), keep);
+    }
+
+    #[test]
+    fn archive_password_before_dialog() {
+        let mut s = Stage::new("archive-password", &["x.txt"]);
+        let file = pack(&s, "protected.zip", "x.txt", Some("example"));
+        s.0.go(Place::Archive { file, inner: String::new() });
+        s.settle();
+        s.0.here_mut().pick_only(0);
+        for cmd in [Cmd::NewFolder, Cmd::Rename, Cmd::BulkRename, Cmd::Paste, Cmd::Delete] {
+            assert_eq!(s.0.missing(cmd), Some(PASSWORD));
+            s.0.run(cmd);
+            assert!(s.0.dialogs.is_empty() && s.0.rename.is_none());
+        }
+    }
+
+    #[test]
+    fn nested_archive_and_back() {
+        let mut s = Stage::new("archive-nested", &["inside.txt"]);
+        pack(&s, "inner.zip", "inside.txt", None);
+        let file = pack(&s, "outer.zip", "inner.zip", None);
+        let outer = Place::Archive { file, inner: String::new() };
+        s.0.go(outer.clone());
+        s.settle();
+        for leave in [Cmd::Back, Cmd::Up] {
+            s.0.here_mut().pick_only(0);
+            s.0.run(Cmd::Open);
+            s.until(|a| a.here().list.find("inside.txt".as_ref()).is_some());
+            assert!(matches!(&s.0.here().place, Place::Archive { file, .. } if file.starts_with(open_dir())));
+            s.0.run(leave);
+            s.settle();
+            assert_eq!(s.0.here().place, outer);
+        }
     }
 
     #[test]

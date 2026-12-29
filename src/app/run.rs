@@ -42,6 +42,16 @@ impl App {
     pub fn missing(&self, c: Cmd) -> Option<&'static str> {
         use Cmd::*;
         let p = self.here();
+        if c == LookInside {
+            return (!p.only().is_some_and(|i| self.readable_archive(i))).then_some("Select one archive first");
+        }
+        if let Place::Archive { file, .. } = &p.place {
+            if matches!(c, NewFolder | Paste | Rename | BulkRename | Delete | Erase) {
+                if let Some(reason) = self.archive_limit(file) {
+                    if reason != super::remote::ZIP_ONLY || c == Paste { return Some(reason); }
+                }
+            }
+        }
         if p.picked.count == 0 {
             // These can be about the open folder too.
             let here = match c {
@@ -154,7 +164,7 @@ impl App {
                 let p = self.here();
                 let paths = match &p.place {
                     Place::Archive { .. } if p.picked.count > 0 => p.chosen_paths(),
-                    Place::Archive { file, inner } => vec![Place::path_in(file, inner)],
+                    Place::Archive { file, inner } => vec![Place::path_in(file, super::place::archive_parts(inner).0)],
                     _ => self.paths_or_here(),
                 };
                 if !paths.is_empty() {
@@ -187,6 +197,11 @@ impl App {
 
             Cmd::Compress => self.compress(),
             Cmd::CompressAs => self.compress_as(),
+            Cmd::LookInside => {
+                if let Some(i) = self.here().only() {
+                    self.go(Place::Archive { file: self.here().path(i), inner: String::new() });
+                }
+            }
             Cmd::Extract => self.extract_here(),
             Cmd::ExtractTo => self.extract_to(),
             Cmd::Convert => self.convert(false),
@@ -557,7 +572,7 @@ impl App {
     fn edit_path(&mut self) {
         let text = match &self.here().place {
             Place::Folder(p) => p.to_string_lossy().into_owned(),
-            Place::Archive { file, inner } => Place::path_in(file, inner).to_string_lossy().into_owned(),
+            Place::Archive { file, inner } => super::place::archive_parts(inner).1.map(String::from).unwrap_or_else(|| Place::path_in(file, inner).to_string_lossy().into_owned()),
             Place::Search { text, .. } => text.clone(),
             _ => String::new(),
         };
@@ -619,6 +634,9 @@ impl App {
         }
         let here = self.here().place.folder().map(Path::to_path_buf);
         let Some(place) = Place::typed(&text, here.as_deref()) else {
+            if self.here().place.archive_results() {
+                return self.search_archive(&text);
+            }
             // Something else to search for, unless it is an address on the web.
             let within = if let Place::Search { within, .. } = &self.here().place { Some(within.clone()) } else { None };
             if let Some(within) = within.filter(|_| !text.contains("://")) {
@@ -890,10 +908,20 @@ impl App {
         }
     }
 
+    fn search_archive(&mut self, text: &str) {
+        if let Place::Archive { file, inner } = &self.here().place {
+            let dir = super::place::archive_parts(inner).0;
+            self.go(Place::Archive { file: file.clone(), inner: format!("{dir}{}{text}", super::remote::FIND) });
+        }
+    }
+
     fn search_deeper(&mut self) {
         let p = self.here();
         let text = p.filter.text.trim().to_string();
         if !text.is_empty() {
+            if matches!(p.place, Place::Archive { .. }) {
+                return self.search_archive(&text);
+            }
             if p.caps.search && matches!(p.place, Place::Cloud { .. }) {
                 return self.search_account(text);
             }

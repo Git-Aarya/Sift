@@ -104,6 +104,7 @@ commands! {
     Compress, "Compress to ZIP", g::ZIP, "Ctrl+Shift+X", "zip archive pack";
     CompressAs, "Compress\u{2026}", g::ZIP, "", "zip 7z tar password archive";
     Extract, "Extract here", g::ZIP, "Ctrl+E", "unzip unpack";
+    LookInside, "Look inside", g::ZIP, "", "browse archive disk image";
     ExtractTo, "Extract to\u{2026}", g::ZIP, "", "unzip unpack";
     Convert, "Convert to\u{2026}", g::CONVERT, "Ctrl+Shift+E", "change type format export pdf png mp3 jpg";
     Shrink, "Smaller copy\u{2026}", g::PICTURE, "", "resize shrink compress picture photo video size email remove location camera";

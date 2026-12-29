@@ -36,6 +36,7 @@ fn wanted(p: &Pane, cfg: &Config) -> Vec<Column> {
         Place::Bin => vec![Column::Folder, Column::Modified, Column::Size],
         // Found by what is in the files: show the line.
         Place::Search { .. } if !p.list.remote.is_empty() => vec![Column::Note, Column::Folder, Column::Modified],
+        Place::Archive { .. } if p.place.archive_results() => vec![Column::Folder, Column::Modified, Column::Size],
         Place::Archive { .. } => vec![Column::Modified, Column::Type, Column::Size],
         Place::Cloud { account, trail } => {
             let service = cfg.accounts.iter().find(|a| a.id == *account).map(|a| a.service);
@@ -266,6 +267,10 @@ impl Pen<'_> {
             let badges = marks_w(p, i, 6.0);
             let git = p.extra.git.get(&(i as u32)).copied();
             let extra = badges + if git.is_some() { 18.0 } else { 0.0 };
+            if p.place.archive_results() && p.flow.mode == Mode::Details && !cols.iter().any(|c| c.id == Column::Folder) {
+                let line = b.cut_bottom(20.0);
+                self.folder(p, pos, line);
+            }
             let name = Rect::new(b.x, b.y, (b.w - extra).max(20.0), b.h);
             let alpha = if p.list.entries[i].is_hidden() { 0.6 } else { 1.0 };
             let mut x = name.x + self.name(p, i, name, body, text.a(alpha)) + 8.0;
@@ -314,7 +319,14 @@ impl Pen<'_> {
     /// Where a file is. The end of it tells more than the beginning, so that part stays.
     fn folder(&mut self, p: &Pane, pos: usize, q: Rect) {
         let Some(dir) = p.list.dirs.get(p.list.entries[p.row(pos)].dir as usize) else { return };
-        let s = super::sieve::whereabouts(p, self.world, dir);
+        let s = match &p.place {
+            Place::Archive { file, inner } => {
+                let base = Place::path_in(file, super::place::archive_parts(inner).0);
+                let rest = dir.strip_prefix(base).unwrap_or(dir);
+                if rest.as_os_str().is_empty() { "This folder".into() } else { rest.to_string_lossy().into_owned() }
+            }
+            _ => super::sieve::whereabouts(p, self.world, dir),
+        };
         let (small, ink) = (self.ui.f.small, self.ui.t.text2);
         self.ui.hit_with(Wid::Row(self.side, pos as u32), q, Cursor::Arrow, Some(&dir.to_string_lossy()));
         self.ui.c.text_keep_end(&s, s.rfind('\\').map_or(0, |a| s.len() - a), q, small, ink);
@@ -538,7 +550,9 @@ impl App {
         }
 
         let starts: Vec<usize> = p.groups.iter().map(|g| g.start).collect();
-        p.flow = Flow::new(Make { mode: p.view.mode, width: r.w - 8.0, row: cfg.density.row(), icon: p.view.icon, n: p.order.len(), groups: &starts });
+        let two = details && p.place.archive_results() && !cols.iter().any(|c| c.id == Column::Folder);
+        let row = cfg.density.row() + if two { 20.0 } else { 0.0 };
+        p.flow = Flow::new(Make { mode: p.view.mode, width: r.w - 8.0, row, icon: p.view.icon, n: p.order.len(), groups: &starts });
         // Room at the end for the bar that floats over the list.
         let bar = if cfg.action_bar && p.picked.count > 0 { 58.0 } else { 0.0 };
         let content = p.flow.height + bar;
@@ -718,6 +732,7 @@ fn draw_empty(ui: &mut Ui, side: u8, p: &Pane, r: Rect) {
         Place::Recent => (glyph::RECENT, "Nothing recent yet", "Files you open will show up here."),
         Place::Tag(_) => (glyph::TAG, "Nothing has this tag", "Select files and press Ctrl+J to tag them."),
         Place::Search { text, within: None } if text.is_empty() => (glyph::SEARCH, "What are you looking for?", "Choose a filter above, or click the address to type something."),
+        _ if p.place.archive_results() => (glyph::SEARCH, "Nothing found", "Try fewer or different words, or another filter."),
         Place::Search { .. } => (glyph::SEARCH, "Nothing found", "Try fewer or different words, or another filter."),
         Place::Twins(_) => (glyph::STACK, "No duplicates", "Every file here is different."),
         Place::Archive { .. } => (glyph::ZIP, "Nothing in here", ""),

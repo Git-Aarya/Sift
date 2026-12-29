@@ -24,6 +24,7 @@ use crate::sys::kind::Kind;
 pub enum Target {
     #[default]
     Nowhere,
+    ReadOnly(&'static str),
     Folder(PathBuf),
     Zip { file: PathBuf, inner: String },
     /// The folder with this number in an account, and what it is called.
@@ -120,7 +121,7 @@ fn is_near(paths: &[PathBuf], to: &Path) -> bool {
 fn effect(fit: Fit, inner: bool, to: &Target, held: Held) -> Effect {
     let files = fit.files && !inner;
     match to {
-        Target::Nowhere => Effect::None,
+        Target::Nowhere | Target::ReadOnly(_) => Effect::None,
         Target::Folder(_) if !files => Effect::Copy,
         _ if !files => Effect::None,
         Target::Bin => Effect::Move,
@@ -142,7 +143,10 @@ impl App {
         match p {
             Place::Folder(f) => Target::Folder(f.clone()),
             Place::Bin => Target::Bin,
-            Place::Archive { file, inner } if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) => Target::Zip { file: file.clone(), inner: inner.clone() },
+            Place::Archive { file, inner } => match self.archive_limit(file) {
+                Some(reason) => Target::ReadOnly(reason),
+                None => Target::Zip { file: file.clone(), inner: super::place::archive_parts(inner).0.into() },
+            },
             Place::Cloud { account, trail } if self.clouds.get(account).is_some_and(|c| c.caps().upload) => {
                 Target::Cloud { account: account.clone(), folder: trail.last().map(|s| s.id.clone()).unwrap_or_default(), name: self.names().title(p) }
             }
@@ -175,10 +179,7 @@ impl App {
                     _ if p.on_disk() && e.is_dir() => Target::Folder(p.path(pos)),
                     _ if p.on_disk() && e.kind == Kind::Archive && p.list.ext(p.row(pos)).eq_ignore_ascii_case(b"zip") => Target::Zip { file: p.path(pos), inner: String::new() },
                     _ if p.on_disk() && e.kind == Kind::App => Target::Program(p.path(pos)),
-                    Place::Archive { file, inner } if e.is_dir() => {
-                        let name = p.list.name(p.row(pos));
-                        self.target_of(&Place::Archive { file: file.clone(), inner: if inner.is_empty() { name.into() } else { format!("{inner}/{name}") } })
-                    }
+                    Place::Archive { .. } if e.is_dir() && !p.place.archive_results() => p.inside(pos).map(|d| self.target_of(&d)).unwrap_or_default(),
                     Place::Cloud { account, .. } if e.is_dir() && p.caps.upload => match p.list.remote.get(p.row(pos)) {
                         Some(i) => Target::Cloud { account: account.clone(), folder: i.id.clone(), name: i.name.clone() },
                         None => Target::Nowhere,
@@ -279,6 +280,10 @@ impl App {
             return Effect::None;
         }
         match (e, o.target) {
+            (_, Target::ReadOnly(reason)) => {
+                self.warn(reason);
+                return Effect::None;
+            }
             (Effect::None, _) | (_, Target::Nowhere) => return Effect::None,
             (_, Target::Folder(to)) if paths.is_empty() => self.save_data(d, to),
             (Effect::Link, Target::Folder(to)) => self.make_links(paths, to),
@@ -306,6 +311,9 @@ impl App {
     /// Lets go of them.
     pub fn drop_carried(&mut self) {
         let (inner, over) = (self.carried.take(), self.over.take());
+        if let Some(Over { target: Target::ReadOnly(reason), .. }) = &over {
+            return self.warn(*reason);
+        }
         if let (Some(inner), Some(Over { effect: Effect::Copy, target: Target::Folder(to), .. })) = (inner, over) {
             self.bring_out(inner, to);
         }
@@ -398,6 +406,7 @@ impl App {
         };
         let folder = |p: &Path| names.title(&Place::Folder(p.into()));
         let (ch, say) = match (&o.target, o.effect) {
+            (Target::ReadOnly(reason), _) => (glyph::CLOSE, reason.to_string()),
             (_, Effect::None) => (glyph::CLOSE, String::new()),
             (Target::Folder(_), _) if o.held.right && !o.paths.is_empty() => (glyph::MORE, "Let go to choose what happens".to_string()),
             (Target::Folder(p), _) if o.paths.is_empty() && self.carried.is_none() => (glyph::SAVE, format!("Save in {}", folder(p))),
@@ -451,6 +460,23 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_read_only_archives_explain_drops() {
+        let mut s = super::super::stage::Stage::new("drop-archive", &["a.tar"]);
+        s.frame();
+        let r = s.0.ui.rect_of(Wid::Row(0, 0)).unwrap();
+        let paths = vec![s.1.join("new.txt")];
+        assert_eq!(s.0.target_at(r.cx(), r.cy(), &paths).1, Target::Folder(s.1.clone()));
+        for name in ["a.tar", "a.7z", "a.iso", "a.rar", "a.cab"] {
+            let place = Place::Archive { file: s.1.join(name), inner: String::new() };
+            assert_eq!(s.0.target_of(&place), Target::ReadOnly(super::super::remote::ZIP_ONLY));
+            s.0.here_mut().place = place;
+            let data = Data::Files { paths: paths.clone(), cut: false };
+            assert_eq!(s.0.drag_dropped(data, r.cx(), r.cy(), Held::default()), Effect::None);
+            assert_eq!(s.0.toasts.last().unwrap().text(), super::super::remote::ZIP_ONLY);
+        }
+    }
 
     #[test]
     fn dragging_does_what_people_expect() {
