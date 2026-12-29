@@ -288,6 +288,9 @@ pub(crate) fn contains(name: &[u8], word: &str) -> bool {
     if word.is_empty() {
         return true;
     }
+    if let Some(name) = Some(name).filter(|_| word.contains('\'')).and_then(straight) {
+        return contains(&name, word);
+    }
     if word.contains(['*', '?']) {
         return wildcard(word, &String::from_utf8_lossy(name).to_lowercase());
     }
@@ -299,6 +302,12 @@ pub(crate) fn contains(name: &[u8], word: &str) -> bool {
     }
     let low = String::from_utf8_lossy(name).to_lowercase();
     low.contains(word) || name.iter().any(|b| matches!(b, 0xcc | 0xcd)) && composed(&low).contains(word)
+}
+
+/// A name with the apostrophe from the keyboard, if it has the other one. Phones and Macs use that.
+pub(crate) fn straight(name: &[u8]) -> Option<Vec<u8>> {
+    let has = name.windows(3).any(|v| v == "\u{2019}".as_bytes());
+    has.then(|| String::from_utf8_lossy(name).replace('\u{2019}', "'").into_bytes())
 }
 
 /// Letters and their accents as one character each. Names that come from a Mac have them apart.
@@ -329,7 +338,7 @@ impl Query {
             if original.is_empty() {
                 continue;
             }
-            let mut word = original.to_lowercase();
+            let mut word = original.to_lowercase().replace('\u{2019}', "'");
             if !word.is_ascii() {
                 word = composed(&word);
             }
@@ -472,7 +481,7 @@ impl Query {
         let mut lower = String::new();
         for (start, ch) in name.char_indices() {
             for v in ch.to_lowercase() {
-                lower.push(v);
+                lower.push(if v == '\u{2019}' { '\'' } else { v });
                 offsets.resize(lower.len(), (start, start + ch.len_utf8()))
             }
         }
@@ -594,6 +603,19 @@ mod tests {
         for (s, about) in [("a", Name), ("-a", Name), ("in:b", Name), ("x\\y", Name), ("foo:bar", Name), ("kind:cow", Name), ("kind:image", Kind), ("*.pdf", Kind), ("is:file", Kind), ("size:>1kb", Size), ("date:may", Date), ("text:a", Text), ("is:hidden", Hidden)] {
             assert_eq!(q(s).about(), about, "{s}")
         }
+    }
+
+    #[test]
+    fn either_apostrophe() {
+        for typed in ["mom's", "MOM\u{2019}S", "mom's*txt", "om's l"] {
+            for name in ["Mom's list.txt", "Mom\u{2019}s list.txt"] {
+                assert!(q(&format!("\"{typed}\"")).matches(name.as_bytes(), b"txt", 1, 1, 0), "{typed} in {name}");
+            }
+            assert!(!q(typed).matches(b"Moms list.txt", b"txt", 1, 1, 0));
+        }
+        assert!(q("\u{e9}t\u{e9}'s").matches("\u{c9}t\u{e9}\u{2019}s".as_bytes(), b"", 1, 1, 0));
+        assert!(!q("-mom's").matches("Mom\u{2019}s".as_bytes(), b"", 1, 1, 0));
+        assert_eq!(q("mom's").marks("Mom\u{2019}s list"), vec![(0, 7)]);
     }
 
     #[test]

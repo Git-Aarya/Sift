@@ -1947,12 +1947,16 @@ impl Index {
         let mut all = vec![];
         let mut total = 0;
         let today = (timestamp() + 11_644_473_600) / 86_400;
+        // Names can have the other apostrophe, so at first only what is next to it is looked for.
         let word = q
             .words
             .iter()
-            .filter(|w| w.is_ascii() && !w.is_empty() && !w.contains(['*', '?']))
+            .filter(|w| w.is_ascii() && !w.contains(['*', '?']))
+            .flat_map(|w| w.split('\''))
+            .filter(|w| !w.is_empty())
             .max_by_key(|v| v.len())
             .map(|v| v.as_bytes());
+        let whole = q.words.iter().all(|w| !w.contains('\''));
         for (drive, d) in self.drives.iter().enumerate() {
             if c.load(Ordering::Relaxed) {
                 break;
@@ -1969,7 +1973,7 @@ impl Index {
                     threads.push(scope.spawn(move || {
                         let mut heap = std::collections::BinaryHeap::new();
                         let mut count = 0;
-                        let simple = word.is_some() && q.is_plain() && q.words.len() == 1;
+                        let simple = whole && word.is_some() && q.is_plain() && q.words.len() == 1;
                         let mut consider = |i: usize| {
                             if !d.alive(i) {
                                 return;
@@ -2013,7 +2017,7 @@ impl Index {
                                     }
                                 }
                                 if !q.path.is_empty() {
-                                    let path = path.to_string_lossy().to_lowercase();
+                                    let path = path.to_string_lossy().to_lowercase().replace('\u{2019}', "'");
                                     if !q.path.iter().all(|s| path.contains(s)) {
                                         return;
                                     }
@@ -2125,6 +2129,8 @@ const DAY: u64 = 864_000_000_000;
 /// something in a program's own folders only counts when hardly anything else fits.
 fn rank(values: Values, q: &Query, name: &[u8], dot: Option<usize>, today: i64) -> i32 {
     let mut score: i32 = 0;
+    let other = q.words.iter().any(|w| w.contains('\'')).then(|| query::straight(name)).flatten();
+    let (name, dot) = other.as_ref().map_or((name, dot), |n| (n.as_slice(), memchr::memrchr(b'.', n)));
     for word in &q.words {
         let needle = word.as_bytes();
         if needle.is_empty() {
@@ -2337,6 +2343,34 @@ mod tests {
         let o = Options { skip: vec![root.join("études")], ..o };
         update(&o, &RUN, &mut |_| {}).unwrap();
         assert!(Index::open(&o.dir).is_empty());
+    }
+
+    #[test]
+    fn either_apostrophe() {
+        let t = Temp::new();
+        let root = t.0.join("input");
+        let names = ["Mom's list.txt", "Mom\u{2019}s list.txt", "Moms list.txt", "s mom", "The mom\u{2019}s.txt"];
+        fs::create_dir_all(root.join("Dad\u{2019}s")).unwrap();
+        names.iter().for_each(|n| fs::write(root.join(n), []).unwrap());
+        fs::write(root.join("Dad\u{2019}s").join("note"), []).unwrap();
+        let o = Options { dir: t.0.join("cache"), drives: vec![root], skip: vec![] };
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        let x = Index::open(&o.dir);
+        let find = |text: &str| {
+            let found = x.search(&q(text), 9, &RUN);
+            let mut names: Vec<_> = found.hits.iter().map(|h| x.info(h.id).unwrap().path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            assert_eq!(names.len(), found.total);
+            let last = names.pop();
+            names.sort();
+            names.extend(last);
+            names
+        };
+        for typed in ["mom's", "mom\u{2019}s"] {
+            assert_eq!(find(typed), [names[0], names[1], names[4]], "the one that starts with it comes first");
+        }
+        assert_eq!(find("'").len(), 4);
+        assert_eq!(find("in:dad's note"), ["note"]);
+        assert_eq!(find("mom").len(), 5);
     }
 
     #[test]
