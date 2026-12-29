@@ -311,7 +311,7 @@ impl App {
             (e, Target::Folder(to)) => self.transfer(paths, to, e == Effect::Move),
             (_, Target::Zip { file, inner }) => self.add_to_zip(file, inner, paths),
             (_, Target::Cloud { account, folder, .. }) => self.upload_to(account, folder, paths),
-            (_, Target::Bin) => self.bin(paths),
+            (_, Target::Bin) => self.bin_dropped(paths),
             (_, Target::Program(p)) => {
                 let args = paths.iter().map(|p| format!("\"{}\"", p.to_string_lossy())).collect::<Vec<_>>().join(" ");
                 let dir = paths[0].parent().map(Path::to_path_buf);
@@ -321,6 +321,15 @@ impl App {
             (_, Target::Shelf) => self.put_on_shelf(paths),
         }
         e
+    }
+
+    /// Selected copies from the page of duplicates get the same question as with the Delete key.
+    fn bin_dropped(&mut self, paths: Vec<PathBuf>) {
+        let dragged = |p: &&super::pane::Pane| self.giving && matches!(p.place, Place::Twins(_)) && p.chosen_paths() == paths;
+        let twins = self.tabs.iter().flat_map(super::Tab::lists).find(dragged).map(|p| p.id);
+        if !twins.is_some_and(|pane| self.keeps_one(pane, &paths, false)) {
+            self.bin(paths);
+        }
     }
 
     /// Starts carrying things out of an archive or account. They aren't files yet, so other programs
@@ -545,6 +554,25 @@ mod tests {
             assert_eq!(s.0.drag_dropped(data, r.cx(), r.cy(), Held::default()), Effect::None);
             assert_eq!(s.0.toasts.last().unwrap().text(), super::super::remote::ZIP_ONLY);
         }
+    }
+
+    #[test]
+    fn all_copies_dropped_on_the_bin_are_asked_about() {
+        let mut s = super::super::stage::Stage::new("drop-copies", &["a.txt", "b.txt"]);
+        s.settle();
+        s.0.here_mut().sets = vec![super::super::arrange::Section { start: 0, title: "2 copies".into() }];
+        s.0.here_mut().place = Place::Twins(s.1.clone());
+        s.0.here_mut().pick_all();
+        // The bin is at the end of the sidebar, which can be longer than the window.
+        s.0.side.scroll.jump(1e5);
+        s.settle();
+        let row = s.0.side.rows.iter().position(|r| r.place() == Some(&Place::Bin)).unwrap();
+        let r = s.0.ui.rect_of(Wid::Side(row as u16)).unwrap();
+        let data = Data::Files { paths: s.0.here().chosen_paths(), cut: false };
+        s.0.giving = true;
+        s.0.drag_dropped(data, r.cx(), r.cy(), Held::default());
+        assert_eq!(s.0.dialogs.last().unwrap().title, "Delete every copy?");
+        assert!(s.0.jobs.is_empty());
     }
 
     #[test]

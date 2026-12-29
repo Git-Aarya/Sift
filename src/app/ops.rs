@@ -394,10 +394,9 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        let whole = p.whole_sets();
-        if !whole.is_empty() {
-            let first = p.chosen().into_iter().filter(|&c| whole.contains(&p.row(c))).map(|c| p.path(c)).collect();
-            return self.ask_keep_one(paths, first, forever);
+        let pane = p.id;
+        if self.keeps_one(pane, &paths, forever) {
+            return;
         }
         if forever {
             return self.ask_erase(paths, None);
@@ -408,6 +407,19 @@ impl App {
         } else {
             self.bin(paths);
         }
+    }
+
+    /// Asks first if deleting what is selected in a pane would leave nothing of something. True
+    /// when it did.
+    pub fn keeps_one(&mut self, pane: u32, paths: &[PathBuf], forever: bool) -> bool {
+        let Some(p) = self.pane_by_id(pane) else { return false };
+        let whole = p.whole_sets();
+        if whole.is_empty() {
+            return false;
+        }
+        let first = p.chosen().into_iter().filter(|&c| whole.contains(&p.row(c))).map(|c| p.path(c)).collect();
+        self.ask_keep_one(paths.to_vec(), first, forever);
+        true
     }
 
     /// All copies of something are selected, so nothing of it would be left.
@@ -1120,6 +1132,24 @@ mod tests {
         s.0.accept_dialog();
         s.settle();
         assert_eq!(s.on_disk(), ["a.txt = a.txt", "c.txt = c.txt"]);
+    }
+
+    #[test]
+    fn a_copy_that_is_gone_does_not_count() {
+        let mut s = crate::app::stage::Stage::new("gone-copy", &["a.txt", "b.txt", "c.txt"]);
+        s.settle();
+        s.0.here_mut().sets = vec![super::super::arrange::Section { start: 0, title: "3 copies".into() }];
+        // The list still has it, as it does right after deleting.
+        std::fs::remove_file(s.1.join("a.txt")).unwrap();
+        s.0.here_mut().pick_all();
+        s.0.here_mut().picked.set(0, false);
+        s.0.delete(true);
+        assert_eq!(s.0.dialogs.last().unwrap().title, "Delete every copy?");
+        // The one that stays is one that is there.
+        s.0.accept_dialog();
+        s.0.accept_dialog();
+        s.settle();
+        assert_eq!(s.on_disk(), ["b.txt = b.txt"]);
     }
 
     #[test]

@@ -607,13 +607,23 @@ impl Pane {
         }
     }
 
-    /// Selected positions, from top to bottom.
-    /// The first rows of the groups of copies of which every single one is selected.
+    /// The groups of copies of which nothing would be left without the selected ones: for each, the
+    /// first selected row that is really there.
     pub fn whole_sets(&self) -> Vec<usize> {
         let ends = self.sets.iter().skip(1).map(|s| s.start).chain([self.list.len()]);
-        self.sets.iter().zip(ends).filter(|(s, end)| s.start < *end && (s.start..*end).all(|i| self.picked.get(i))).map(|(s, _)| s.start).collect()
+        // The list can be behind the disk, so a row that isn't selected may be gone by now.
+        let there = |i: usize| std::fs::symlink_metadata(self.list.path(i)).is_ok();
+        let whole = self.sets.iter().zip(ends).filter_map(|(s, end)| {
+            let mut rows = s.start..end;
+            if !rows.clone().any(|i| self.picked.get(i)) || rows.clone().any(|i| !self.picked.get(i) && there(i)) {
+                return None;
+            }
+            rows.find(|&i| self.picked.get(i) && there(i))
+        });
+        whole.collect()
     }
 
+    /// Selected positions, from top to bottom.
     pub fn chosen(&self) -> Vec<usize> {
         if self.picked.count == 0 {
             return Vec::new();
