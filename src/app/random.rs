@@ -333,6 +333,8 @@ impl Round {
             app.tabs.truncate(6);
             app.tab = app.tab.min(5);
         }
+        // Nobody can click on what is gone.
+        self.draw();
     }
     /// What must be true at any time.
     fn check(&self) {
