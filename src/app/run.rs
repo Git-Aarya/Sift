@@ -115,6 +115,7 @@ impl App {
                 let p = self.start_place();
                 self.add_tab(vec![p], true);
             }
+            Cmd::TabList => self.open_tab_list(),
             Cmd::CloseTab => self.close_tab(self.tab),
             Cmd::ReopenTab => {
                 if let Some(t) = self.closed.pop() {
@@ -654,7 +655,12 @@ impl App {
             return self.run_program(&text, here);
         };
         let Place::Folder(p) = &place else {
-            return if k.alt { self.add_tab(vec![place], true) } else { self.go(place) };
+            let file = super::place::github_file(&text);
+            if k.alt { self.add_tab(vec![place], true) } else { self.go(place) }
+            if let Some(name) = file {
+                self.select_soon(self.here().id, name.into());
+            }
+            return;
         };
         // A file gets selected in its folder. Something that isn't there may be a program to run.
         let (p, tab) = (p.clone(), k.alt);
@@ -683,8 +689,13 @@ impl App {
         let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return };
         let id = self.here().id;
         self.go_in(id, Place::Folder(dir.into()));
+        self.select_soon(id, name.to_os_string());
+    }
+
+    /// Selects something in a list, now or as soon as it is there.
+    fn select_soon(&mut self, id: u32, name: std::ffi::OsString) {
         if let Some((p, cfg)) = self.pane_and_cfg(id) {
-            p.want = vec![name.to_os_string()];
+            p.want = vec![name];
             if !p.list.is_empty() && p.find_wanted(cfg) {
                 p.reveal();
             }

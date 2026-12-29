@@ -402,6 +402,15 @@ pub const PHONE: &str = "phone:";
 
 /// `github.com/owner/repo` as a place, so any public project can be browsed by pasting its link.
 /// Links to a folder or file inside lead right there.
+/// The name of the file that a link to GitHub is about. The place is the folder it is in.
+pub fn github_file(t: &str) -> Option<String> {
+    let t = t.trim();
+    github_repo(t)?;
+    let path = t.split(['?', '#']).next()?.trim_end_matches('/');
+    let mut parts = path.split_once("github.com/")?.1.split('/').skip(2);
+    (parts.next()? == "blob" && parts.next().is_some()).then(|| parts.last().map(percent_decode)).flatten()
+}
+
 fn github_repo(t: &str) -> Option<Place> {
     let rest = t.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").strip_prefix("github.com/")?;
     let rest = rest.split(['?', '#']).next().unwrap_or_default();
@@ -628,6 +637,12 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(Place::typed("relative", None), None);
+        let file = |t: &str| github_file(&format!("https://github.com/{t}"));
+        assert_eq!(file("a/b/blob/main/docs/Read%20me.md?plain=1#L3").as_deref(), Some("Read me.md"));
+        assert_eq!(file("a/b/blob/main/x.rs/").as_deref(), Some("x.rs"));
+        for none in ["a/b/tree/main/docs", "a/b/blob/main", "a/b/blob", "a/b", "a", ""] {
+            assert_eq!(file(none), None, "{none}");
+        }
     }
 
     #[test]
