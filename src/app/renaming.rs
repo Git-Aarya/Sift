@@ -1032,7 +1032,8 @@ mod tests {
         assert_eq!(s.0.cfg.renames.len(), 1);
         assert_eq!(s.0.cfg.renames[0].pattern, "Report");
         s.0.undo();
-        s.until(|a| a.here().list.find("a.txt".as_ref()).is_some());
+        // The list can show some of them before all are done.
+        s.until(|a| a.redo.len() == 1 && a.here().list.find("a.txt".as_ref()).is_some());
         assert_eq!(s.on_disk(), ["a.txt = a.txt", "b.txt = b.txt", "c.md = c.md"]);
         s.0.redo();
         s.until(|a| a.here().list.find("Report 9.txt".as_ref()).is_some());

@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use fileops::bin::Binned;
 use fileops::{touched_since, Mark};
@@ -106,6 +107,24 @@ pub struct Past {
     marks: Vec<Option<Mark>>,
     /// The same for what came into a ZIP file, which changes with everything else in it.
     print: Option<u64>,
+    /// While it is being undone.
+    busy: Option<Arc<()>>,
+}
+
+/// One press of Ctrl+Z or Ctrl+Y.
+#[derive(Clone, Copy)]
+pub enum Step {
+    Undo,
+    Redo,
+    /// A certain change, which a notice is about.
+    One(u32),
+}
+
+/// What there is to do when a step is over. It isn't as long as this is around.
+struct End {
+    made: Vec<PathBuf>,
+    redo: bool,
+    busy: Option<Arc<()>>,
 }
 
 /// What became of the files of a change since then, by their position in it.
@@ -231,7 +250,7 @@ impl App {
                 },
             );
         }
-        Past { what, change, id, made: Vec::new(), at: fileops::now(), marks: Vec::new(), print: None }
+        Past { what, change, id, made: Vec::new(), at: fileops::now(), marks: Vec::new(), print: None, busy: None }
     }
 
     /// Takes back what was done last. That can also be something only a notice knows the way back
@@ -253,14 +272,7 @@ impl App {
     /// came after it while the notice was still there.
     pub fn offer_undo(&mut self, ch: char, text: impl Into<String>) {
         let Some(id) = self.undo.last().map(|p| p.id) else { return };
-        self.toast_with(ch, text, "Undo", move |app| match app.undo.iter().position(|p| p.id == id) {
-            Some(i) if i + 1 < app.undo.len() => {
-                let p = app.undo.remove(i);
-                app.revert(p, false);
-            }
-            Some(_) => app.undo(),
-            None => app.toast(glyph::UNDO, "That was undone already"),
-        });
+        self.toast_with(ch, text, "Undo", move |app| app.step(Step::One(id)));
     }
 
     pub fn undo_label(&self) -> Option<String> {
@@ -269,21 +281,48 @@ impl App {
 
     /// Takes back the last change of files.
     pub fn undo(&mut self) {
-        let last = self.undo.last().map_or(0, |p| p.id);
-        self.toasts.retain(|t| !t.is_undo() || t.id < last);
-        match self.undo.pop() {
-            Some(p) => self.revert(p, false),
-            None => self.toast(glyph::UNDO, "Nothing to undo"),
-        }
+        self.step(Step::Undo);
     }
     pub fn redo(&mut self) {
-        match self.redo.pop() {
-            Some(p) => self.revert(p, true),
-            None => self.toast(glyph::REDO, "Nothing to redo"),
+        self.step(Step::Redo);
+    }
+
+    /// A step can need the files that the one before it is still putting back, so each waits for
+    /// the last one to end.
+    fn step(&mut self, s: Step) {
+        if self.stepping.strong_count() > 0 {
+            if self.steps.len() < MOST {
+                self.steps.push_back(s);
+            }
+            return;
+        }
+        let last = self.undo.last().map_or(0, |p| p.id);
+        if matches!(s, Step::Undo) || matches!(s, Step::One(id) if id == last) {
+            self.toasts.retain(|t| !t.is_undo() || t.id < last);
+        }
+        let (p, none) = match s {
+            Step::Undo => (self.undo.pop(), (glyph::UNDO, "Nothing to undo")),
+            Step::Redo => (self.redo.pop(), (glyph::REDO, "Nothing to redo")),
+            Step::One(id) => (self.undo.iter().position(|p| p.id == id).map(|i| self.undo.remove(i)), (glyph::UNDO, "That was undone already")),
+        };
+        match p {
+            Some(p) => self.revert(p, matches!(s, Step::Redo)),
+            None => {
+                self.steps.clear();
+                self.toast(none.0, none.1);
+            }
+        }
+    }
+    /// Goes on with what was asked for while the last step wasn't done.
+    pub fn next_step(&mut self) {
+        while self.stepping.strong_count() == 0 {
+            let Some(s) = self.steps.pop_front() else { return };
+            self.step(s);
         }
     }
 
-    fn reverted(&mut self, what: String, change: Change, made: Vec<PathBuf>, redo: bool) {
+    fn reverted(&mut self, what: String, change: Change, end: End) {
+        let End { made, redo, .. } = end;
         if change.len() == 0 {
             return;
         }
@@ -308,8 +347,15 @@ impl App {
         );
     }
 
+    /// It didn't happen, so it can still be undone. What was to come after it has to wait for that.
+    fn not_done(&mut self, p: Past, redo: bool) {
+        self.steps.clear();
+        self.put_back(p, redo);
+    }
+
     /// Puts something on one of the two lists, so that it is what comes next there.
-    fn put_back(&mut self, p: Past, redo: bool) {
+    fn put_back(&mut self, mut p: Past, redo: bool) {
+        p.busy = None;
         if redo {
             self.redo.push(p);
         } else {
@@ -318,7 +364,10 @@ impl App {
     }
 
     /// Looks at the files first.
-    fn revert(&mut self, p: Past, redo: bool) {
+    fn revert(&mut self, mut p: Past, redo: bool) {
+        let busy = Arc::new(());
+        self.stepping = Arc::downgrade(&busy);
+        p.busy = Some(busy);
         if matches!(p.change, Change::Gone(_)) {
             return self.revert_now(p, redo);
         }
@@ -356,7 +405,7 @@ impl App {
             let text = format!("What was added to {name} has changed since then. Undoing takes it out for good, with everything that came into its folders.");
             let keep = p.clone();
             let d = Dialog::new(format!("Undo {}?", p.what), glyph::UNDO, move |app| app.f_note(&text))
-                .dismissed(move |app| app.put_back(keep.clone(), redo))
+                .dismissed(move |app| app.not_done(keep.clone(), redo))
                 .ok("Remove for good", move |app| app.revert_now(p.clone(), redo))
                 .danger();
             return self.queue_dialog(d);
@@ -370,18 +419,19 @@ impl App {
             app.f_note(&text);
             app.f_gap(4.0);
         });
-        let subset = Past { what: p.what.clone(), change: left, made: Vec::new(), marks: Vec::new(), ..p };
+        let subset = Past { what: p.what.clone(), change: left, made: Vec::new(), marks: Vec::new(), busy: p.busy.clone(), ..p };
         if others.len() > 0 {
-            let others = Past { change: others, what: subset.what.clone(), made: Vec::new(), marks: Vec::new(), ..subset };
+            let others = Past { change: others, what: subset.what.clone(), made: Vec::new(), marks: Vec::new(), busy: p.busy.clone(), ..subset };
             d = d.other("Only the others", move |app| app.revert_now(others.clone(), redo));
         }
         // Nothing has happened yet, so it is still there to be undone.
-        d = d.dismissed(move |app| app.put_back(p.clone(), redo));
+        d = d.dismissed(move |app| app.not_done(p.clone(), redo));
         self.queue_dialog(d.ok("Move to the Recycle Bin", move |app| app.revert_now(subset.clone(), redo)));
     }
 
     fn revert_now(&mut self, p: Past, redo: bool) {
-        let Past { what, change, made, .. } = p;
+        let Past { what, change, made, busy, .. } = p;
+        let end = End { made, redo, busy };
         let say = if redo { "Doing it again" } else { "Undoing" };
         match change {
             Change::New(paths) => {
@@ -396,12 +446,12 @@ impl App {
                         // It was put there a moment ago, but someone may have worked on it since.
                         let n = things(&gone);
                         let text = format!("Undoing this means deleting {n} for good, because this drive has no Recycle Bin.");
-                        let keep = Past { made, ..app.past(what, Change::New(paths.clone())) };
+                        let keep = Past { made: end.made, busy: end.busy, ..app.past(what, Change::New(paths.clone())) };
                         let d = Dialog::new("There is no Recycle Bin here", glyph::WARNING, move |app| {
                             app.f_note(&text);
                             app.f_gap(4.0);
                         })
-                        .dismissed(move |app| app.put_back(keep.clone(), redo))
+                        .dismissed(move |app| app.not_done(keep.clone(), redo))
                         .ok("Delete for good", move |app| {
                             let dirs: Vec<PathBuf> = gone.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
                             app.start("Deleting", glyph::DELETE, Ask::Erase(gone.clone()), move |app, o| {
@@ -413,13 +463,13 @@ impl App {
                         return app.queue_dialog(d);
                     }
                     app.say_failures("Some of it couldn't be undone", &o);
-                    app.reverted(what, Change::Gone(o.binned), made, redo);
+                    app.reverted(what, Change::Gone(o.binned), end);
                 });
             }
             Change::Gone(items) => {
                 self.start(say, glyph::UNDO, Ask::Restore(items), move |app, o: Outcome| {
                     app.say_failures("Some of it couldn't be brought back", &o);
-                    app.reverted(what, Change::New(o.done.into_iter().map(|d| d.1).collect()), made, redo);
+                    app.reverted(what, Change::New(o.done.into_iter().map(|d| d.1).collect()), end);
                 });
             }
             Change::Moved(pairs) => {
@@ -427,34 +477,37 @@ impl App {
                 self.start(say, glyph::UNDO, Ask::MovePairs(back), move |app, o: Outcome| {
                     app.say_failures("Some of it couldn't be moved back", &o);
                     if !redo {
-                        app.take_folders(&made);
+                        app.take_folders(&end.made);
                     }
-                    app.reverted(what, Change::Moved(o.done.into_iter().chain(o.merged).collect()), made, redo);
+                    app.reverted(what, Change::Moved(o.done.into_iter().chain(o.merged).collect()), end);
                 });
             }
             Change::Turned(files, turns) => {
                 let turns = 4 - turns % 4;
                 self.start(say, glyph::ROTATE, Ask::Rotate { files, turns }, move |app, o: Outcome| {
                     app.say_failures("Some pictures couldn't be turned back", &o);
-                    app.reverted(what, Change::Turned(o.done.into_iter().map(|d| d.1).collect(), turns), made, redo);
+                    app.reverted(what, Change::Turned(o.done.into_iter().map(|d| d.1).collect(), turns), end);
                 });
             }
             Change::Inside(zip, pairs) => {
                 let back: Vec<(String, String)> = pairs.into_iter().map(|(a, b)| (b, a)).collect();
                 let new = back.iter().map(|p| p.1.clone()).collect();
-                self.change_zip(say.into(), zip.clone(), archive::Change::Rename(back.clone()), new, move |app| app.reverted(what, Change::Inside(zip, back), made, redo));
+                self.change_zip(say.into(), zip.clone(), archive::Change::Rename(back.clone()), new, move |app| app.reverted(what, Change::Inside(zip, back), end));
             }
             Change::Added(zip, paths) => {
-                self.change_zip(say.into(), zip, archive::Change::Remove(paths), Vec::new(), move |app| app.toast(glyph::UNDO, format!("Undid {what}")));
+                self.change_zip(say.into(), zip, archive::Change::Remove(paths), Vec::new(), move |app| {
+                    drop(end);
+                    app.toast(glyph::UNDO, format!("Undid {what}"));
+                });
             }
             Change::Renamed(pairs) => {
                 let back: Vec<(PathBuf, PathBuf)> = pairs.into_iter().map(|(a, b)| (b, a)).collect();
                 self.rename_job(say.into(), vec![back], move |app, mut done, wrong| match (done.pop(), wrong) {
-                    (Some(back), _) => app.reverted(what, Change::Renamed(back), made, redo),
+                    (Some(back), _) => app.reverted(what, Change::Renamed(back), end),
                     (_, Some((e, pairs))) => {
                         // It can be tried again, for example when the program that has a file open is closed.
                         let change = Change::Renamed(pairs.into_iter().map(|(a, b)| (b, a)).collect());
-                        app.put_back(Past { what, change, made, ..p }, redo);
+                        app.not_done(Past { what, change, made: end.made, busy: None, ..p }, redo);
                         app.warn(format!("The names stay as they are. {e}"));
                     }
                     _ => {}
@@ -614,6 +667,30 @@ mod tests {
     }
 
     #[test]
+    fn quick_steps_wait_for_each_other() {
+        let mut s = Stage::new("quick-undo", &["a.txt"]);
+        for (from, to) in [("a.txt", "b.txt"), ("b.txt", "c.txt"), ("c.txt", "d.txt")] {
+            let pairs = vec![(s.1.join(from), s.1.join(to))];
+            fileops::rename_all(&pairs).unwrap();
+            s.0.did("renaming", Change::Renamed(pairs));
+        }
+        (0..3).for_each(|_| s.0.undo());
+        s.until(|a| a.redo.len() == 3);
+        assert_eq!(s.on_disk(), ["a.txt = a.txt"]);
+        (0..4).for_each(|_| s.0.redo());
+        s.until(|a| a.undo.len() == 3 && a.steps.is_empty());
+        assert_eq!(s.on_disk(), ["d.txt = a.txt"]);
+        // The second one can't go on if the first one didn't work.
+        std::fs::write(s.1.join("c.txt"), "someone else").unwrap();
+        s.0.undo();
+        s.0.undo();
+        s.until(|a| a.undo.len() == 3 && a.steps.is_empty());
+        s.settle();
+        assert_eq!((s.0.undo.len(), s.0.redo.len()), (3, 0));
+        assert_eq!(s.on_disk(), ["c.txt = someone else", "d.txt = a.txt"]);
+    }
+
+    #[test]
     fn failed_rename_undo() {
         let mut s = Stage::new("undo-blocked", &["old"]);
         let (a, b) = (s.1.join("old"), s.1.join("new"));
@@ -643,7 +720,7 @@ mod tests {
         }
         let all: Vec<PathBuf> = ["same.txt", "edited.txt", "replaced.txt", "deleted.txt", "a", "b", "c"].iter().map(|n| f(n)).collect();
         let marks: Vec<Option<Mark>> = all.iter().map(|p| Mark::of(p).ok()).collect();
-        let mut p = Past { what: "copying".into(), change: Change::New(all.clone()), id: 1, at: fileops::now(), marks, made: Vec::new(), print: None };
+        let mut p = Past { what: "copying".into(), change: Change::New(all.clone()), id: 1, at: fileops::now(), marks, made: Vec::new(), print: None, busy: None };
         assert_eq!(since(&p), Since::default());
 
         std::thread::sleep(std::time::Duration::from_millis(40));

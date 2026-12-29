@@ -252,6 +252,8 @@ impl App {
     }
 
     pub fn stop_job(&mut self, id: u32) {
+        // That goes for what was to be undone next as well.
+        self.steps.clear();
         let Some(j) = self.job(id) else { return };
         match &j.ctl {
             Ctl::Helper(h) => {

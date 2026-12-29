@@ -285,6 +285,10 @@ pub struct App {
     clip_seen: u32,
     pub undo: Vec<Past>,
     pub redo: Vec<Past>,
+    /// Exists for as long as one of them is being undone.
+    stepping: std::sync::Weak<()>,
+    /// What to undo or do again after that.
+    steps: std::collections::VecDeque<undo::Step>,
     pub notes: notes::Notes,
     pub shelf: shelf::Shelf,
     /// The dialog for many new names, while it is open.
@@ -418,6 +422,8 @@ impl App {
             tidying: None,
             keeper: Default::default(),
             redo: Vec::new(),
+            stepping: Default::default(),
+            steps: Default::default(),
             clouds: FxMap::default(),
             seen: Vec::new(),
             archives: Vec::new(),
@@ -590,6 +596,7 @@ impl App {
     /// Everything that has to happen before a frame, and whatever is due by the clock.
     pub fn tick(&mut self, now: f64) {
         self.take_in();
+        self.next_step();
         if let Some(until) = self.hold.take() {
             while self.tabs[self.tab].lists().any(|p| matches!(p.state, pane::State::Loading)) {
                 let left = until.saturating_duration_since(std::time::Instant::now());
