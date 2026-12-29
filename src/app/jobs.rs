@@ -306,9 +306,18 @@ impl App {
         let new = format!("{}, {}{}", fmt::size(c.source_size), date(c.source_modified), if same { ". Same size and date.".to_string() } else { format!(". It is {}.", word.join(" and ")) });
         let old = format!("{}, {}", fmt::size(c.dest_size), date(c.dest_modified));
         let kept = fileops::free_name(&c.dest).file_name().unwrap_or_default().to_string_lossy().into_owned();
+        // A file can't take the place of a folder, nor the other way round.
+        let folder = c.source_dir || c.dest_dir;
+        let (has, that) = match (c.source_dir, c.dest_dir) {
+            (false, false) => ("a file with this name", ""),
+            (true, false) => ("a file with this name, and this is a folder", "The new folder"),
+            (false, true) => ("a folder with this name, and this is a file", "The new file"),
+            (true, true) => ("a folder with this name, and one of the two only leads to another folder", "The new one"),
+        };
+        let left = if c.dest_dir { "Leave the folder that is there".to_string() } else { format!("Leave the {} that is there: {old}", if folder { "file" } else { "one" }) };
         let tick = all.clone();
         let body = move |app: &mut App| {
-            app.f_note(&format!("\u{201c}{place}\u{201d} already has a file with this name. What should happen?"));
+            app.f_note(&format!("\u{201c}{place}\u{201d} already has {has}. What should happen?"));
             app.f_gap(14.0);
             let answer = |a: Answer| {
                 let all = tick.clone();
@@ -317,9 +326,11 @@ impl App {
                     app.tell_job(id, Ask::Answer { answer: a, all: all.get() });
                 }
             };
-            app.f_option(glyph::SWAP, "Replace it", &format!("Use the new one: {new}"), false, answer(Answer::Replace));
-            app.f_option(glyph::COPY, "Keep both", &format!("The new one becomes \u{201c}{kept}\u{201d}"), false, answer(Answer::KeepBoth));
-            app.f_option(glyph::FORWARD, "Skip it", &format!("Leave the one that is there: {old}"), false, answer(Answer::Skip));
+            if !folder {
+                app.f_option(glyph::SWAP, "Replace it", &format!("Use the new one: {new}"), false, answer(Answer::Replace));
+            }
+            app.f_option(glyph::COPY, "Keep both", &format!("{} becomes \u{201c}{kept}\u{201d}", if folder { that } else { "The new one" }), false, answer(Answer::KeepBoth));
+            app.f_option(glyph::FORWARD, "Skip it", &left, false, answer(Answer::Skip));
             if many {
                 app.f_gap(2.0);
                 let t = tick.clone();
@@ -327,7 +338,7 @@ impl App {
             }
         };
         // Keeping both is what loses nothing, so that is where the keyboard starts.
-        let mut d = Dialog::new(name, glyph::WARNING, body).wide(480.0).start(1).cancel_says("Stop").dismissed(move |app| app.tell_job(id, Ask::Answer { answer: Answer::Stop, all: true }));
+        let mut d = Dialog::new(name, glyph::WARNING, body).wide(480.0).start(u16::from(!folder)).cancel_says("Stop").dismissed(move |app| app.tell_job(id, Ask::Answer { answer: Answer::Stop, all: true }));
         d.light = false;
         self.queue_dialog(d);
     }
@@ -629,6 +640,28 @@ mod tests {
             j.update(*p, String::new(), *at);
         }
         j
+    }
+
+    #[test]
+    fn a_folder_never_takes_the_place_of_a_file() {
+        let mut s = crate::app::stage::Stage::new("folder-against-file", &["from/a.txt", "from/one/in.txt", "from/two/in.txt", "to/a.txt", "to/one", "to/two"]);
+        let (from, to) = (s.1.join("from"), s.1.join("to"));
+        let all = "Do the same for everything else in this job";
+        s.0.transfer(["a.txt", "one", "two"].iter().map(|n| from.join(n)).collect(), to.clone(), false);
+        assert_eq!(s.dialog("a.txt"), ["Replace it", "Keep both", "Skip it", all]);
+        s.press(3);
+        s.press(0);
+        // That was about files. These are folders that would go where files are.
+        assert_eq!(s.dialog("one"), ["Keep both", "Skip it", all]);
+        s.press(1);
+        assert_eq!(s.dialog("two"), ["Keep both", "Skip it", all]);
+        s.press(0);
+        s.settle();
+        assert_eq!(std::fs::read(to.join("a.txt")).unwrap(), b"from/a.txt");
+        assert_eq!(std::fs::read(to.join("one")).unwrap(), b"to/one");
+        assert_eq!(std::fs::read(to.join("two")).unwrap(), b"to/two");
+        assert_eq!(std::fs::read(to.join("two (2)/in.txt")).unwrap(), b"from/two/in.txt");
+        assert!(!to.join("one (2)").exists());
     }
 
     #[test]

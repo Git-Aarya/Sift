@@ -31,7 +31,10 @@ struct Live {
 struct Said {
     paused: bool,
     answer: Option<Answer>,
-    answer_all: Option<Answer>,
+    /// The answer to every clash of files, and to every one with a folder.
+    answer_all: [Option<Answer>; 2],
+    /// Whether the open question is one with a folder.
+    folder: bool,
     retry: Option<Retry>,
     skip_all: bool,
 }
@@ -69,8 +72,14 @@ impl Watcher for Live {
         self.say(Tell::Progress { p, now: current.file_name().unwrap_or(current.as_os_str()).to_string_lossy().into_owned() });
     }
     fn clash(&self, c: &Clash) -> Answer {
-        if let Some(a) = self.said.lock().unwrap().answer_all {
-            return a;
+        // Folders can't be replaced, so an answer for all files isn't one for them.
+        let folder = c.source_dir || c.dest_dir;
+        {
+            let mut s = self.said.lock().unwrap();
+            if let Some(a) = s.answer_all[usize::from(folder)] {
+                return a;
+            }
+            s.folder = folder;
         }
         self.say(Tell::Clash(c.clone()));
         self.wait(|s| s.answer.take()).unwrap_or(Answer::Stop)
@@ -118,7 +127,8 @@ pub fn serve(mut input: impl Read, out: Arc<Out>) {
                 Ask::Answer { answer, all } => {
                     s.answer = Some(answer);
                     if all {
-                        s.answer_all = Some(answer);
+                        let folder = usize::from(s.folder);
+                        s.answer_all[folder] = Some(answer);
                     }
                 }
                 Ask::Retry { retry, all } => {

@@ -25,6 +25,10 @@ impl Speech {
         self.text.clear();
         self.focus = None;
     }
+    #[cfg(test)]
+    pub fn name(&self, id: Wid) -> Option<&str> {
+        self.labels.get(&id).map(|n| n.name.as_str())
+    }
 }
 
 fn button() -> Node {

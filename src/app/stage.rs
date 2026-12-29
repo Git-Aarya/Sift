@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use super::place::Place;
 use super::App;
+use crate::ui::wid::Wid;
 
 pub struct Stage(pub App, pub PathBuf);
 
@@ -59,6 +60,20 @@ impl Stage {
                 None => quiet += 1,
             }
         }
+    }
+    /// Waits for a dialog with this title, and tells what can be pressed in it.
+    pub fn dialog(&mut self, title: &str) -> Vec<String> {
+        self.0.ui.speech = Some(Default::default());
+        self.until(|a| a.dialogs.last().is_some_and(|d| d.title == title));
+        self.frame();
+        self.frame();
+        let s = self.0.ui.speech.take().unwrap_or_default();
+        (self.0.form.base..).map_while(|i| s.name(Wid::Act(i)).map(String::from)).collect()
+    }
+    /// Presses one of those, by its number.
+    pub fn press(&mut self, i: u16) {
+        self.0.form_click(Wid::Act(self.0.form.base + i));
+        self.frame();
     }
     /// Lets so many seconds go by.
     pub fn pass(&mut self, secs: f64) {
