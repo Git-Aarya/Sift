@@ -64,7 +64,8 @@ Screen readers get names, roles and changes for everything on screen ★
 - Sort and group by name, date, type or size. Choose and resize the columns, and drag them into another order
 - Start typing to filter the folder, or to jump to a name
 - Thumbnails for pictures, videos and documents
-- Quick Look with Space: pictures, PDFs, Word and Excel files, code with colours, Markdown, tables, archives, fonts, sound and more
+- Quick Look with Space: pictures, PDFs, Word and Excel files, code with colours, Markdown, tables, archives, fonts and more
+- Listen to sound files right there: play, pause (P) and jump around in them (Ctrl+Left and Ctrl+Right)
 - A preview pane at the right or below, with details such as size, camera and length. Photos say where they were taken, with a link to a map ★
 - Log files keep scrolling in the preview while a program writes to them
 - Folder sizes next to each folder
