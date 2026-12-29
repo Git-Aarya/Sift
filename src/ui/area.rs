@@ -56,6 +56,17 @@ impl Lines {
 }
 
 impl Field {
+    /// Someone who types the sign of a list doesn't want the one that came by itself as well.
+    pub fn one_sign(&mut self) {
+        if self.lines.as_ref().is_some_and(|l| l.writes == Writes::Notes) {
+            if let Some((a, b)) = note::twice(&self.text, self.caret) {
+                self.text.replace_range(a..b, "");
+                self.caret -= b - a;
+                self.anchor = self.caret;
+            }
+        }
+    }
+
     /// Turns it into a field with several lines.
     pub fn with_lines(&mut self, writes: Writes, lang: Option<&'static Lang>) {
         match &mut self.lines {

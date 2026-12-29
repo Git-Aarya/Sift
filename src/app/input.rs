@@ -1175,6 +1175,9 @@ impl App {
             self.on_rows = false;
             if let Some((f, _)) = self.field_of(id) {
                 f.insert(ch.encode_utf8(&mut [0; 4]));
+                if ch == ' ' {
+                    f.one_sign();
+                }
                 f.touched = now;
                 self.field_changed(id);
             }

@@ -442,6 +442,21 @@ pub fn first_words(text: &str, most: usize) -> String {
     }
     format!("{}…", head.trim_end())
 }
+/// The sign of a list that came by itself, when someone typed one of their own right after it.
+pub fn twice(text: &str, caret: usize) -> Option<(usize, usize)> {
+    let head = text.get(..caret)?;
+    let at = head.rfind('\n').map_or(0, |i| i + 1);
+    let line = &head[at..];
+    let first = prefix(line);
+    let second = prefix(first.body);
+    let lists = |p: &Prefix| matches!(p.block, Block::Bullet | Block::Number(_) | Block::Todo(_));
+    let own = lists(&first) && lists(&second) && second.body.is_empty() && second.indent.is_empty();
+    // A box alone goes where the other box is.
+    let dash = if first.body.starts_with('[') && line[first.indent.len()..].starts_with("- ") { 2 } else { 0 };
+    let (from, to) = (at + first.indent.len() + dash, at + line.len() - first.body.len());
+    (own && from < to).then_some((from, to))
+}
+
 pub fn enter(text: &str, caret: usize) -> Option<(usize, usize, String)> {
     if !text.is_char_boundary(caret) {
         return None;
@@ -590,6 +605,17 @@ mod tests {
         }
     }
     #[test]
+    fn one_sign_is_enough() {
+        let cut = |s: &str| twice(s, s.len()).map(|(a, b)| format!("{}{}", &s[..a], &s[b..]));
+        assert_eq!(cut("x\n  - [ ] - ").as_deref(), Some("x\n  - "));
+        assert_eq!(cut("- * ").as_deref(), Some("* "));
+        assert_eq!(cut("- [ ] [x] ").as_deref(), Some("- [x] "));
+        assert_eq!(cut("2. 1. ").as_deref(), Some("1. "));
+        for fine in ["- ", "- [ ] ", "- [x] ", "- a - ", "> - ", "- [ ] ", "a - ", "", "- \n- "] {
+            assert_eq!(cut(fine), None, "{fine:?}");
+        }
+    }
+    #[test]
     fn random() {
         let mut state = 127u32;
         let mut next = || {
@@ -606,6 +632,7 @@ mod tests {
             let _ = parse(&s);
             let _ = toggle(&s, next() % 8);
             let _ = enter(&s, next() % (s.len() + 2));
+            let _ = twice(&s, next() % (s.len() + 2));
             let _ = first_words(&s, next() % 32);
             let clean: String = s.chars().filter(|c| "a雪.!()".contains(*c)).collect();
             if !clean.is_empty() {
