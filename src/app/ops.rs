@@ -32,7 +32,7 @@ fn meant(typed: &str) -> &str {
 /// Only the name is marked when it is about to be changed. Someone who types the ending as well
 /// doesn't want it twice.
 fn once(new: &mut String, old: &str) {
-    let Some(dot) = old.rfind('.').filter(|&d| d > 0 && old.is_ascii()) else { return };
+    let Some(dot) = old.rfind('.').filter(|&d| d > 0) else { return };
     let ending = &old[dot..];
     let twice = |s: &str| s.len() > 2 * ending.len() && s.get(s.len() - 2 * ending.len()..).is_some_and(|t| t.eq_ignore_ascii_case(&ending.repeat(2)));
     if ending.len() > 1 && twice(new) && !twice(old) {
@@ -1053,6 +1053,13 @@ mod tests {
         s.0.undo();
         s.settle();
         assert_eq!(s.on_disk(), ["mail.txt = mail.txt"]);
+    }
+
+    #[test]
+    fn an_ending_after_an_accent() {
+        let mut new = String::from("notes.txt.txt");
+        once(&mut new, "caf\u{e9}.txt");
+        assert_eq!(new, "notes.txt");
     }
 
     #[test]
