@@ -189,6 +189,9 @@ impl Source {
         };
         let (id, keep) = (self.id, p.clone());
         tx.send(move |app| {
+            if self.account.as_ref().is_some_and(|a| !app.cfg.accounts.contains(a)) {
+                return;
+            }
             app.clouds.entry(id).or_insert(keep);
         });
         Ok(p)
@@ -983,6 +986,22 @@ mod tests {
         let all = [entry("a", 0), entry("a/x", u64::MAX - 1), entry("a/y", 9)];
         let l = rows(&all, Path::new("sample.zip"), "");
         assert_eq!(l.entries[0].known_size(), None);
+    }
+
+    #[test]
+    fn late_connection_after_disconnect() {
+        let mut s = super::super::stage::Stage::new("late-connection", &[]);
+        s.settle();
+        s.0.cfg.accounts.push(Account {
+            id: "test".into(), service: Service::GitHub, host: "git".into(), label: "test".into(),
+            name: String::new(), client_id: String::new(), write: false,
+        });
+        // Opening this provider does no work until it is asked for a list.
+        let source = s.0.source("test");
+        s.0.cfg.accounts.clear();
+        source.open(&s.0.work.tx).unwrap();
+        s.0.work.wait(Duration::from_secs(5)).unwrap()(&mut s.0);
+        assert!(!s.0.clouds.contains_key("test"));
     }
 
     #[test]

@@ -285,6 +285,12 @@ impl App {
     pub(super) fn take_settings(&mut self, new: Config) {
         // Where people went and what they opened changes all the time and redraws nothing.
         let old = std::mem::replace(&mut self.cfg, new);
+        for a in &old.accounts {
+            if !self.cfg.accounts.contains(a) {
+                self.clouds.remove(&a.id);
+                self.account_changed(&a.id);
+            }
+        }
         if old.tidy != self.cfg.tidy {
             self.keeper.again(self.ui.now);
         }
@@ -310,6 +316,18 @@ mod tests {
     use super::super::stage::Stage;
     use super::super::{lock, Store};
     use super::*;
+
+    #[test]
+    fn another_window_disconnects() {
+        let mut s = Stage::new("disconnect-elsewhere", &[]);
+        let before = s.0.cfg.clone();
+        s.0.cfg.accounts.push(connect::rclone::account(&connect::rclone::Remote { name: "test".into(), kind: "drive".into() }));
+        let id = s.0.cfg.accounts[0].id.clone();
+        s.0.clouds.insert(id.clone(), connect::github::public("test"));
+        s.0.remember(format!("{id}|"), vec![], Default::default());
+        s.0.take_settings(before);
+        assert!(!s.0.clouds.contains_key(&id) && s.0.seen.is_empty());
+    }
 
     #[test]
     fn settings_of_two_windows() {
