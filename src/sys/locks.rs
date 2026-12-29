@@ -173,7 +173,11 @@ pub fn end(u: &User) -> bool {
 /// Whether there is a program with this number right now.
 pub fn is_running(pid: u32) -> bool {
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return false };
+        let h = match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(h) => h,
+            // What runs as administrator can't be looked at, but it is there.
+            Err(e) => return e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        };
         let running = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
         let _ = CloseHandle(h);
         running

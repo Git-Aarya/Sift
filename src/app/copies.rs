@@ -4,6 +4,7 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use fileops::{Answer, Clash, Retry, Watcher};
 
@@ -103,7 +104,9 @@ pub fn clean_up(own: bool) {
     for e in std::fs::read_dir(all).into_iter().flatten().flatten() {
         let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
         if pid == std::process::id() && own || pid != std::process::id() && !crate::sys::locks::is_running(pid) {
-            clear(&e.path(), &kept_dir());
+            // A program may still be starting to show what was opened just before the window closed.
+            let young = if pid == std::process::id() { Duration::from_secs(60) } else { Duration::ZERO };
+            clear(&e.path(), &kept_dir(), young);
         }
     }
 }
@@ -113,10 +116,20 @@ pub fn given_dir() -> PathBuf {
     std::env::temp_dir().join("Sift").join("drag")
 }
 
-/// Removes one window's copies, except what somebody worked on.
-fn clear(all: &Path, kept: &Path) {
-    for e in std::fs::read_dir(all).into_iter().flatten().flatten().filter(|e| e.path().is_dir()) {
+/// Removes one window's copies, except what somebody worked on, and what isn't as old as `young`.
+fn clear(all: &Path, kept: &Path, young: Duration) {
+    for e in std::fs::read_dir(all).into_iter().flatten().flatten() {
         let dir = e.path();
+        if !dir.is_dir() {
+            // Small pictures of photos on a phone, which nobody needs any more.
+            if dir.extension().is_none_or(|x| x != "ready") {
+                remove(&dir);
+            }
+            continue;
+        }
+        if !young.is_zero() && e.metadata().and_then(|m| m.created()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t < young) {
+            continue;
+        }
         // All of them have to be tried, also after one that couldn't be moved.
         if worked_on(&dir).iter().filter(|f| !keep(f, kept)).count() == 0 {
             remove(&dir);
@@ -137,11 +150,14 @@ pub fn remove(p: &Path) {
         let _ = std::fs::remove_dir(p);
         return;
     }
-    let mut may = m.permissions();
+    let (was, mut may) = (m.permissions(), m.permissions());
     #[allow(clippy::permissions_set_readonly_false)]
     may.set_readonly(false);
     let _ = std::fs::set_permissions(p, may);
-    let _ = std::fs::remove_file(p);
+    if std::fs::remove_file(p).is_err() {
+        // A program still has it open, and nobody should save into a copy.
+        let _ = std::fs::set_permissions(p, was);
+    }
 }
 
 impl App {
@@ -198,12 +214,12 @@ mod tests {
         let path = all.join("1/report.txt");
         seal(&all.join("1"));
         let open = std::fs::File::options().read(true).share_mode(1).open(&path).unwrap();
-        clear(&all, &kept);
+        clear(&all, &kept, Duration::ZERO);
         assert!(path.exists());
         drop(open);
         std::thread::sleep(Duration::from_millis(40));
         std::fs::write(all.join("1/new.txt"), "saved later").unwrap();
-        clear(&all, &kept);
+        clear(&all, &kept, Duration::ZERO);
         assert_eq!(std::fs::read_to_string(kept.join("new.txt")).as_deref().ok(), Some("saved later"));
     }
 
@@ -214,7 +230,7 @@ mod tests {
         seal(&all.join("1"));
         std::thread::sleep(Duration::from_millis(40));
         std::fs::write(all.join("1/empty.txt"), "").unwrap();
-        clear(&all, &kept);
+        clear(&all, &kept, Duration::ZERO);
         assert!(kept.join("empty.txt").is_file());
     }
 
@@ -245,7 +261,7 @@ mod tests {
         // Something with that name was kept before.
         std::fs::create_dir_all(&kept).unwrap();
         std::fs::write(kept.join("Report.txt"), "earlier").unwrap();
-        clear(&all, &kept);
+        clear(&all, &kept, Duration::ZERO);
         assert!(!all.exists());
         let mut names: Vec<_> = std::fs::read_dir(&kept).unwrap().flatten().map(|e| (e.file_name().into_string().unwrap(), std::fs::read_to_string(e.path()).unwrap())).collect();
         names.sort();
@@ -266,10 +282,10 @@ mod tests {
         let new = all.join("1/b.txt");
         std::fs::write(&new, "mine").unwrap();
         let open = std::fs::File::options().read(true).share_mode(1).open(&new).unwrap();
-        clear(&all, &kept);
+        clear(&all, &kept, Duration::ZERO);
         assert_eq!(std::fs::read_to_string(&new).unwrap(), "mine");
         drop(open);
-        clear(&all, &kept);
+        clear(&all, &kept, Duration::ZERO);
         assert_eq!(std::fs::read_to_string(kept.join("b.txt")).unwrap(), "mine");
         assert!(!all.exists());
         remove(&dir);
