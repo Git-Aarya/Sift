@@ -224,7 +224,7 @@ impl App {
     /// Asks for the keys that open Sift wherever someone is.
     fn record_anywhere(&mut self) {
         let keys = self.desktop.state.as_ref().and_then(|s| from_windows(s.hotkey)).into_iter().collect();
-        self.recording = Some(Recorder { cmd: None, keys });
+        self.recording = Some(Recorder { cmd: None, keys, full: false });
         let d = Dialog::new("Keys that open Sift", glyph::KEYBOARD, |app| app.draw_recorder())
             .wide(420.0)
             .ok("Save", |app| {

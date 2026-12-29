@@ -35,7 +35,12 @@ pub struct Recorder {
     /// Nothing for the keys that open Sift itself, wherever someone is.
     pub cmd: Option<Cmd>,
     pub keys: Vec<Key>,
+    /// Someone pressed more keys than a command can have.
+    pub full: bool,
 }
+
+/// Nobody remembers more than that.
+const MOST: usize = 3;
 
 /// Every shortcut of a command, in the words of the settings file.
 fn written(cfg: &BTreeMap<String, String>, c: Cmd) -> &str {
@@ -97,7 +102,7 @@ impl App {
 
     pub fn settings_keyboard(&mut self) {
         if self.form.seek.is_empty() {
-            self.f_note("Click a command to change its shortcut. Everything can be done without a mouse: Tab moves between controls, the arrow keys move within lists, and Alt on its own shows a letter on everything that can be pressed. In the sidebar and in lists, Alt+Up and Alt+Down move a row.");
+            self.f_note("Click a command to change its shortcut. Everything can be done without a mouse: Tab moves between controls, the arrow keys move within lists, and Alt on its own shows a letter on everything that can be pressed. Ctrl and the arrow keys go to a file without selecting it, and Ctrl+Space adds it to what is selected. In the sidebar and in lists, Alt+Up and Alt+Down move a row.");
             self.f_gap(4.0);
         }
         for (title, _, list) in groups() {
@@ -168,7 +173,7 @@ impl App {
     /// Asks for the keys that should run a command.
     pub fn record_key(&mut self, c: Cmd) {
         let keys = written(&self.cfg.keys, c).split_whitespace().filter_map(Key::parse).collect();
-        self.recording = Some(Recorder { cmd: Some(c), keys });
+        self.recording = Some(Recorder { cmd: Some(c), keys, full: false });
         let d = Dialog::new(c.title().trim_end_matches('\u{2026}'), c.icon(), |app| app.draw_recorder())
             .wide(420.0)
             .ok("Save", move |app| {
@@ -188,7 +193,7 @@ impl App {
 
     pub fn draw_recorder(&mut self) {
         let Some(r) = &self.recording else { return };
-        let (cmd, keys) = (r.cmd, r.keys.clone());
+        let (cmd, keys, full) = (r.cmd, r.keys.clone(), r.full);
         self.f_note("Press the keys you want for this.");
         self.f_gap(10.0);
         let area = self.form.take(56.0);
@@ -209,12 +214,16 @@ impl App {
             self.ui.c.round(b, 7.0, fill);
             self.ui.c.text(&label, Rect::new(b.x + 11.0, b.y, b.w - 36.0, b.h), f, Align::Left, ink);
             let id = self.on(move |app| {
-                if let Some(r) = &mut app.recording {
+                if let Some(r) = app.recording.as_mut().filter(|r| i < r.keys.len()) {
                     r.keys.remove(i);
+                    r.full = false;
                 }
+                // Enter saves again.
+                app.ui.focus = Wid::DialogOk;
             });
             let q = Rect::new(b.right() - 26.0, b.cy() - 10.0, 20.0, 20.0);
             self.ui.icon_button(id, q, glyph::CLOSE, 8.0, "Take this one away", true, false);
+            self.ui.focus_ring(id, q, 7.0);
             x = b.right() + 8.0;
         }
         self.f_gap(10.0);
@@ -224,6 +233,8 @@ impl App {
         let r = self.form.take(40.0);
         let (text, ink): (String, Color) = if cmd.is_none() {
             ("Windows wants two of Ctrl, Alt and Shift with them. Without any keys, none are set.".into(), c3)
+        } else if full {
+            ("Three are as many as there can be. Take one away to use other keys.".into(), warn)
         } else if taken.is_empty() {
             ("More than one is fine. Enter saves, Esc goes back.".into(), c3)
         } else {
@@ -250,11 +261,10 @@ impl App {
             return true;
         }
         if !r.keys.contains(&k) {
-            // Nobody remembers more than three. The oldest one makes room.
-            if r.keys.len() >= 3 {
-                r.keys.remove(0);
+            r.full = r.keys.len() >= MOST;
+            if !r.full {
+                r.keys.push(k);
             }
-            r.keys.push(k);
         }
         true
     }
@@ -269,6 +279,41 @@ mod tests {
         let all: Vec<Cmd> = groups().into_iter().flat_map(|g| g.2.iter().copied()).collect();
         assert_eq!(all, Cmd::ALL);
         assert!(groups().iter().all(|g| g.2.len() > 4));
+    }
+
+    #[test]
+    fn shortcuts_are_changed_with_keys_alone() {
+        let mut s = super::super::stage::Stage::new("record-keys", &["a"]);
+        // Taking the only one away and saving that.
+        s.0.record_key(Cmd::NewTab);
+        s.dialog("New tab");
+        let had = s.0.recording.as_ref().unwrap().keys.len();
+        for _ in 0..had {
+            while !matches!(s.0.ui.focus, Wid::Act(_)) {
+                s.keys("Tab");
+            }
+            s.keys("Space");
+        }
+        assert!(s.0.recording.as_ref().unwrap().keys.is_empty());
+        s.keys("Enter");
+        assert!(s.0.dialogs.is_empty() && s.0.keys.label(Cmd::NewTab).is_empty());
+        assert_eq!(s.0.cfg.keys.get("NewTab").map(String::as_str), Some(""));
+        // A fourth one isn't taken, and none of the others goes.
+        s.0.record_key(Cmd::NewTab);
+        s.frame();
+        s.keys("Ctrl+1 Ctrl+2 Ctrl+3 Ctrl+4");
+        let r = s.0.recording.as_ref().unwrap();
+        assert_eq!((r.keys.iter().map(|k| k.text()).collect::<Vec<_>>().join(" "), r.full), ("Ctrl+1 Ctrl+2 Ctrl+3".into(), true));
+        // The same with the mouse: Enter saves, although the button that was clicked is gone.
+        let id = Wid::Act(s.0.form.base + 2);
+        let b = s.0.ui.rect_of(id).unwrap();
+        s.0.mouse_down(super::super::input::Mouse::Left, b.cx(), b.cy(), 1, Default::default());
+        s.0.mouse_up(super::super::input::Mouse::Left, b.cx(), b.cy(), Default::default());
+        s.frame();
+        s.keys("Enter");
+        assert!(s.0.dialogs.is_empty());
+        assert_eq!(s.0.keys.find(Key::parse("Ctrl+2").unwrap()), Some(Cmd::NewTab));
+        assert_ne!(s.0.keys.find(Key::parse("Ctrl+3").unwrap()), Some(Cmd::NewTab));
     }
 
     #[test]

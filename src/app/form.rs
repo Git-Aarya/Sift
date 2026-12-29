@@ -543,7 +543,7 @@ impl App {
             }
             // Tab stops once for all of them, and the arrow keys do the rest.
             if on || at.is_none() && i == 0 || ui.focus == id {
-                ui.focus_ring(id, r, 8.0);
+                ui.focus_ring_apart(id, r, 8.0);
             }
             ui.c.text(o, r, style, Align::Center, ink);
         }
@@ -986,6 +986,10 @@ impl App {
 
     /// Keys for the control that has the focus. Returns whether one took the key.
     pub fn form_key(&mut self, k: Key) -> bool {
+        // What had it can be gone by now, such as a row that was just removed.
+        if matches!(self.ui.focus, Wid::Act(i) if i.wrapping_sub(self.form.base) as usize >= self.form.acts.len()) {
+            self.ui.focus = Wid::None;
+        }
         let id = self.ui.focus;
         if k.code == 0x09 && !k.ctrl && !k.alt {
             let inside = matches!(id, Wid::Line(_));
