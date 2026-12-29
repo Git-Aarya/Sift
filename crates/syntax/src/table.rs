@@ -4,6 +4,15 @@ use super::{Kind, Lang};
 
 const NONE: Lang = Lang { name: "", files: "", kind: Kind::Code, line: &[], block: &[], long: &[], quotes: "\"", meta: "", sigil: "", keywords: "", types: "", any_case: false };
 const C: Lang = Lang { line: &["//"], block: &[("/*", "*/")], quotes: "\"'", ..NONE };
+const JS: Lang = Lang {
+    name: "JavaScript",
+    files: "js mjs cjs jsx es6",
+    meta: "@",
+    long: &[("`", "`")],
+    keywords: "abstract as asserts async await break case catch class const continue debugger declare default delete do else enum export extends false finally for from function get if implements import in infer instanceof interface is keyof let module namespace new null of override private protected public readonly return satisfies set static super switch this throw true try type typeof undefined unique var void while with yield",
+    types: "any bigint boolean never number object string symbol unknown",
+    ..C
+};
 
 pub const ALL: &[Lang] = &[
     Lang {
@@ -57,14 +66,11 @@ pub const ALL: &[Lang] = &[
         types: "any bool byte complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr",
         ..C
     },
+    JS,
     Lang {
-        name: "JavaScript",
-        files: "js mjs cjs jsx ts tsx mts cts es6",
-        meta: "@",
-        long: &[("`", "`")],
-        keywords: "abstract as asserts async await break case catch class const continue debugger declare default delete do else enum export extends false finally for from function get if implements import in infer instanceof interface is keyof let module namespace new null of override private protected public readonly return satisfies set static super switch this throw true try type typeof undefined unique var void while with yield",
-        types: "any bigint boolean never number object string symbol unknown",
-        ..C
+        name: "TypeScript",
+        files: "ts tsx mts cts",
+        ..JS
     },
     Lang {
         name: "PHP",

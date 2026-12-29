@@ -342,7 +342,7 @@ fn code(l: &Lang, state: &mut State, s: &mut Scan, end: usize) {
             css(state, s, c, next);
             continue;
         }
-        if is_word(c) || c == b'$' && matches!(l.name, "JavaScript" | "Java") {
+        if is_word(c) || c == b'$' && matches!(l.name, "JavaScript" | "TypeScript" | "Java") {
             let mut e = s.word_end(s.at + 1);
             // PowerShell's commands and Lisp-like names contain dashes.
             while l.name == "PowerShell" && s.b.get(e) == Some(&b'-') && s.b.get(e + 1).is_some_and(u8::is_ascii_alphabetic) {
