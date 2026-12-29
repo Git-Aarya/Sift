@@ -73,7 +73,7 @@ Screen readers get names, roles and changes for everything on screen ★
 ## Working with files
 
 - Copy, move, rename, delete, drag and drop, new files and folders, all with undo and redo. The menu for new files has the types of your other programs as well
-- "Move to…" and "Copy to…": a box with search, your last folders on top, and new folders made right there
+- "Move to…" and "Copy to…": a box with search, your last folders on top, and new folders made right there. They work from inside ZIP files, phones and accounts too
 - Copying shows speed and time left, and can be paused. When a file exists already, both are shown to compare: replace, skip or keep both
 - Default apps: choose what opens all photos, videos, music, documents and so on, and another program for single formats
 - Rename many at once: patterns (regex), numbers, dates and photo details, with a live preview
