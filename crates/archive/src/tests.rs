@@ -268,6 +268,28 @@ fn every_format() {
     // Nothing else is left behind.
     assert!(fs::read_dir(&d.0).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".archive")));
 }
+/// Programs like this one can't use long paths unless they are given in a certain form.
+#[test]
+fn far_down() {
+    let d = temp();
+    let dir = (0..10).fold(d.0.clone(), |d, _| d.join("a folder with a long name"));
+    fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("notes.txt");
+    fs::write(&src, "notes").unwrap();
+    for format in Format::ALL {
+        let file = dir.join(format!("all.{}", format.ext()));
+        create(&file, std::slice::from_ref(&src), format, Level::Fast, None, &CTL).unwrap_or_else(|e| panic!("{format:?}: {e}"));
+        assert_eq!(list(&file, &CTL).unwrap().len(), 1, "{format:?}");
+        let out = extract_here(&file, None, &CTL).unwrap_or_else(|e| panic!("{format:?}: {e}"));
+        assert_eq!(fs::read(&out.paths[0]).unwrap(), b"notes", "{format:?}");
+    }
+    let zip = dir.join("all.zip");
+    let made = fs::metadata(&zip).unwrap().created().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    change_zip(&zip, &Change::NewFolder("new".into()), &CTL).unwrap();
+    assert_eq!(list(&zip, &CTL).unwrap().len(), 2);
+    assert_eq!(fs::metadata(&zip).unwrap().created().unwrap(), made, "still the same file");
+}
 #[test]
 fn others_can_read_it() {
     let d = temp();

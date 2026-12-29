@@ -137,10 +137,11 @@ use std::{
     thread,
     time::{Duration, SystemTime},
 };
+use longpath::long;
 use windows::{
     core::HSTRING,
     Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-    Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, MoveFileW, ReplaceFileW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, REPLACEFILE_IGNORE_MERGE_ERRORS},
+    Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, ReplaceFileW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, REPLACEFILE_IGNORE_MERGE_ERRORS},
 };
 
 impl From<io::Error> for Error {
@@ -234,17 +235,14 @@ fn parent(p: &Path) -> &Path {
         .filter(|v| !v.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
 }
-fn wide(p: &Path) -> HSTRING {
-    HSTRING::from(p.as_os_str())
-}
 fn move_new(from: &Path, to: &Path) -> Result<()> {
-    unsafe { MoveFileW(&wide(from), &wide(to)) }
+    longpath::move_new(from, to)
         .map_err(|_| Error::Io("The destination exists or cannot be written.".into()))
 }
 /// How much can still be written there. Some drives don't say.
 fn space(dir: &Path) -> u64 {
     let mut free = 0;
-    match unsafe { GetDiskFreeSpaceExW(&wide(dir), Some(&mut free), None, None) } {
+    match unsafe { GetDiskFreeSpaceExW(&long(dir), Some(&mut free), None, None) } {
         Ok(()) => free,
         Err(_) => u64::MAX,
     }
@@ -317,7 +315,7 @@ impl Stage {
         let p = dir.join(format!(".archive-{:032x}", u128::from_le_bytes(b)));
         fs::create_dir(&p)?;
         // Nobody needs to see it come and go.
-        let _ = unsafe { SetFileAttributesW(&wide(&p), FILE_ATTRIBUTE_HIDDEN) };
+        let _ = unsafe { SetFileAttributesW(&long(&p), FILE_ATTRIBUTE_HIDDEN) };
         Ok(Self(p))
     }
 }
@@ -859,7 +857,7 @@ pub fn change_zip(archive: &Path, change: &Change, ctl: &Control) -> Result<()> 
 /// old one can wait. After an error the old one is still in its place, unless something kept it from
 /// going back there. Then it is at `spare`, so nobody should clean up there.
 pub fn swap(at: &Path, new: &Path, spare: &Path) -> io::Result<()> {
-    if unsafe { ReplaceFileW(&wide(at), &wide(new), &wide(spare), REPLACEFILE_IGNORE_MERGE_ERRORS, None, None) }.is_ok() {
+    if unsafe { ReplaceFileW(&long(at), &long(new), &long(spare), REPLACEFILE_IGNORE_MERGE_ERRORS, None, None) }.is_ok() {
         return Ok(());
     }
     // This can fail halfway, with the old one out of the way already. Programs that look at every
@@ -893,7 +891,7 @@ fn replaced(archive: &Path, ctl: &Control, make: impl FnOnce(&Path) -> Result<()
     if done.is_err() && !archive.exists() {
         // The old and the new one are both in there, so it has to stay.
         let dir = std::mem::ManuallyDrop::new(stage);
-        let _ = unsafe { SetFileAttributesW(&wide(&dir.0), FILE_ATTRIBUTE_NORMAL) };
+        let _ = unsafe { SetFileAttributesW(&long(&dir.0), FILE_ATTRIBUTE_NORMAL) };
         return Err(Error::Io(format!("Another program got in the way. \u{201c}{name}\u{201d} is in the folder \u{201c}{}\u{201d} now.", dir.0.display())));
     }
     done.map_err(|e| {

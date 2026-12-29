@@ -165,7 +165,7 @@ impl Reader {
             (lib.read_option)(a, s!("tar"), s!("hdrcharset"), s!("UTF-8"));
             // The usual errors, instead of the ones this library makes up.
             File::open(path)?;
-            if (lib.read_open)(a, wide(path).as_ptr(), 1 << 17) != OK {
+            if (lib.read_open)(a, long(path).as_ptr(), 1 << 17) != OK {
                 return Err(r.wrong());
             }
         }
