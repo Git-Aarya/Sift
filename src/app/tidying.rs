@@ -516,11 +516,13 @@ impl App {
     fn put_in_order(&mut self, name: &str, pairs: Pairs, made: Vec<PathBuf>) {
         self.start(format!("Tidying up \u{201c}{name}\u{201d}"), glyph::BROOM, Ask::MovePairs(pairs), move |app, o| {
             app.say_failures("Some files couldn\u{2019}t be moved", &o);
-            if o.done.is_empty() {
+            // Folders can go into others that are there already.
+            let gone: Pairs = o.done.into_iter().chain(o.merged).collect();
+            if gone.is_empty() {
                 return;
             }
-            let n = fmt::plural(o.done.len() as u64, "file", "files");
-            let change = Change::Moved(o.done);
+            let n = fmt::plural(gone.len() as u64, "file", "files");
+            let change = Change::Moved(gone);
             app.touch(&change.dirs());
             app.want_paths(&made);
             app.did_making("tidying up", change, made);

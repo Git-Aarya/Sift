@@ -287,8 +287,9 @@ impl App {
             }
             app.plan_keeper();
             let at = fmt::now();
-            let new: Vec<PutAway> = o
-                .done
+            // Folders can go into others that are there already.
+            let gone: Pairs = o.done.into_iter().chain(o.merged).collect();
+            let new: Vec<PutAway> = gone
                 .iter()
                 .map(|(from, to)| {
                     let (size, modified) = marks.get(from).copied().unwrap_or_default();
@@ -298,8 +299,8 @@ impl App {
             if new.is_empty() {
                 return;
             }
-            app.follow(&o.done);
-            app.touch(&Change::Moved(o.done).dirs());
+            app.follow(&gone);
+            app.touch(&Change::Moved(gone).dirs());
             let text = match &new[..] {
                 [one] => format!("\u{201c}{}\u{201d} went to {}", name_of(&one.to), folder_text(one)),
                 all => format!("Put {} files from \u{201c}{}\u{201d} away", all.len(), name_of(&dir)),
@@ -324,13 +325,14 @@ impl App {
             }
             app.start("Putting it back", glyph::UNDO, Ask::MovePairs(pairs), move |app, o| {
                 app.say_failures("Some files couldn\u{2019}t be put back", &o);
-                if o.done.is_empty() {
+                let there: Pairs = o.done.into_iter().chain(o.merged).collect();
+                if there.is_empty() {
                     return;
                 }
-                app.follow(&o.done);
-                let back: Vec<PathBuf> = o.done.iter().map(|d| d.1.clone()).collect();
+                app.follow(&there);
+                let back: Vec<PathBuf> = there.iter().map(|d| d.1.clone()).collect();
                 app.leave_alone(back.clone());
-                app.touch(&Change::Moved(o.done).dirs());
+                app.touch(&Change::Moved(there).dirs());
                 app.take_folders(&made);
                 app.want_paths(&back);
                 app.toast(glyph::UNDO, if back.len() == 1 { format!("\u{201c}{}\u{201d} is back and stays there", name_of(&back[0])) } else { format!("{} files are back and stay there", back.len()) });
