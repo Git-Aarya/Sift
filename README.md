@@ -69,6 +69,7 @@ Rust and plain Windows calls. Sift draws everything itself, on the processor, so
 | `crates/git`, `crates/diff`, `crates/syntax`, `crates/note` | Git status, comparing, colours for code, notes |
 | `crates/rename`, `crates/tidy`, `crates/share` | New names for many files, tidying up, sharing over Wi-Fi |
 | `crates/access` | What screen readers get to know |
+| `crates/longpath` | Paths past 260 characters, whatever Windows is set to |
 
 `cargo test --workspace` runs all tests. They only touch files in the temporary folder.
 
