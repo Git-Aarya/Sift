@@ -223,6 +223,8 @@ fn accounts(base: &Value, mine: &Value, theirs: &Value, raw: &Value) -> Value {
         }
         all.extend(merge(b, m, t, find(raw, id)));
     }
+    // A newer version may know more services.
+    all.extend(rows(raw).iter().filter(|a| find(theirs, &a["id"]).is_none()).cloned());
     Value::Array(all)
 }
 
@@ -339,10 +341,12 @@ impl Store {
             return None;
         }
         let Found::Good(raw) = read(&self.path) else { return None };
-        let all = Config::from_value(&together(&self.before(heard), &value(mine), &raw));
+        // Reading doesn't put this window's changes on disk. A save already on its way still needs them.
+        let before = self.before(heard);
+        let all = Config::from_value(&together(&before, &value(mine), &raw));
         self.base = serde_json::to_vec(&normal(&raw)).unwrap_or_default();
         let news = (all != *mine).then_some(all);
-        (self.told, self.sent) = if news.is_some() { (n, serde_json::to_vec(mine).unwrap_or_default()) } else { (0, Vec::new()) };
+        (self.told, self.sent) = if news.is_some() { (n, serde_json::to_vec(&before).unwrap_or_default()) } else { (0, Vec::new()) };
         news
     }
 }
@@ -383,6 +387,16 @@ mod tests {
     }
     fn end(path: &Path) {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn keep_an_unfamiliar_account() {
+        let file = home("unknown-account", r#"{"accounts":[{"id":"a","service":"gmail","label":"me"},{"id":"b","service":"newer","label":"work"}]}"#);
+        let (mut s, mut c, _) = Store::open(file.clone());
+        c.accounts[0].name = "Home".into();
+        s.save(&c, 1, 0).unwrap();
+        assert_eq!(json(&file)["accounts"][1]["label"], "work");
+        end(&file);
     }
 
     #[test]
@@ -573,6 +587,20 @@ mod tests {
         drop(hold);
         let c = s.save(&c, 2, 0).unwrap().news.unwrap();
         assert_eq!((c.notes.len(), c.zoom), (2, 1.25), "what was there is back");
+        end(&file);
+    }
+
+    #[test]
+    fn save_while_reading_settings() {
+        let file = home("while-reading", "{}");
+        let (mut s, mut c, _) = Store::open(file.clone());
+        note(&mut c, "a", "mine");
+        write(&file, &json!({"zoom": 1.5})).unwrap();
+        assert_eq!(s.again(&c, 1, 0).unwrap().zoom, 1.5);
+        // The window closes before it hears back.
+        s.save(&c, 2, 0).unwrap();
+        let saved = Store::open(file.clone()).1;
+        assert_eq!((saved.zoom, saved.notes), (1.5, c.notes));
         end(&file);
     }
 
