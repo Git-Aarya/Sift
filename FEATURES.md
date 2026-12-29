@@ -19,6 +19,7 @@ These numbers come from one laptop with Windows 11.
 - An address bar you can click or type in, with suggestions. It also takes network addresses, paths into archives and GitHub links
 - Back, forward and up, returning to where you had scrolled
 - A sidebar with pinned folders, drives, accounts, tags, smart folders, Linux (WSL) folders and network computers. Drag or Alt+arrow to put your own entries in order, F2 to rename them
+- Phones and cameras on a cable, next to the drives: photos as a grid with the newest first, to look at, copy, rename and delete ★
 - Workspaces: a set of tabs under a name, opened again with one click
 - A start page with pinned folders, open to-dos, recent files, drives and accounts, in the order you like
 - Folders update by themselves. Tabs and the window come back next time
@@ -31,7 +32,8 @@ Everything works without a mouse. These are the defaults, and all of them can be
 | Keys | What they do |
 |---|---|
 | Tap Alt | Shows a letter on everything you can click; type it to "click" |
-| Tab, Ctrl+0 | Move between the files and the sidebar |
+| Tab, Ctrl+0 | Move between the filters, the files and the sidebar |
+| Ctrl+Space, Insert | Pick single files without letting go of the others |
 | Ctrl+K | Search files, folders, programs, settings and commands |
 | Ctrl+L | Type an address |
 | Ctrl+F, Ctrl+Shift+F | Search in this folder, search with filters |
@@ -59,18 +61,18 @@ Screen readers get names, roles and changes for everything on screen ★
 ## Viewing files
 
 - Details, tiles, grid and columns, remembered for each folder. Folders full of pictures become a grid by themselves
-- Sort and group by name, date, type or size. Choose, order and resize the columns
+- Sort and group by name, date, type or size. Choose and resize the columns, and drag them into another order
 - Start typing to filter the folder, or to jump to a name
 - Thumbnails for pictures, videos and documents
 - Quick Look with Space: pictures, PDFs, Word and Excel files, code with colours, Markdown, tables, archives, fonts, sound and more
-- A preview pane at the right or below, with details such as size, camera and length
+- A preview pane at the right or below, with details such as size, camera and length. Photos say where they were taken, with a link to a map ★
 - Log files keep scrolling in the preview while a program writes to them
 - Folder sizes next to each folder
 - Git status next to files, and the branch at the bottom ★
 
 ## Working with files
 
-- Copy, move, rename, delete, drag and drop, new files and folders, all with undo and redo
+- Copy, move, rename, delete, drag and drop, new files and folders, all with undo and redo. The menu for new files has the types of your other programs as well
 - "Move to…" and "Copy to…": a box with search, your last folders on top, and new folders made right there
 - Copying shows speed and time left, and can be paused. When a file exists already, both are shown to compare: replace, skip or keep both
 - Default apps: choose what opens all photos, videos, music, documents and so on, and another program for single formats
@@ -81,6 +83,7 @@ Screen readers get names, roles and changes for everything on screen ★
 - Windows' own right-click menu, with the entries of other programs
 - Copy a path in several styles: quoted, with forward slashes, for Linux ★
 - "What's using this?" names the program that locks a file and offers to close it
+- Names that pretend to be another type of file, with letters that turn the writing around, are shown for what they are ★
 - Checksums (MD5, SHA-1, SHA-256, SHA-512), with a box for the expected one
 - Compare two text files or two folders side by side, and copy missing files across
 - Quick Share: send files to a phone over Wi-Fi with a QR code and a private link that expires
@@ -90,7 +93,8 @@ Screen readers get names, roles and changes for everything on screen ★
 
 - Create ZIP, 7z, TAR, TAR.GZ, TAR.XZ and TAR.ZST, with a password for ZIP
 - Extract those, and RAR, ISO, CAB and a few more
-- Open an archive like a folder: look inside, preview files, take out what you need. In a ZIP you can also add, rename and delete files and make folders
+- Open an archive like a folder: look inside, search it, preview files, take out what you need. In a ZIP you can also add, rename and delete files and make folders
+- Look into disk images such as ISO files, or mount them as a drive ★
 
 ## Converting
 
@@ -177,9 +181,10 @@ These parts are built and pass their tests, but nobody has used them outside of 
 
 - Signing in to Google, Microsoft, other mail providers and rclone. GitHub was only tried without signing in
 - Quick Share with a phone
+- Phones and cameras on a cable
 - Folders on another computer, and signing in to one
 - Asking for administrator rights when a file needs them
-- RAR and ISO files made by other programs, and the types that need FFmpeg
+- The types that need FFmpeg
 - Listening to it with a screen reader
 
 Google, Microsoft and GitHub each want an app to be registered once before anybody can sign in, which only the owner of an account can do. It's free, and Settings > Accounts leads through every step. For GitHub, the sign-in that Git already has on the PC works as well.

@@ -14,7 +14,7 @@ A file explorer for Windows that opens at once, stays out of the way and does mo
 - Tabs, two folders side by side, or folders in columns. Quick Look with Space, and a preview for almost anything
 - One box for everything (Ctrl+K): files, folders, programs, commands, settings, and what is in your accounts. It also looks inside files
 - Google Drive, OneDrive, GitHub, and the attachments in Gmail and Outlook, right in the sidebar, with as many accounts of each as you like
-- Archives open like folders, and are made and unpacked from the right-click menu
+- Archives open like folders, and so do phones and cameras on a cable. The right-click menu makes and unpacks archives
 - Converts pictures, documents, tables, sound and video into each other
 - Renames many files at once, finds duplicates, compares files and folders, tidies up, shows what takes up space, and sends files to a phone
 - Undo for nearly everything
@@ -64,7 +64,7 @@ Rust and plain Windows calls. Sift draws everything itself, on the processor, so
 | `crates/index` | The list of all files and the search in it |
 | `crates/archive` | ZIP, 7z, TAR and the others |
 | `crates/convert` | Turning files into other types, and reading them for previews |
-| `crates/connect` | Google Drive, OneDrive, Gmail, Outlook, IMAP, GitHub, rclone |
+| `crates/connect` | Google Drive, OneDrive, Gmail, Outlook, IMAP, GitHub, rclone, phones on a cable |
 | `crates/integrate` | Win+E, folder links, installing, the taskbar menu |
 | `crates/git`, `crates/diff`, `crates/syntax`, `crates/note` | Git status, comparing, colours for code, notes |
 | `crates/rename`, `crates/tidy`, `crates/share` | New names for many files, tidying up, sharing over Wi-Fi |
