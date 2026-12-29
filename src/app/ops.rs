@@ -297,9 +297,9 @@ impl App {
         self.touch(std::slice::from_ref(&to));
         let n = o.done.len() + o.merged.len();
         let ch = if moving { glyph::MOVE } else { glyph::COPY };
-        if n > 0 && !o.stopped && !self.is_open(&to) {
+        if (n > 0 || o.replaced > 0) && !o.stopped && !self.is_open(&to) {
             // Where it can be seen, it doesn't need saying.
-            let text = format!("{} to {}", capital(&what.replacen("moving", "moved", 1).replacen("copying", "copied", 1)), self.names().title(&Place::Folder(to.clone())));
+            let text = transfer_text(&what, moving, &self.names().title(&Place::Folder(to.clone())), &o);
             let show = made.first().cloned().unwrap_or(to);
             self.toast_with(ch, text, "Show", move |app| app.reveal(&show));
         }
@@ -951,6 +951,29 @@ pub fn split_command(text: &str) -> (&str, &str) {
     }
 }
 
+fn transfer_text(what: &str, moving: bool, to: &str, o: &Outcome) -> String {
+    use crate::sys::fmt::plural;
+    if o.skipped == 0 && o.failed.is_empty() {
+        return format!("{} to {to}", capital(&what.replacen("moving", "moved", 1).replacen("copying", "copied", 1)));
+    }
+    let n = (o.done.len() + o.merged.len()) as u64 + o.replaced;
+    // A copied folder can be listed even if only some of its files got there.
+    let mut text = if moving {
+        format!("Moved {} to {to}", plural(n, "item", "items"))
+    } else if o.files != n {
+        format!("Copied {} to {to}", plural(o.files, "file", "files"))
+    } else {
+        format!("Copied {} to {to}", plural(n, "item", "items"))
+    };
+    if o.skipped > 0 {
+        text.push_str(&format!(", skipped {}", o.skipped));
+    }
+    if !o.failed.is_empty() {
+        text.push_str(&format!(", {} failed", o.failed.len()));
+    }
+    text
+}
+
 pub fn capital(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -1157,6 +1180,16 @@ mod tests {
         assert_eq!(split_command("\"C:\\a b\\c.exe\" /x"), ("C:\\a b\\c.exe", "/x"));
         assert_eq!(split_command("C:\\Program Files\\x.exe /q"), ("C:\\Program Files\\x.exe", "/q"));
         assert_eq!(split_command(" calc "), ("calc", ""));
+    }
+
+    #[test]
+    fn partial_transfers_count_only_what_arrived() {
+        let mut o = Outcome { skipped: 9, files: 1, done: vec![("a".into(), "Work/a".into())], ..Default::default() };
+        assert_eq!(transfer_text("moving 10 items", true, "Work", &o), "Moved 1 item to Work, skipped 9");
+        o.skipped = 0;
+        o.failed = Outcome::unanswered().failed;
+        o.files = 2;
+        assert_eq!(transfer_text("copying Photos", false, "Work", &o), "Copied 2 files to Work, 1 failed");
     }
 
     #[test]
