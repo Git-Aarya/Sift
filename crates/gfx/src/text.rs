@@ -309,7 +309,9 @@ impl Fonts {
             fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             let dots = self.dw.CreateEllipsisTrimmingSign(&fmt)?;
             fmt.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &dots)?;
-            let text: Vec<u16> = s.encode_utf16().collect();
+            // Marks that turn the direction of writing around can make "invoice\u{202e}txt.exe" look like
+            // "invoiceexe.txt". They show up as what they are instead.
+            let text: Vec<u16> = s.encode_utf16().map(|u| if matches!(u, 0x202a..=0x202e | 0x2066..=0x2069) { 0xfffd } else { u }).collect();
             let layout = self.dw.CreateTextLayout(&text, &fmt, max, size * 2.0)?;
             let mut m = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut m)?;
@@ -550,6 +552,19 @@ mod tests {
             let w = f.layout(s, UI, 1.25, 90.0, &mut out);
             assert!(w <= 91.0 && w > 40.0, "{s}: {w}");
             assert!(!out.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_name_can_not_hide_its_ending() {
+        let mut f = Fonts::new().unwrap();
+        for mark in ['\u{202e}', '\u{202d}', '\u{2066}', '\u{2067}'] {
+            let (name, plain) = (format!("invoice{mark}txt.exe"), "invoice\u{fffd}txt.exe");
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            assert_eq!(f.layout(&name, UI, 1.0, 1e9, &mut a), f.layout(plain, UI, 1.0, 1e9, &mut b));
+            let places = |v: &[Placed]| v.iter().map(|p| (p.glyph, p.x as i32)).collect::<Vec<_>>();
+            assert_eq!(places(&a), places(&b));
+            assert_eq!(a.len(), plain.chars().count());
         }
     }
 
