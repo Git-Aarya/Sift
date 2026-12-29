@@ -34,7 +34,6 @@ pub struct Store {
     /// has `heard` of them, that is what its settings have to be compared with.
     told: u64,
     sent: Vec<u8>,
-    pub heard: u64,
 }
 
 /// What came out of saving.
@@ -255,7 +254,7 @@ fn merge(base: Option<&Value>, mine: Option<&Value>, theirs: Option<&Value>, raw
 impl Store {
     /// For settings that didn't come from the file.
     pub fn new(path: PathBuf, cfg: &Config) -> Self {
-        Self { path, base: serde_json::to_vec(&value(cfg)).unwrap_or_default(), last: 0, told: 0, sent: Vec::new(), heard: 0 }
+        Self { path, base: serde_json::to_vec(&value(cfg)).unwrap_or_default(), last: 0, told: 0, sent: Vec::new() }
     }
 
     /// Reads the settings. The text is something their owner should know about them.
@@ -293,9 +292,10 @@ impl Store {
     fn known(&self) -> Value {
         serde_json::from_slice(&self.base).unwrap_or_default()
     }
-    /// What the settings of this window were like before its latest changes.
-    fn before(&self) -> Value {
-        if self.told > self.heard {
+    /// What the settings of this window were like before its latest changes, when it has `heard` of
+    /// everything up to one save.
+    fn before(&self, heard: u64) -> Value {
+        if self.told > heard {
             return serde_json::from_slice(&self.sent).unwrap_or_default();
         }
         self.known()
@@ -303,7 +303,7 @@ impl Store {
 
     /// Adds what was changed in this window to the file. `n` goes up with every save, so one that
     /// was held up can't undo a newer one.
-    pub fn save(&mut self, mine: &Config, n: u64) -> io::Result<Saved> {
+    pub fn save(&mut self, mine: &Config, n: u64, heard: u64) -> io::Result<Saved> {
         if n < self.last {
             return Ok(Saved::default());
         }
@@ -319,7 +319,7 @@ impl Store {
                 (self.known(), false)
             }
         };
-        let all = together(&self.before(), &value(mine), &raw);
+        let all = together(&self.before(heard), &value(mine), &raw);
         let wrote = !there || all != raw;
         if wrote {
             write(&self.path, &all)?;
@@ -332,13 +332,18 @@ impl Store {
     }
 
     /// All settings after another window changed some, together with what was only changed here.
-    /// The window has to take them at once.
-    pub fn again(&mut self, mine: &Config) -> Option<Config> {
+    /// `n` and `heard` mean the same as when saving.
+    pub fn again(&mut self, mine: &Config, n: u64, heard: u64) -> Option<Config> {
+        // A later save has read them as well.
+        if n < self.last {
+            return None;
+        }
         let Found::Good(raw) = read(&self.path) else { return None };
-        let all = Config::from_value(&together(&self.before(), &value(mine), &raw));
-        (self.told, self.sent) = (0, Vec::new());
+        let all = Config::from_value(&together(&self.before(heard), &value(mine), &raw));
         self.base = serde_json::to_vec(&normal(&raw)).unwrap_or_default();
-        (all != *mine).then_some(all)
+        let news = (all != *mine).then_some(all);
+        (self.told, self.sent) = if news.is_some() { (n, serde_json::to_vec(mine).unwrap_or_default()) } else { (0, Vec::new()) };
+        news
     }
 }
 
@@ -397,17 +402,16 @@ mod tests {
         let ((mut a, mut ca, _), (mut b, mut cb, _)) = (Store::open(file.clone()), Store::open(file.clone()));
         cb.zoom = 1.5;
         cb.pins.push(Pin { name: "b".into(), path: "C:\\b".into() });
-        b.save(&cb, 1).unwrap();
+        b.save(&cb, 1, 0).unwrap();
         ca.show_hidden = true;
-        let first = a.save(&ca, 1).unwrap().news.unwrap();
+        let first = a.save(&ca, 1, 0).unwrap().news.unwrap();
         // The disk was slow, so this was changed before the window heard of it.
         let sent = ca.clone();
         ca.show_ext = !ca.show_ext;
-        let second = a.save(&ca, 2).unwrap().news.unwrap();
+        let second = a.save(&ca, 2, 0).unwrap().news.unwrap();
         let mut now = rebase(&sent, &ca, &first);
         now = rebase(&ca, &now, &second);
-        a.heard = 2;
-        assert!(a.save(&now, 3).unwrap().news.is_none());
+        assert!(a.save(&now, 3, 2).unwrap().news.is_none());
         let c = Store::open(file.clone()).1;
         assert_eq!((c.zoom, c.show_hidden, c.show_ext, c.pins.len()), (1.5, true, ca.show_ext, 1));
         assert!(c == now);
@@ -419,8 +423,8 @@ mod tests {
         let ((mut a, mut ca, _), (mut b, mut cb, _)) = (Store::open(file.clone()), Store::open(file.clone()));
         ca.tag_names = vec!["Work".into(), String::new()];
         cb.tag_names = vec![String::new(), "Home".into()];
-        a.save(&ca, 1).unwrap();
-        b.save(&cb, 1).unwrap();
+        a.save(&ca, 1, 0).unwrap();
+        b.save(&cb, 1, 0).unwrap();
         assert_eq!(Store::open(file.clone()).1.tag_names, ["Work", "Home"]);
         end(&file);
     }
@@ -445,7 +449,7 @@ mod tests {
         let file = home("large", "{}");
         let (mut s, mut c, _) = Store::open(file.clone());
         note(&mut c, "big", &"a".repeat(MOST as usize));
-        assert!(s.save(&c, 1).is_err());
+        assert!(s.save(&c, 1, 0).is_err());
         assert_eq!(json(&file), json!({}));
         end(&file);
     }
@@ -457,9 +461,9 @@ mod tests {
         c.pins.push(Pin { path: "C:\\Temp".into(), name: String::new() });
         c.views.insert("c:\\temp".into(), View { mode: Mode::Grid, ..Default::default() });
         c.accent = "#ff0000".into();
-        let done = s.save(&c, 1).unwrap();
+        let done = s.save(&c, 1, 0).unwrap();
         assert!(done.wrote && done.news.is_none());
-        assert!(!s.save(&c, 2).unwrap().wrote, "nothing changed");
+        assert!(!s.save(&c, 2, 0).unwrap().wrote, "nothing changed");
         assert_eq!(Store::open(file.clone()).1, c);
         // Nothing else is left behind.
         assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
@@ -475,14 +479,14 @@ mod tests {
         note(&mut cb, "b", "from the second");
         cb.zoom = 1.5;
         cb.tabs = vec![vec!["C:\\".into()]];
-        assert!(a.save(&ca, 1).unwrap().news.is_none());
-        cb = b.save(&cb, 1).unwrap().news.expect("the first one changed something");
+        assert!(a.save(&ca, 1, 0).unwrap().news.is_none());
+        cb = b.save(&cb, 1, 0).unwrap().news.expect("the first one changed something");
         assert_eq!(cb.notes.keys().collect::<Vec<_>>(), ["a", "b", "old"]);
         // The first one hears about it while something new isn't written yet.
         ca.accent = "#ff0000".into();
-        ca = a.again(&ca).unwrap();
+        ca = a.again(&ca, 2, 1).unwrap();
         assert_eq!((ca.notes.len(), ca.zoom, &*ca.accent, ca.tabs.len()), (3, 1.5, "#ff0000", 0));
-        assert!(a.save(&ca, 2).unwrap().news.is_none());
+        assert!(a.save(&ca, 3, 2).unwrap().news.is_none());
         let all = Store::open(file.clone()).1;
         assert_eq!((all.notes.len(), all.zoom, &*all.accent), (3, 1.5, "#ff0000"));
         end(&file);
@@ -507,7 +511,7 @@ mod tests {
         assert_eq!((c.notes.len(), c.zoom, c.pins.len()), (1, 1.0, 1), "the rest is in use");
         note(&mut c, "third", "new");
         c.show_hidden = true;
-        assert!(s.save(&c, 1).unwrap().news.is_none());
+        assert!(s.save(&c, 1, 0).unwrap().news.is_none());
         let v = json(&file);
         assert_eq!((&v["version"], &v["later"], &v["zoom"], &v["show_hidden"]), (&json!(9), &json!({"a": [1]}), &json!("big"), &json!(true)));
         assert_eq!(v["notes"], json!({"first": "keep", "second": 1, "third": "new"}));
@@ -530,7 +534,7 @@ mod tests {
         // The next save makes a whole file again.
         let (mut s, mut c, _) = Store::open(file.clone());
         note(&mut c, "a", "b");
-        s.save(&c, 1).unwrap();
+        s.save(&c, 1, 0).unwrap();
         assert_eq!(Store::open(file.clone()).1, c);
         std::fs::write(&file, "\u{feff}{\"zoom\": 1.5}").unwrap();
         let (_, c, problem) = Store::open(file.clone());
@@ -548,7 +552,7 @@ mod tests {
         assert_eq!(c.notes["a"], "b");
         // A damaged file never takes the place of the copy, and a new one only after a while.
         back_up(&file);
-        s.save(&Config { zoom: 1.5, ..c }, 1).unwrap();
+        s.save(&Config { zoom: 1.5, ..c }, 1, 0).unwrap();
         back_up(&file);
         assert_eq!(json(&spare(&file)), json!({"notes": {"a": "b"}}));
         let day = std::time::SystemTime::now() - Duration::from_secs(30 * 3600);
@@ -565,9 +569,9 @@ mod tests {
         let (mut s, mut c, problem) = Store::open(file.clone());
         assert!(problem.is_some() && c.notes.is_empty());
         note(&mut c, "c", "d");
-        assert!(s.save(&c, 1).is_err());
+        assert!(s.save(&c, 1, 0).is_err());
         drop(hold);
-        let c = s.save(&c, 2).unwrap().news.unwrap();
+        let c = s.save(&c, 2, 0).unwrap().news.unwrap();
         assert_eq!((c.notes.len(), c.zoom), (2, 1.25), "what was there is back");
         end(&file);
     }
@@ -576,8 +580,8 @@ mod tests {
     fn late_save_changes_nothing() {
         let file = home("late", "");
         let (mut s, c, _) = Store::open(file.clone());
-        s.save(&Config { zoom: 1.5, ..c.clone() }, 2).unwrap();
-        assert!(!s.save(&c, 1).unwrap().wrote);
+        s.save(&Config { zoom: 1.5, ..c.clone() }, 2, 0).unwrap();
+        assert!(!s.save(&c, 1, 0).unwrap().wrote);
         assert_eq!(Store::open(file.clone()).1.zoom, 1.5);
         end(&file);
     }
@@ -587,9 +591,9 @@ mod tests {
         let file = home("older", r#"{"home": ["pins", "drives"]}"#);
         let (mut s, c, _) = Store::open(file.clone());
         assert_eq!(c.home, ["pins", "todo", "drives"]);
-        s.save(&c, 1).unwrap();
+        s.save(&c, 1, 0).unwrap();
         // Hidden on purpose.
-        s.save(&Config { home: vec!["pins".into()], ..c }, 2).unwrap();
+        s.save(&Config { home: vec!["pins".into()], ..c }, 2, 0).unwrap();
         assert_eq!(Store::open(file.clone()).1.home, ["pins"]);
         end(&file);
     }

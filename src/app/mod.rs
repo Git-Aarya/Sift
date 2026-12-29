@@ -674,10 +674,7 @@ impl App {
         let Some(n) = self.next_save() else { return };
         let (store, cfg, heard) = (self.store.clone(), self.cfg.clone(), self.heard);
         self.work.run(move || {
-            let mut s = lock(&store);
-            s.heard = heard;
-            let done = s.save(&cfg, n);
-            drop(s);
+            let done = lock(&store).save(&cfg, n, heard);
             (done, cfg)
         }, move |app, (done, sent)| app.saved(n, done, Some(sent)));
     }
@@ -685,31 +682,23 @@ impl App {
     /// The same when there is no later, because the window is about to go.
     pub fn save_now(&mut self) {
         if let Some(n) = self.next_save() {
-            let mut s = lock(&self.store);
-            s.heard = self.heard;
-            let done = s.save(&self.cfg, n);
-            drop(s);
+            let done = lock(&self.store).save(&self.cfg, n, self.heard);
             self.saved(n, done, None);
         }
     }
 
     /// Settings were written, or not. More may have been changed since they were `sent`.
     fn saved(&mut self, n: u64, done: std::io::Result<Saved>, sent: Option<Config>) {
-        self.heard = self.heard.max(n);
         match done {
             Ok(s) => {
                 self.save_failed = false;
                 if s.wrote {
                     self.acts.push(Act::Saved);
                 }
-                if let Some(new) = s.news {
-                    self.take_settings(match sent {
-                        Some(sent) if sent != self.cfg => store::rebase(&sent, &self.cfg, &new),
-                        _ => new,
-                    });
-                }
+                self.hear(n, s.news, sent);
             }
             Err(e) => {
+                self.heard = self.heard.max(n);
                 // It may work again in a moment. Until then, saying it once is enough.
                 self.save_at = self.save_at.or(Some(self.ui.now + 10.0));
                 if !std::mem::replace(&mut self.save_failed, true) {
@@ -717,6 +706,28 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Settings came back that other windows changed. More may have been changed here since they were
+    /// `sent`.
+    fn hear(&mut self, n: u64, news: Option<crate::config::Config>, sent: Option<Config>) {
+        self.heard = self.heard.max(n);
+        if let Some(new) = news {
+            self.take_settings(match sent {
+                Some(sent) if sent != self.cfg => store::rebase(&sent, &self.cfg, &new),
+                _ => new,
+            });
+        }
+    }
+
+    /// Another window changed the settings.
+    pub fn read_settings(&mut self) {
+        if self.gone {
+            return;
+        }
+        self.saves += 1;
+        let (store, cfg, heard, n) = (self.store.clone(), self.cfg.clone(), self.heard, self.saves);
+        self.work.run(move || (lock(&store).again(&cfg, n, heard), cfg), move |app, (news, sent)| app.hear(n, news, Some(sent)));
     }
 
     /// Says where the settings come from, and what their owner should know about that.
@@ -922,7 +933,8 @@ impl App {
     pub fn drop_grab(&mut self) {
         self.grab = Grab::None;
         self.ui.down = Wid::None;
-        if self.carried.take().is_some() {
+        // Windows takes the mouse while things are carried to another program, which isn't the end.
+        if !self.giving && self.carried.take().is_some() {
             self.over = None;
         }
     }

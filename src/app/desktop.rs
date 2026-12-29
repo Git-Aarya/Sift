@@ -281,14 +281,6 @@ impl App {
         });
     }
 
-    /// Another window changed the settings.
-    pub fn read_settings(&mut self) {
-        let new = if self.gone { None } else { super::lock(&self.store).again(&self.cfg) };
-        if let Some(new) = new {
-            self.take_settings(new);
-        }
-    }
-
     /// Puts settings to use that were changed somewhere else.
     pub(super) fn take_settings(&mut self, new: Config) {
         // Where people went and what they opened changes all the time and redraws nothing.
@@ -329,21 +321,38 @@ mod tests {
         b.0.cfg.notes.insert("k".into(), "v".into());
         b.0.cfg.show_hidden = true;
         let sent = b.0.cfg.clone();
-        let done = lock(&b.0.store).save(&sent, 1);
+        let done = lock(&b.0.store).save(&sent, 1, 0);
         // Something else is changed while that is on its way to the disk.
         b.0.cfg.zoom = 1.25;
         b.0.saved(1, done, Some(sent));
         assert!(b.0.acts.contains(&Act::Saved) && b.0.cfg.zoom == 1.25);
         a.0.cfg.accent = "#ff0000".into();
         a.0.read_settings();
+        a.settle();
         assert_eq!((a.0.cfg.notes.len(), a.0.cfg.show_hidden, a.0.cfg.zoom, &*a.0.cfg.accent), (1, true, 1.0, "#ff0000"));
-        let done = lock(&a.0.store).save(&a.0.cfg, 1);
-        a.0.saved(1, done, None);
+        let done = lock(&a.0.store).save(&a.0.cfg, 2, 1);
+        a.0.saved(2, done, None);
         let sent = b.0.cfg.clone();
-        let done = lock(&b.0.store).save(&sent, 2);
+        let done = lock(&b.0.store).save(&sent, 2, 1);
         b.0.cfg.notes.insert("later".into(), "w".into());
         b.0.saved(2, done, Some(sent));
         assert_eq!((b.0.cfg.notes.len(), b.0.cfg.zoom, &*b.0.cfg.accent), (2, 1.25, "#ff0000"));
+        // What came back with a save counts as heard, also when somebody else is next.
+        a.0.cfg.zoom = 1.5;
+        let done = lock(&a.0.store).save(&a.0.cfg, 3, 2);
+        a.0.saved(3, done, None);
+        b.0.cfg.show_system = true;
+        let sent = b.0.cfg.clone();
+        let done = lock(&b.0.store).save(&sent, 3, 2);
+        b.0.saved(3, done, Some(sent));
+        assert_eq!(b.0.cfg.zoom, 1.5);
+        a.0.cfg.zoom = 2.0;
+        let done = lock(&a.0.store).save(&a.0.cfg, 4, 3);
+        a.0.saved(4, done, None);
+        b.0.saves = 3;
+        b.0.read_settings();
+        b.settle();
+        assert_eq!((b.0.cfg.zoom, a.0.cfg.show_system), (2.0, true));
         // What can't be written is said once and tried again.
         for _ in 0..2 {
             b.0.saved(3, Err(std::io::Error::from_raw_os_error(5)), None);
