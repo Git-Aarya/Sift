@@ -525,6 +525,10 @@ impl App {
     pub fn pane_by_id(&mut self, id: u32) -> Option<&mut Pane> {
         self.tabs.iter_mut().flat_map(Tab::lists_mut).find(|p| p.id == id)
     }
+    /// Where the tab is now that has a pane.
+    pub fn tab_of(&self, pane: u32) -> Option<usize> {
+        self.tabs.iter().position(|t| t.panes.iter().any(|p| p.id == pane))
+    }
     /// The same together with the settings.
     fn pane_and_cfg(&mut self, id: u32) -> Option<(&mut Pane, &Config)> {
         let cfg = &self.cfg;

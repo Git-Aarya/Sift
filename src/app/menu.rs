@@ -814,7 +814,9 @@ impl App {
     }
 
     pub fn tab_items(&self, i: usize) -> Vec<Item> {
-        let act = |f: fn(&mut App, usize)| move |app: &mut App| f(app, i);
+        // Another program can open a folder in a tab while the menu is there. Then the others move.
+        let id = self.tabs[i].pane().id;
+        let act = |f: fn(&mut App, usize)| move |app: &mut App| if let Some(i) = app.tab_of(id) { f(app, i) };
         let mut out = vec![
             self.item(Cmd::NewTab),
             Item { run: Some(Rc::new(act(|app, i| app.duplicate_tab(i)))), ..self.item(Cmd::DuplicateTab) },
@@ -833,7 +835,11 @@ impl App {
         let Some(from) = self.ui.rect_of(button).or_else(|| self.ui.rect_of(Wid::Tab(self.tab as u16))) else { return };
         let names = self.names();
         let title = |t: &super::Tab| t.panes.iter().map(|p| names.title(&p.place)).collect::<Vec<_>>().join("  |  ");
-        let items = self.tabs.iter().enumerate().map(|(i, t)| Item::new(title(t), names.glyph(&t.pane().place), move |app| app.show_tab(i)).on(i == self.tab)).collect();
+        let show = |t: &super::Tab| {
+            let id = t.pane().id;
+            move |app: &mut App| if let Some(i) = app.tab_of(id) { app.show_tab(i) }
+        };
+        let items = self.tabs.iter().enumerate().map(|(i, t)| Item::new(title(t), names.glyph(&t.pane().place), show(t)).on(i == self.tab)).collect();
         self.open_menu(items, from, button);
     }
 
@@ -974,6 +980,26 @@ impl App {
 mod tests {
     use super::super::stage::Stage;
     use super::*;
+
+    #[test]
+    fn the_menu_of_a_tab_stays_with_it() {
+        let mut s = Stage::new("tab-menu", &["a/x", "b/x", "c/x"]);
+        let dir = s.1.clone();
+        let place = |n: &str| super::super::place::Place::Folder(dir.join(n));
+        ["a", "b"].into_iter().for_each(|n| s.0.add_tab(vec![place(n)], true));
+        s.0.open_menu(s.0.tab_items(2), Rect::default(), Wid::None);
+        // Another program opens a folder in front of it.
+        s.0.show_tab(0);
+        s.0.add_tab(vec![place("c")], true);
+        let i = s.0.menu.as_ref().unwrap().levels[0].items.iter().position(|i| i.label == Cmd::CloseTab.title()).unwrap();
+        let run = s.0.menu.as_ref().unwrap().levels[0].items[i].run.clone().unwrap();
+        run(&mut s.0);
+        let left: Vec<_> = s.0.tabs.iter().map(|t| t.pane().place.clone()).collect();
+        assert_eq!(left, [super::super::place::Place::Folder(dir.clone()), place("c"), place("a")]);
+        // And it doesn't do anything when the tab is gone.
+        run(&mut s.0);
+        assert_eq!(s.0.tabs.len(), 3);
+    }
 
     #[test]
     fn new_menu_keeps_other_file_selected() {
