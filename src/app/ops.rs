@@ -1053,6 +1053,10 @@ mod tests {
         s.0.undo();
         s.settle();
         assert_eq!(s.on_disk(), ["mail.txt = mail.txt"]);
+        // This also keeps the Recycle Bin of whoever runs the tests clean.
+        s.0.redo();
+        s.settle();
+        assert_eq!(s.on_disk().len(), 4);
     }
 
     #[test]
