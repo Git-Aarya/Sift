@@ -321,7 +321,7 @@ impl Stage {
 }
 impl Drop for Stage {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        longpath::clear(&self.0);
     }
 }
 fn unique(p: &Path, folder: bool) -> PathBuf {
