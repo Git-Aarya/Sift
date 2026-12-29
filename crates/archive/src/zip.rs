@@ -667,7 +667,7 @@ pub fn change(from: &Path, dest: &Path, fate: &dyn Fn(&str) -> Option<String>, c
     let mut file = File::open(from)?;
     let d = directory(&mut file)?;
     if d.shift != 0 {
-        return Err(Error::Unreadable("There is a program in front of this ZIP file. It can't be changed.".into()));
+        return Err(Error::Unreadable("There is a program in front of this ZIP file. It can\u{2019}t be changed.".into()));
     }
     let mut records = read(&mut file, ctl)?;
     let names: Vec<Option<String>> = records.iter().map(|r| fate(&r.entry.path)).collect();

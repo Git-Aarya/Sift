@@ -29,9 +29,9 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Password { wrong: true } => f.write_str("That password didn't work."),
+            Error::Password { wrong: true } => f.write_str("That password didn\u{2019}t work."),
             Error::Password { wrong: false } => f.write_str("This archive needs a password."),
-            Error::DiskFull => f.write_str("There isn't enough free space."),
+            Error::DiskFull => f.write_str("There isn\u{2019}t enough free space."),
             Error::Cancelled => f.write_str("Cancelled."),
             Error::Unreadable(m) | Error::Unsafe(m) | Error::Io(m) => f.write_str(m),
         }
@@ -222,8 +222,8 @@ fn reading(p: &Path, e: io::Error) -> Error {
     let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
     Error::Io(match e.raw_os_error() {
         Some(32 | 33) => format!("Another program is using \u{201c}{name}\u{201d}."),
-        Some(5) => format!("You don't have permission to read \u{201c}{name}\u{201d}."),
-        _ => format!("\u{201c}{name}\u{201d} couldn't be read: {e}"),
+        Some(5) => format!("You don\u{2019}t have permission to read \u{201c}{name}\u{201d}."),
+        _ => format!("\u{201c}{name}\u{201d} couldn\u{2019}t be read: {e}"),
     })
 }
 fn changed(p: &Path) -> Error {
@@ -534,7 +534,7 @@ fn gather(archive: &Path, only: &[String], near: &Path, conflict: Conflict, pass
         let rare = |(n, _): &&(usize, String)| !records[*n].supported();
         if let Some((n, _)) = plan.files.iter().find(rare) {
             if cat.entries[*n].encrypted {
-                return Err(Error::Unreadable("This ZIP file has a kind of password that can't be used here.".into()));
+                return Err(Error::Unreadable("This ZIP file has a kind of password that can\u{2019}t be used here.".into()));
             }
             cat = foreign(archive, ctl)?;
             plan = Plan::new(&cat.entries, only, conflict)?
@@ -715,7 +715,7 @@ fn sources(paths: &[PathBuf], folder: &str, ctl: &Control) -> Result<(Vec<Source
         if folder.is_empty() { name } else { format!("{folder}/{name}") }
     };
     for path in paths.iter().rev() {
-        let name = path.file_name().ok_or_else(|| Error::Io("A whole drive can't go into an archive. Choose the folders on it.".into()))?;
+        let name = path.file_name().ok_or_else(|| Error::Io("A whole drive can\u{2019}t go into an archive. Choose the folders on it.".into()))?;
         pending.push((path.clone(), named(name, folder)))
     }
     while let Some((path, name)) = pending.pop() {
@@ -897,7 +897,7 @@ fn replaced(archive: &Path, ctl: &Control, make: impl FnOnce(&Path) -> Result<()
     done.map_err(|e| {
         match e.raw_os_error() {
             Some(32 | 33) => Error::Io(format!("Another program is using \u{201c}{name}\u{201d}.")),
-            Some(5) => Error::Io(format!("You don't have permission to change \u{201c}{name}\u{201d}.")),
+            Some(5) => Error::Io(format!("You don\u{2019}t have permission to change \u{201c}{name}\u{201d}.")),
             _ => e.into(),
         }
     })

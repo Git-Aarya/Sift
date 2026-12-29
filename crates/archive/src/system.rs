@@ -178,7 +178,7 @@ impl Reader {
         let said = if said.is_null() { String::new() } else { unsafe { CStr::from_ptr(said) }.to_string_lossy().to_lowercase() };
         let has = |words: &[&str]| words.iter().any(|w| said.contains(w));
         if has(&["encrypt", "crypto", "passphrase", "password"]) {
-            return Error::Unreadable("Archives of this kind can't be opened here when they have a password. Only ZIP files can.".into());
+            return Error::Unreadable("Archives of this kind can\u{2019}t be opened here when they have a password. Only ZIP files can.".into());
         }
         if has(&["multivolume", "multi-volume", "multi volume"]) {
             return Error::Unreadable("This archive is in several parts. Only archives in one piece can be opened.".into());
@@ -589,7 +589,7 @@ impl<'a> Writer<'a> {
         if answer == OK || answer == WARNING {
             return Ok(());
         }
-        Err(self.out.1.take().unwrap_or_else(|| Error::Io("The archive couldn't be written.".into())))
+        Err(self.out.1.take().unwrap_or_else(|| Error::Io("The archive couldn\u{2019}t be written.".into())))
     }
     fn head(&mut self, e: &Entry) -> Result<()> {
         let lib = self.lib;

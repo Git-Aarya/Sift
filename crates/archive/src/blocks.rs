@@ -215,7 +215,7 @@ pub struct Xz {
 impl Xz {
     pub fn new(data: &[u8], preset: u32) -> Result<Xz> {
         let bytes = system::xz(data, preset)?;
-        let wrong = || Error::Io("The archive couldn't be written.".into());
+        let wrong = || Error::Io("The archive couldn\u{2019}t be written.".into());
         let ends = bytes.len() >= 32 && bytes.starts_with(b"\xfd7zXZ\0\0") && bytes.ends_with(b"YZ");
         let check = ends.then(|| bytes[7]).filter(|c| *c < 16).ok_or_else(wrong)?;
         let sum = [0, 4, 4, 4, 8, 8, 8, 16, 16, 16, 32, 32, 32, 64, 64, 64][check as usize];
