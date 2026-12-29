@@ -448,9 +448,9 @@ impl Config {
     /// out and for portable use. Tests always have one of their own, so none of them can touch
     /// anybody's settings, whatever it does.
     pub fn home() -> Option<PathBuf> {
-        if cfg!(test) {
-            return Some(std::env::temp_dir().join(format!("sift-tests-{}", std::process::id())));
-        }
+        #[cfg(test)]
+        return Some(tests::home());
+        #[cfg(not(test))]
         std::env::var_os("SIFT_HOME").map(PathBuf::from)
     }
     /// `%APPDATA%\Sift`, unless there is a home of its own.
@@ -590,6 +590,19 @@ fn count(all: &mut BTreeMap<String, u32>, key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where the settings are in tests. Nothing runs after the last one, so the folder stays until
+    /// the tests run again.
+    pub fn home() -> PathBuf {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        let all = std::env::temp_dir();
+        ONCE.call_once(|| {
+            let old = |e: &std::fs::DirEntry| e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 3600));
+            let own = |e: &std::fs::DirEntry| e.file_name().to_string_lossy().strip_prefix("sift-tests-").is_some_and(|n| n.parse::<u32>().is_ok());
+            std::fs::read_dir(&all).into_iter().flatten().flatten().filter(|e| own(e) && old(e)).for_each(|e| drop(std::fs::remove_dir_all(e.path())));
+        });
+        all.join(format!("sift-tests-{}", std::process::id()))
+    }
 
     #[test]
     fn full_counter() {
