@@ -86,6 +86,8 @@ pub struct Ui {
     pub stops: Vec<(Wid, Rect)>,
     /// Set once Tab is used, so mouse users never see focus rings.
     pub show_focus: bool,
+    /// Whether the last thing somebody did was to press a key.
+    pub by_key: bool,
     anims: FxMap<u64, Anim>,
     frame: u32,
     /// Seconds since the last frame.
@@ -132,6 +134,7 @@ impl Ui {
             focus_rect: None,
             stops: Vec::new(),
             show_focus: false,
+            by_key: false,
             anims: FxMap::default(),
             frame: 0,
             dt: 0.0,

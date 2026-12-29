@@ -1100,6 +1100,8 @@ impl App {
             What::Setting(n, find) => {
                 self.open_settings(n);
                 self.form.set("find", &find);
+                // Straight to where it can be changed.
+                self.form.land = !find.is_empty();
             }
             What::Program(p) => {
                 if let Some(name) = self.programs.list.iter().find(|q| q.1 == p).map(|q| q.0.clone()) {
@@ -1621,8 +1623,13 @@ mod tests {
         s.keys("Enter");
         s.frame();
         assert_eq!((s.0.here().place.clone(), s.0.form.text("find")), (Place::Settings(1), "Dark or light mode".into()));
+        // The keyboard is on it.
+        s.frame();
+        assert!(matches!(s.0.ui.focus, Wid::Act(_)) && s.0.ui.show_focus, "{:?}", s.0.ui.focus);
         // Every page is among them, and most rows have a name of their own.
+        s.0.cfg.index_skip.push("C:\\Not a setting".into());
         let all = s.0.list_settings();
+        assert!(all.iter().all(|s| !s.title.contains("Not a setting")));
         assert!(super::super::settings::PAGES.iter().all(|p| all.iter().any(|s| s.title == p.1 && s.find.is_empty())));
         assert!(all.len() > 60 && all.iter().all(|s| !s.title.is_empty()), "{}", all.len());
         // Listing them leaves the page that is open alone.

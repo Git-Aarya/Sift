@@ -106,6 +106,17 @@ pub struct Menu {
     rest: Option<(usize, usize, Option<f64>)>,
 }
 
+impl Menu {
+    /// More came to light that belongs in a button's menu.
+    pub fn renew(&mut self, owner: Wid, items: Vec<Item>) {
+        if let [level] = &mut self.levels[..] {
+            if self.owner == owner {
+                level.items = items;
+            }
+        }
+    }
+}
+
 const PAD: f32 = 5.0;
 /// From one colour to the next.
 const DOT: f32 = 26.0;
@@ -255,6 +266,7 @@ impl App {
                 }
                 return;
             }
+            c if k.ctrl || k.alt || !matches!(c, 0x30..=0x39 | 0x41..=0x5a) => return,
             c => {
                 // A letter jumps to the next item starting with it, and picks it if it's the only one.
                 let ch = char::from_u32(c as u32).unwrap_or(' ').to_ascii_lowercase();
@@ -1017,6 +1029,29 @@ mod tests {
             assert_eq!(s.0.actions().contains(&Cmd::Extract), archive);
             if image { assert_eq!(menu[0].label, "Mount"); }
         }
+    }
+
+    #[test]
+    fn only_letters_and_digits_jump() {
+        let mut s = Stage::new("menu-letters", &["a"]);
+        let items = || ["First", "Third", "Times", "0 of them"].into_iter().map(|n| Item::plain(n, |_| {})).collect::<Vec<_>>();
+        s.0.open_menu(items(), Rect::new(300.0, 200.0, 0.0, 0.0), Wid::Do(Cmd::NewMenu));
+        let hot = |s: &Stage| s.0.menu.as_ref().and_then(|m| m.levels[0].picked);
+        let before = hot(&s);
+        // Windows numbers F5 like a small t, and the 6 of the number pad like a small f.
+        for k in [Key::new(0x74), Key::new(0x66), Key::parse("Ctrl+T").unwrap(), Key::parse("Alt+F").unwrap()] {
+            s.0.key(k);
+            assert_eq!(hot(&s), before, "{}", k.text());
+        }
+        s.0.key(Key::parse("T").unwrap());
+        assert_eq!(hot(&s), Some(1));
+        s.0.key(Key::parse("T").unwrap());
+        assert_eq!(hot(&s), Some(2));
+        // More that comes while it is open leaves it open, and somebody else's menu alone.
+        s.0.menu.as_mut().unwrap().renew(Wid::Do(Cmd::NewMenu), items().into_iter().chain([Item::plain("Last", |_| {})]).collect());
+        assert_eq!((s.0.menu.as_ref().unwrap().levels[0].items.len(), hot(&s)), (5, Some(2)));
+        s.0.menu.as_mut().unwrap().renew(Wid::Do(Cmd::SortMenu), Vec::new());
+        assert_eq!(s.0.menu.as_ref().unwrap().levels[0].items.len(), 5);
     }
 
     #[test]

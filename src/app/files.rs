@@ -600,7 +600,10 @@ impl App {
                 let glow = ui.glow(id);
                 let strong = ui.f.strong;
                 let w = ui.c.text(&p.groups[g].title, Rect::new(b.x + 16.0, b.y + 2.0, b.w - 80.0, b.h - 6.0), strong, Align::Left, c1.mix(ui.t.text, glow));
-                ui.small(&fmt::count((end - p.groups[g].start) as u64), Rect::new(b.x + 26.0 + w, b.y + 2.0, 60.0, b.h - 6.0), c2);
+                // Copies of a file are counted in the heading itself.
+                if !matches!(p.place, Place::Twins(..)) {
+                    ui.small(&fmt::count((end - p.groups[g].start) as u64), Rect::new(b.x + 26.0 + w, b.y + 2.0, 60.0, b.h - 6.0), c2);
+                }
                 if stuck {
                     let c = ui.t.border;
                     ui.c.line_h(b.x, b.bottom() - 4.0, r.w, c);

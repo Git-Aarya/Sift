@@ -64,6 +64,8 @@ struct Order {
 pub struct Form {
     /// Number of the first control. A page and a dialog above it must not share numbers.
     pub base: u16,
+    /// Whether the first control of what was looked for gets the keyboard, once it is there.
+    pub land: bool,
     /// What each control does, numbered as they were drawn.
     acts: Vec<Do>,
     slides: Vec<Slide>,
@@ -431,6 +433,13 @@ impl App {
         let style = self.ui.f.body;
         let widths: Vec<f32> = options.iter().map(|o| self.ui.c.measure(o, style) + 24.0).collect();
         let w = widths.iter().sum::<f32>() + 6.0;
+        // Where both don't fit next to each other, the options go below.
+        if !label.is_empty() && self.f_width() - w - 12.0 < self.ui.c.measure(label, style).min(self.f_width()) {
+            let mut r = self.f_row(ROW + 38.0);
+            let b = r.cut_bottom(38.0);
+            self.f_label(label, note, r);
+            return self.segments(Rect::new(b.x, b.y, w.min(b.w), 32.0), label, options, &widths, at, f);
+        }
         let mut r = self.f_row_beside(note, w + 12.0);
         let b = if label.is_empty() { Rect::new(r.x, r.cy() - 16.0, w, 32.0) } else { r.cut_right(w).center(w, 32.0) };
         r.cut_right(12.0);

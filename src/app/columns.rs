@@ -33,6 +33,8 @@ pub struct Across {
     key: u64,
     due: Option<f64>,
     held: f64,
+    /// How far to the right it goes at least, so that it can begin with a whole column.
+    room: f32,
     /// The folder that is selected, since when, and whether it was the first after a rest.
     next: u64,
     since: f64,
@@ -155,6 +157,12 @@ impl App {
                 (a.key, a.due) = (key, None);
                 (a.scroll.content, a.scroll.view) = (content, r.w);
                 a.scroll.reveal(at as f32 * w, (w * 2.0).min(r.w), 0.0);
+                // A whole column is better at the left than the end of one.
+                let whole = (a.scroll.to / w - 0.01).ceil() * w;
+                if whole > a.scroll.to && whole <= at as f32 * w {
+                    a.scroll.to = whole;
+                }
+                a.room = a.scroll.to + r.w;
                 if first {
                     a.scroll.at = a.scroll.to;
                 }
@@ -163,7 +171,7 @@ impl App {
             }
         }
         // While it waits, there may be more to its right than there is room for.
-        let content = if a.due.is_some() { content.max(a.scroll.to + r.w) } else { content };
+        let content = if a.due.is_some() { content.max(a.scroll.to + r.w) } else { content.max(a.room) };
         a.scroll.step(ui, content, r.w);
         let left = a.scroll.at;
 

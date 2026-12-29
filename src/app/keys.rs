@@ -66,6 +66,12 @@ pub fn assign(custom: &mut BTreeMap<String, String>, c: Cmd, keys: &[Key]) {
     }
 }
 
+/// Gives a command its usual shortcuts back, also when another one has them by now.
+fn reset(custom: &mut BTreeMap<String, String>, c: Cmd) {
+    let keys: Vec<Key> = c.keys().split_whitespace().filter_map(Key::parse).collect();
+    assign(custom, c, &keys);
+}
+
 impl App {
     /// Puts changed shortcuts to use.
     fn keys_changed(&mut self) {
@@ -162,7 +168,7 @@ impl App {
             })
             .off(written(&self.cfg.keys, c).is_empty()),
             Item::new("Back to the way it was", glyph::UNDO, move |app| {
-                app.cfg.keys.remove(c.id());
+                reset(&mut app.cfg.keys, c);
                 app.keys_changed();
             })
             .line()
@@ -184,7 +190,7 @@ impl App {
             })
             .other("Use the default", move |app| {
                 app.recording = None;
-                app.cfg.keys.remove(c.id());
+                reset(&mut app.cfg.keys, c);
                 app.keys_changed();
             })
             .dismissed(|app| app.recording = None);
@@ -314,6 +320,19 @@ mod tests {
         assert!(s.0.dialogs.is_empty());
         assert_eq!(s.0.keys.find(Key::parse("Ctrl+2").unwrap()), Some(Cmd::NewTab));
         assert_ne!(s.0.keys.find(Key::parse("Ctrl+3").unwrap()), Some(Cmd::NewTab));
+    }
+
+    #[test]
+    fn the_usual_shortcuts_come_back() {
+        let k = |s: &str| Key::parse(s).unwrap();
+        let mut custom = BTreeMap::new();
+        assign(&mut custom, Cmd::Hash, &[k("Ctrl+T"), k("Ctrl+Alt+H")]);
+        assert_eq!(Keymap::new(&custom).label(Cmd::NewTab), "");
+        reset(&mut custom, Cmd::NewTab);
+        let m = Keymap::new(&custom);
+        assert_eq!((m.find(k("Ctrl+T")), m.find(k("Ctrl+Alt+H"))), (Some(Cmd::NewTab), Some(Cmd::Hash)));
+        reset(&mut custom, Cmd::Hash);
+        assert!(custom.is_empty(), "{custom:?}");
     }
 
     #[test]

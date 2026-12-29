@@ -76,7 +76,7 @@ impl App {
                 if (x - at.0).hypot(y - at.1) > SLOP {
                     self.grab = Grab::None;
                     self.ui.down = Wid::None;
-                    let p = &self.tabs[self.tab].panes[side as usize];
+                    let Some(p) = self.tabs[self.tab].panes.get(side as usize) else { return };
                     if p.on_disk() {
                         let files = p.chosen_paths();
                         if !files.is_empty() {
@@ -107,9 +107,10 @@ impl App {
                 let mut r = marquee(from, at);
                 r.x -= p.area.x;
                 p.picked.clear();
-                keep.iter().for_each(|&i| p.picked.set(i, true));
-                for pos in p.flow.touched(r) {
-                    let i = p.row(pos);
+                keep.iter().filter(|&&i| i < p.list.len()).for_each(|&i| p.picked.set(i, true));
+                // The list may have become shorter since it was drawn.
+                for pos in p.flow.touched(r).into_iter().filter(|&pos| pos < p.order.len()) {
+                    let i = p.order[pos] as usize;
                     p.picked.set(i, true);
                 }
                 self.picked_at = self.ui.now;
@@ -148,7 +149,7 @@ impl App {
                 t.share = ((x - a.x) / (b.right() - a.x).max(1.0)).clamp(0.2, 0.8);
             }
             Grab::Column { side, col, from, width } => {
-                let p = &self.tabs[self.tab].panes[side as usize];
+                let Some(p) = self.tabs[self.tab].panes.get(side as usize) else { return };
                 let cols = super::files::columns(p, &self.cfg, p.area.w - 12.0);
                 if let Some(c) = cols.get(col as usize - 1) {
                     self.cfg.widths.insert(c.id.title().into(), (width + from - x).clamp(48.0, 900.0));
@@ -167,7 +168,7 @@ impl App {
                 }
                 // Swap with a neighbour once the middle of the dragged tab passes it.
                 let to = self.strip.place_at(x - at);
-                if to != from && to < self.tabs.len() {
+                if to != from && to.max(from) < self.tabs.len() {
                     let t = self.tabs.remove(from);
                     self.tabs.insert(to, t);
                     self.tab = to;
@@ -294,7 +295,7 @@ impl App {
     pub fn mouse_down(&mut self, b: Mouse, x: f32, y: f32, clicks: u8, m: Mods) {
         self.letters = None;
         self.ui.mouse = Some((x, y));
-        self.ui.show_focus = false;
+        (self.ui.show_focus, self.ui.by_key) = (false, false);
         let mut id = self.ui.at(x, y);
         if self.menu.is_some() && !matches!(id, Wid::Menu(..) | Wid::Swatch(..) | Wid::Solid | Wid::Bar(Bar::Menu(_))) {
             // Clicking outside closes the menu, and then acts on whatever is there. Clicking the
@@ -827,6 +828,7 @@ impl App {
 
     /// Returns whether the key was used.
     pub fn key(&mut self, k: Key) -> bool {
+        self.ui.by_key = true;
         if self.letters.is_some() && self.letters_key(k) {
             return true;
         }
@@ -893,8 +895,10 @@ impl App {
         if let Some(c) = self.keys.find(k) {
             // Plain keys belong to the text while something is being typed.
             if files || self.typing_in().is_none() || k.ctrl || k.alt || (0x70..=0x87).contains(&k.code) {
-                // The selected files aren't what someone in the sidebar is looking at.
-                if (side || pill) && super::palette::needs_files(c) {
+                // The selected files aren't what someone in the sidebar is looking at, or who is
+                // typing a name or an address. What a text can't do again isn't done to files.
+                let typing = matches!(self.focus, Focus::Rename | Focus::Path);
+                if (side || pill || typing) && super::palette::needs_files(c) || !files && self.typing_in().is_some() && matches!(c, Cmd::Undo | Cmd::Redo) {
                     return true;
                 }
                 self.run(c);
@@ -923,7 +927,8 @@ impl App {
             0x43 | 0x58 if ctrl => on || !marked,
             // All of them, once all of the text is marked.
             0x41 if ctrl => on || f.selected() == f.text,
-            0x5a if ctrl => on,
+            0x5a | 0x59 if ctrl => on,
+            0x5a if k.ctrl && !k.alt => on,
             // A text can only be pasted there, and files only in the folder.
             0x56 if ctrl => !matches!(self.clip(), Data::Text(_)),
             // Selecting one by one.
@@ -1010,7 +1015,8 @@ impl App {
             }
             _ => return false,
         };
-        let to = if fresh && matches!(k.code, 0x25..=0x28) { 0 } else { to };
+        // It may have been drawn when there were more of them.
+        let to = if fresh && matches!(k.code, 0x25..=0x28) { 0 } else { to.min(p.len() - 1) };
         if k.shift {
             p.pick_to(to, k.ctrl);
         } else if k.ctrl {
@@ -1329,6 +1335,49 @@ mod tests {
         s.pass(2.0);
         s.keys("Backspace");
         assert_eq!(s.0.here().place, Place::Home);
+    }
+
+    #[test]
+    fn keys_for_files_leave_names_alone() {
+        let mut s = super::super::stage::Stage::new("typing-keys", &["alpha", "beta"]);
+        s.0.here_mut().pick_only(0);
+        s.keys("Ctrl+D");
+        s.until(|a| a.jobs.is_empty() && a.undo.len() == 1);
+        let all = s.on_disk().len();
+        s.keys("Ctrl+Z");
+        s.until(|a| a.jobs.is_empty() && a.redo.len() == 1);
+        s.settle();
+        assert_eq!(s.on_disk().len(), 2);
+        // The name has nothing to do again, and the files stay as they are.
+        s.0.here_mut().pick_only(0);
+        s.keys("F2");
+        assert!(matches!(s.0.focus, Focus::Rename));
+        s.keys("Ctrl+Y Ctrl+Shift+Z Ctrl+D");
+        s.settle();
+        assert_eq!((s.on_disk().len(), s.0.redo.len(), matches!(s.0.focus, Focus::Rename)), (2, 1, true));
+        s.keys("Escape Ctrl+Y");
+        s.until(|a| a.jobs.is_empty() && a.redo.is_empty());
+        assert_eq!(s.on_disk().len(), all);
+    }
+
+    #[test]
+    fn a_list_can_get_shorter_at_any_time() {
+        let mut s = super::super::stage::Stage::new("shorter", &["a", "b", "c", "d"]);
+        s.0.here_mut().pick_only(3);
+        s.frame();
+        // What is drawn is older than what is there.
+        let p = s.0.here_mut();
+        (p.order.truncate(2), p.cursor = Some(1)).0;
+        assert!(s.0.key(Key::parse("Down").unwrap()));
+        assert!(s.0.here().cursor.unwrap() < 2);
+        s.0.key(Key::parse("End").unwrap());
+        assert!(s.0.here().cursor.unwrap() < 2);
+        // Dragging goes on in a pane that was closed, and among tabs that are gone.
+        for g in [Grab::Column { side: 1, col: 1, from: 0.0, width: 9.0 }, Grab::Rows { side: 1, pos: 0, at: (0.0, 0.0), was_picked: true, right: false }, Grab::Tab { from: 7, at: 0.0, moved: true }] {
+            s.0.grab = g;
+            s.0.mouse_move(400.0, 300.0);
+        }
+        s.0.drop_grab();
     }
 
     #[test]

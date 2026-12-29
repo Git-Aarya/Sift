@@ -43,6 +43,16 @@ pub struct Dialog {
     born: f64,
 }
 
+fn sure(title: &str, text: &str, ok: &str, run: impl Fn(&mut App) + 'static) -> Dialog {
+    let text = text.to_string();
+    Dialog::new(title, glyph::WARNING, move |app| {
+        app.f_note(&text);
+        app.f_gap(4.0);
+    })
+    .ok(ok, run)
+    .danger()
+}
+
 /// Numbers of controls in dialogs start here, so they can't be mixed up with those of a page.
 const BASE: u16 = 10_000;
 
@@ -191,12 +201,11 @@ impl App {
             return;
         };
         self.focus = Focus::Form;
+        // This is how people without a mouse see what Enter does, and everybody else where there is no
+        // main button.
+        self.ui.show_focus = self.ui.by_key || d.start.is_some() && d.ok.is_empty();
         self.ui.focus = match d.start {
-            Some(n) => {
-                // Without a main button, this is how people see what Enter would do.
-                self.ui.show_focus = true;
-                Wid::Act(BASE + n)
-            }
+            Some(n) => Wid::Act(BASE + n),
             None if d.ok.is_empty() => Wid::DialogCancel,
             None => Wid::DialogOk,
         };
@@ -380,15 +389,12 @@ impl App {
 
     /// Asks before something that can't be taken back.
     pub fn confirm(&mut self, title: &str, text: &str, ok: &str, run: impl Fn(&mut App) + 'static) {
-        let text = text.to_string();
-        self.open_dialog(
-            Dialog::new(title, glyph::WARNING, move |app| {
-                app.f_note(&text);
-                app.f_gap(4.0);
-            })
-            .ok(ok, run)
-            .danger(),
-        );
+        self.open_dialog(sure(title, text, ok, run));
+    }
+    /// The same when it takes a moment to know that it has to be asked. Another question may be open
+    /// by then, and the key that answers it must not end up here.
+    pub fn confirm_next(&mut self, title: &str, text: &str, ok: &str, run: impl Fn(&mut App) + 'static) {
+        self.queue_dialog(sure(title, text, ok, run));
     }
 
     /// Says something that needs more room than a notice.

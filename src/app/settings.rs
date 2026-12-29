@@ -143,6 +143,7 @@ impl App {
             self.pick_in(Rect::new(top.x, top.y, top.w.min(240.0), top.h), title, move |_| PAGES.map(|(i, name, ch)| Item::new(name, ch, move |app| app.open_settings(i)).on(i == n)).to_vec());
             self.field_in(f, "find", "Find a setting");
         }
+        let (first, land) = (self.form.next(), std::mem::take(&mut self.form.land));
         self.scrolled(side, r, 700.0, move |app| {
             if seek.is_empty() {
                 app.form.at.y -= 6.0;
@@ -166,6 +167,9 @@ impl App {
                 app.ui.c.text(&format!("{key} looks through commands, files and everything else."), r, small, Align::Center, c3);
             }
         });
+        if land && self.form.next() > first {
+            (self.focus, self.ui.focus, self.ui.show_focus) = (super::Focus::Form, Wid::Act(first), self.ui.by_key);
+        }
     }
 
     /// The name of a page, above everything on it.
@@ -719,7 +723,9 @@ impl App {
         }
 
         self.f_head("Folders to leave out");
-        for (i, p) in self.cfg.index_skip.clone().into_iter().enumerate() {
+        // For whoever lists the settings, a folder is none.
+        let skipped = if self.form.listen.is_some() { Vec::new() } else { self.cfg.index_skip.clone() };
+        for (i, p) in skipped.into_iter().enumerate() {
             self.f_button(&p, "", "Remove", Button::Plain, move |app| {
                 app.set(|c| {
                     c.index_skip.remove(i);

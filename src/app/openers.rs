@@ -472,7 +472,7 @@ const PICTURE: f32 = 43.0;
 impl App {
     pub fn settings_openers(&mut self) {
         if self.form.seek.is_empty() {
-            self.f_note("What opens the files that you open in Sift. The grey names are the programs Windows takes, until you choose another one: for all pictures, say, or only for those from Photoshop.");
+            self.f_note("What opens the files that you open in Sift. Windows decides where the name is grey, until you choose a program yourself: for all pictures, say, or only for those from Photoshop.");
             // They take a moment, and choosing one comes next.
             self.list_programs();
         }
