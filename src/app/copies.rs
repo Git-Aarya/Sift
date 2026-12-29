@@ -3,6 +3,7 @@
 //! that happened anyway, offers a better place for the file, and never deletes it.
 
 use std::ffi::OsStr;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -29,10 +30,16 @@ fn seal_of(dir: &Path) -> PathBuf {
     dir.with_extension("ready")
 }
 
+/// A junction can lead to somebody's originals.
+fn linked(m: &std::fs::Metadata) -> bool {
+    m.file_attributes() & crate::sys::list::REPARSE != 0
+}
+
 /// Marks copies as read-only, so that nobody takes one for the real thing, and remembers when.
 pub fn seal(dir: &Path) {
     fn protect(p: &Path) {
         let Ok(m) = std::fs::symlink_metadata(p) else { return };
+        if linked(&m) { return }
         if m.is_dir() {
             return std::fs::read_dir(p).into_iter().flatten().flatten().for_each(|e| protect(&e.path()));
         }
@@ -52,13 +59,14 @@ fn is_clutter(name: &OsStr) -> bool {
 
 /// What somebody changed in a folder of copies, or saved there.
 fn worked_on(dir: &Path) -> Vec<PathBuf> {
-    use std::os::windows::fs::MetadataExt;
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| linked(&m)) { return Vec::new() }
     let Ok(since) = std::fs::metadata(seal_of(dir)).map(|m| m.last_write_time()) else { return Vec::new() };
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
             let Ok(m) = e.metadata() else { continue };
+            if linked(&m) { continue }
             if m.is_dir() {
                 stack.push(e.path());
             } else if (m.last_write_time() > since || m.creation_time() > since) && !is_clutter(&e.file_name()) {
@@ -118,6 +126,7 @@ pub fn given_dir() -> PathBuf {
 
 /// Removes one window's copies, except what somebody worked on, and what isn't as old as `young`.
 fn clear(all: &Path, kept: &Path, young: Duration) {
+    if std::fs::symlink_metadata(all).is_ok_and(|m| linked(&m)) { return }
     for e in std::fs::read_dir(all).into_iter().flatten().flatten() {
         let dir = e.path();
         if !dir.is_dir() {
@@ -145,6 +154,10 @@ fn clear(all: &Path, kept: &Path, young: Duration) {
 /// Removes something with everything in it, also what is marked as read-only.
 pub fn remove(p: &Path) {
     let Ok(m) = std::fs::symlink_metadata(p) else { return };
+    if linked(&m) {
+        let _ = if m.file_attributes() & crate::sys::list::DIRECTORY != 0 { std::fs::remove_dir(p) } else { std::fs::remove_file(p) };
+        return;
+    }
     if m.is_dir() {
         std::fs::read_dir(p).into_iter().flatten().flatten().for_each(|e| remove(&e.path()));
         let _ = std::fs::remove_dir(p);
@@ -205,6 +218,26 @@ impl App {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn copies_leave_linked_folders_alone() {
+        use std::os::windows::process::CommandExt;
+        let root = std::env::temp_dir().join(format!("copies-link-{}", std::process::id()));
+        let (all, other) = (root.join("open"), root.join("other"));
+        let dir = all.join("1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let file = other.join("mine.txt");
+        std::fs::write(&file, "mine").unwrap();
+        assert!(std::process::Command::new("powershell.exe").creation_flags(0x08000000)
+            .args(["-NoProfile", "-NonInteractive", "-Command", "New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET | Out-Null"])
+            .env("TEST_LINK", dir.join("link")).env("TEST_TARGET", &other).status().unwrap().success());
+        seal(&dir);
+        let changed = file.metadata().unwrap().permissions().readonly();
+        clear(&all, &root.join("kept"), Duration::ZERO);
+        assert!(!changed && file.exists() && !all.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn late_save() {
