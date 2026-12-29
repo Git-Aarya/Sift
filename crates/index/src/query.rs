@@ -88,11 +88,11 @@ impl Default for Query {
         }
     }
 }
-fn size(s: &str) -> Option<u64> {
+fn size(s: &str, round_up: bool) -> Option<u64> {
     let i = s
         .find(|c: char| !c.is_ascii_digit() && c != '.')
         .unwrap_or(s.len());
-    let v = s[..i].parse::<f64>().ok()?;
+    let number = &s[..i];
     let mul = match &s[i..] {
         "" | "b" => 1,
         "k" | "kb" | "kib" => 1024,
@@ -101,7 +101,11 @@ fn size(s: &str) -> Option<u64> {
         "t" | "tb" | "tib" => 1u64 << 40,
         _ => return None,
     };
-    Some((v * mul as f64) as u64)
+    if let Ok(n) = number.parse::<u64>() {
+        return Some(n.saturating_mul(mul));
+    }
+    let bytes = number.parse::<f64>().ok()? * mul as f64;
+    Some(if round_up { bytes.ceil() } else { bytes } as u64)
 }
 fn sizes(s: &str) -> Option<(u64, u64)> {
     Some(match s {
@@ -111,13 +115,13 @@ fn sizes(s: &str) -> Option<(u64, u64)> {
         "huge" => (1 << 30, u64::MAX),
         _ => {
             if let Some((a, b)) = s.split_once("..") {
-                (size(a)?, size(b)?)
+                (size(a, true)?, size(b, false)?)
             } else if let Some(v) = s.strip_prefix('>') {
-                size(v)?.checked_add(1).map_or((1, 0), |n| (n, u64::MAX))
+                size(v, false)?.checked_add(1).map_or((1, 0), |n| (n, u64::MAX))
             } else if let Some(v) = s.strip_prefix('<') {
-                size(v)?.checked_sub(1).map_or((1, 0), |n| (0, n))
+                size(v, true)?.checked_sub(1).map_or((1, 0), |n| (0, n))
             } else {
-                let v = size(s)?;
+                let v = size(s, false)?;
                 (v, v)
             }
         }
@@ -506,6 +510,13 @@ mod tests {
             |_| 1,
         )
     }
+    #[test]
+    fn exact_byte_limits() {
+        assert!(q("size:<1.5kb").matches(b"a", b"", 1535, 0, 0));
+        assert!(q("size:<1.1kb").matches(b"a", b"", 1126, 0, 0));
+        assert!(q("size:>9007199254740995").matches(b"a", b"", 9007199254740996, 0, 0));
+    }
+
     #[test]
     fn exclusive_limits() {
         assert!(!q("size:<0").matches(b"a", b"", 0, 0, 0));

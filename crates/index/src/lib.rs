@@ -829,11 +829,14 @@ impl Drive {
     /// updates, which make a damaged one again.
     fn is_sound(&self) -> bool {
         let (parents, first, sizes) = (self.parents(), self.array::<u32>(40), self.sizes());
-        (1..self.n).all(|i| {
+        let counts = self.counts();
+        counts[0] < self.n as u32 && (1..self.n).all(|i| {
             let parent = parents[i] as usize;
             // Siblings in several runs have no direct link. Otherwise it leads to the first one.
             let starts = i == 1 || parents[i - 1] != parents[i];
             sizes[i] <= sizes[parent]
+                && counts[i] <= counts[parent]
+                && (self.attrs()[i] & 16 != 0 || counts[i] == 1)
                 && (!starts || first[parent] == i as u32 || first[parent] == u32::MAX)
         })
     }
@@ -1636,6 +1639,7 @@ pub fn update(o: &Options, c: &AtomicBool, progress: &mut dyn FnMut(Stats)) -> i
     let _guard = Guard(mutex.0);
     let policy = Policy::new(o);
     let skip = hash(&policy.skip);
+    let mut keep = HashSet::new();
     for root in &o.drives {
         if c.load(Ordering::Relaxed) {
             return Err(cancelled());
@@ -1643,6 +1647,7 @@ pub fn update(o: &Options, c: &AtomicBool, progress: &mut dyn FnMut(Stats)) -> i
         let root = std::path::absolute(root)?;
         let (row, serial) = root_row(&root)?;
         let path = o.dir.join(filename(&root));
+        keep.insert(path.clone());
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let journal = Journal::open(&root);
         let mut old = Drive::open(&path).ok().filter(|v| {
@@ -1708,7 +1713,55 @@ pub fn update(o: &Options, c: &AtomicBool, progress: &mut dyn FnMut(Stats)) -> i
         let _ = fs::remove_file(path.with_extension("add"));
         progress(stats)
     }
+    // What nobody wants to search any more. A drive that is only away may come back.
+    for path in files(&o.dir).into_iter().filter(|p| !keep.contains(p)) {
+        let Ok(old) = Drive::open(&path) else { continue };
+        let age = timestamp() - old.meta(24) as i64;
+        if !is_there(&old.path(0)) && age < AWAY {
+            continue;
+        }
+        let added = old.delta.stamp.is_some();
+        drop(old);
+        if fs::remove_file(&path).is_ok() && added {
+            let _ = fs::remove_file(path.with_extension("add"));
+        }
+    }
     Ok(stats)
+}
+
+/// How long the files of a drive that is away are kept, in the unit of `timestamp`.
+const AWAY: i64 = 60 * 86400;
+
+/// Whether the drive that something is on is connected. This doesn't wake it up.
+fn is_there(p: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    match p.components().next() {
+        Some(Component::Prefix(x)) => match x.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                let all = unsafe { GetLogicalDrives() };
+                all >> (d.to_ascii_uppercase() - b'A') & 1 != 0
+            }
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// One for each drive.
+fn files(dir: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<_> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|v| v.path())
+        .filter(|p| {
+            p.extension().is_some_and(|v| v == "idx")
+                && p.file_name()
+                    .is_some_and(|s| s.to_string_lossy().starts_with("drive-"))
+        })
+        .collect();
+    all.sort();
+    all
 }
 
 #[derive(Default)]
@@ -1716,23 +1769,13 @@ pub struct Index {
     drives: Vec<Drive>,
 }
 impl Index {
+    /// Everything on the drives that are connected.
     pub fn open(dir: &Path) -> Self {
-        let mut paths: Vec<_> = fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|v| v.path())
-            .filter(|p| {
-                p.extension().is_some_and(|v| v == "idx")
-                    && p.file_name()
-                        .is_some_and(|s| s.to_string_lossy().starts_with("drive-"))
-            })
-            .collect();
-        paths.sort();
         Self {
-            drives: paths
+            drives: files(dir)
                 .iter()
                 .filter_map(|p| Drive::open(p).ok())
+                .filter(|d| is_there(&d.path(0)))
                 .take(256)
                 .collect(),
         }
@@ -2196,6 +2239,71 @@ fn scan(bytes: &[u8], needle: &[u8], cancel: &AtomicBool, mut hit: impl FnMut(us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deselected_drive_disappears() {
+        let t = Temp::new();
+        let mut o = Options { dir: t.0.join("cache"), drives: vec![t.0.join("a"), t.0.join("b")], skip: vec![] };
+        for root in &o.drives {
+            fs::create_dir(root).unwrap();
+            fs::write(root.join("note"), []).unwrap();
+        }
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        let old = Index::open(&o.dir);
+        let other = o.dir.join(filename(&o.drives.pop().unwrap())).with_extension("add");
+        fs::write(&other, b"unrelated").unwrap();
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        assert_eq!(Index::open(&o.dir).search(&q("note"), 5, &RUN).total, 1);
+        assert_eq!(fs::read(other).unwrap(), b"unrelated");
+        assert_eq!(old.len(), 2);
+    }
+
+    #[test]
+    fn a_drive_that_is_away() {
+        let t = Temp::new();
+        let mut o = Options { dir: t.0.join("cache"), drives: vec![t.0.join("a"), t.0.join("b")], skip: vec![] };
+        for root in &o.drives {
+            fs::create_dir(root).unwrap();
+            fs::write(root.join("note"), []).unwrap();
+        }
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        // The second one is on a drive that isn't there now.
+        let all = unsafe { GetLogicalDrives() };
+        let free = (b'A'..=b'Z').rev().find(|l| all >> (l - b'A') & 1 == 0).unwrap();
+        let old = o.drives.pop().unwrap().into_os_string().into_string().unwrap();
+        let new = format!("{}{}", free as char, &old[1..]);
+        let mut data = fs::read(o.dir.join(filename(Path::new(&old)))).unwrap();
+        let at = data.windows(old.len()).position(|w| w == old.as_bytes()).unwrap();
+        data[at] = free;
+        fs::remove_file(o.dir.join(filename(Path::new(&old)))).unwrap();
+        let away = o.dir.join(filename(Path::new(&new)));
+        fs::write(&away, &data).unwrap();
+        assert!(Drive::open(&away).is_ok());
+        assert_eq!(Index::open(&o.dir).search(&q("note"), 5, &RUN).total, 1);
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        assert!(away.exists(), "it may come back");
+        // Nobody has seen it for a long time.
+        data[24..32].copy_from_slice(&(timestamp() - AWAY).to_le_bytes());
+        fs::write(&away, &data).unwrap();
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        assert!(!away.exists());
+    }
+
+    #[test]
+    fn damaged_count_is_rebuilt() {
+        let t = Temp::new();
+        let root = t.0.join("input");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), [42]).unwrap();
+        let o = Options { dir: t.0.join("cache"), drives: vec![root.clone()], skip: vec![] };
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        let file = o.dir.join(filename(&root));
+        let mut data = fs::read(&file).unwrap();
+        data[HEADER + 36 * 2..HEADER + 36 * 2 + 4].fill(255);
+        fs::write(file, data).unwrap();
+        assert!(!Index::open(&o.dir).drives[0].is_sound());
+        assert_eq!(update(&o, &RUN, &mut |_| {}).unwrap().files, 1);
+    }
 
     #[test]
     fn temp_name_taken() {
