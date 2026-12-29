@@ -372,8 +372,8 @@ impl Meter<'_> {
 }
 /// Whether the name says that this is an archive.
 pub fn is_archive(path: &Path) -> bool {
-    const ALL: [&str; 32] = [
-        "zip", "7z", "rar", "tar", "tgz", "tbz", "tbz2", "txz", "tzst", "tlz", "gz", "xz", "zst", "bz2", "lz4", "lzma", "lz", "z", "cab", "iso", "jar", "war", "apk", "epub", "xpi", "cpio", "ar", "deb", "rpm", "lha", "lzh", "zipx",
+    const ALL: [&str; 33] = [
+        "zip", "7z", "rar", "tar", "tgz", "tbz", "tbz2", "txz", "tzst", "tlz", "gz", "xz", "zst", "bz2", "lz4", "lzma", "lz", "z", "cab", "iso", "img", "jar", "war", "apk", "epub", "xpi", "cpio", "ar", "deb", "rpm", "lha", "lzh", "zipx",
     ];
     path.extension().is_some_and(|e| ALL.iter().any(|a| e.eq_ignore_ascii_case(a)))
 }
@@ -393,6 +393,10 @@ enum Way {
 /// Everything else is for a process that may crash.
 pub fn is_zip(path: &Path) -> bool {
     File::open(path).is_ok_and(|mut f| zip::is(&mut f))
+}
+/// A program before the ZIP data would be lost if the archive were rewritten.
+pub fn has_prefix(path: &Path) -> Result<bool> {
+    zip::has_prefix(&mut File::open(path)?)
 }
 fn catalog(path: &Path, ctl: &Control) -> Result<Catalog> {
     ctl.check()?;

@@ -163,6 +163,9 @@ fn directory(f: &mut File) -> Result<Directory> {
 pub fn is(f: &mut File) -> bool {
     directory(f).is_ok()
 }
+pub fn has_prefix(f: &mut File) -> Result<bool> {
+    Ok(directory(f)?.shift != 0)
+}
 pub fn read(f: &mut File, ctl: &Control) -> Result<Vec<Record>> {
     let d = directory(f)?;
     f.seek(SeekFrom::Start(d.start))?;
