@@ -40,15 +40,15 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Error::NotFound => "It isn't there any more.",
-            Error::Denied => "You don't have permission to change this.",
+            Error::NotFound => "It isn\u{2019}t there any more.",
+            Error::Denied => "You don\u{2019}t have permission to change this.",
             Error::InUse => "Another program is using it.",
-            Error::DiskFull => "There isn't enough free space.",
-            Error::TooBig => "It's too large for that drive's file system.",
-            Error::Offline => "The drive or network place isn't available.",
-            Error::IntoItself => "A folder can't be put inside itself.",
-            Error::BadName => "That name can't be used on this drive.",
-            Error::NoBin => "The Recycle Bin can't take this.",
+            Error::DiskFull => "There isn\u{2019}t enough free space.",
+            Error::TooBig => "It\u{2019}s too large for that drive\u{2019}s file system.",
+            Error::Offline => "The drive or network place isn\u{2019}t available.",
+            Error::IntoItself => "A folder can\u{2019}t be put inside itself.",
+            Error::BadName => "That name can\u{2019}t be used on this drive.",
+            Error::NoBin => "The Recycle Bin can\u{2019}t take this.",
             Error::Stopped => "It was stopped.",
             Error::Other(m) => m,
         })
@@ -486,7 +486,7 @@ pub fn rename_all_with(
                 for (a, b) in history.into_iter().rev() {
                     if rename(b, a, false).is_err() {
                         let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                        left.push(format!("“{}” couldn't get its name back and is called “{}” now.", name(a), name(b)));
+                        left.push(format!("“{}” couldn\u{2019}t get its name back and is called “{}” now.", name(a), name(b)));
                     }
                 }
                 return Err((i, if left.is_empty() { e } else { Error::Other(format!("{e} {}", left.join(" "))) }));
@@ -1249,7 +1249,7 @@ fn prepare(item: &Item, moving: bool, taken: &HashSet<u64>, j: &Job) -> Result<O
                 }
                 Answer::KeepBoth => target = numbered_beside(dst, is_dir, false, taken),
                 Answer::Replace if old_dir || is_dir => {
-                    j.fail(src, Error::Other("A file and a folder can't take each other's place.".into()));
+                    j.fail(src, Error::Other("A file and a folder can\u{2019}t take each other\u{2019}s place.".into()));
                     return Ok(None);
                 }
                 Answer::Replace => replace = true,

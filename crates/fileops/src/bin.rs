@@ -525,7 +525,7 @@ fn recycle_some(paths: &[PathBuf], before: u64, w: &dyn Watcher) -> Result<Vec<(
                 (None, Some(hr)) if hr.is_err() => Some(Err(windows::core::Error::from(hr).into())),
                 // It is still there, so nothing happened to it.
                 _ if fs::symlink_metadata(p).is_ok() => None,
-                _ => Some(Err(Error::Other("It was deleted, but isn't in the Recycle Bin.".into()))),
+                _ => Some(Err(Error::Other("It was deleted, but isn\u{2019}t in the Recycle Bin.".into()))),
             };
             (p.clone(), result)
         })
