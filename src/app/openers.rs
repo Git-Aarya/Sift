@@ -472,7 +472,7 @@ const PICTURE: f32 = 43.0;
 impl App {
     pub fn settings_openers(&mut self) {
         if self.form.seek.is_empty() {
-            self.f_note("What opens the files that you open in Sift. Windows decides where the name is grey, until you choose a program yourself: for all pictures, say, or only for those from Photoshop.");
+            self.f_note("What opens the files that you open in Sift. Windows decides until you choose a program yourself: for all pictures, say, or only for those from Photoshop.");
             // They take a moment, and choosing one comes next.
             self.list_programs();
         }
@@ -550,7 +550,7 @@ impl App {
                     n.help = note.clone();
                     n.expanded = Some(open);
                 });
-                let c = ui.t.text3.mix(ui.t.text, ui.glow(id));
+                let c = ui.t.text2.mix(ui.t.text, ui.glow(id));
                 ui.c.icon(if open { glyph::DOWN } else { glyph::RIGHT }, Rect::new(left.x - 2.0, left.y, 12.0, left.h), 9.0, c);
             }
             left.cut_left(ARROW);
