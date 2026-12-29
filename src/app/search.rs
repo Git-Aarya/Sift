@@ -232,7 +232,6 @@ pub fn walk(root: &Path, q: &index::Query, most: usize, cancel: &Cancel, part: &
     let busy = AtomicUsize::new(0);
     let left = AtomicUsize::new(THREADS);
     let hits: Mutex<(Listing, FxMap<PathBuf, u32>)> = Mutex::default();
-    let base = root.to_string_lossy().len();
     std::thread::scope(|s| {
         for _ in 0..THREADS {
             s.spawn(|| {
@@ -256,15 +255,14 @@ pub fn walk(root: &Path, q: &index::Query, most: usize, cancel: &Cancel, part: &
                     let below: Vec<PathBuf> = (0..l.len()).filter(|&i| l.entries[i].is_dir() && !l.entries[i].link && l.entries[i].attrs & CLOUD_ONLY == 0).map(|i| l.path(i)).collect();
                     queue.lock().unwrap().extend(below);
                     // `in:` looks at the part of the path that isn't the same for everything.
-                    let whole = dir.to_string_lossy().to_lowercase();
-                    let tail = whole.get(base.min(whole.len())..).unwrap_or_default();
+                    let tail = format!("\\{}", dir.strip_prefix(root).unwrap_or(&dir).to_string_lossy().to_lowercase());
                     if q.path.iter().all(|p| tail.contains(p.as_str())) {
                         let found: Vec<usize> = (0..l.len()).filter(|&i| q.matches(l.name_bytes(i), l.ext(i), l.entries[i].known_size().unwrap_or(0), l.entries[i].modified as u64, l.entries[i].attrs)).collect();
                         if !found.is_empty() {
                             let mut h = hits.lock().unwrap();
                             let (out, seen) = &mut *h;
                             let at = folder(out, seen, &dir);
-                            for i in found {
+                            for i in found.into_iter().take(most.saturating_sub(out.len())) {
                                 let e = &l.entries[i];
                                 out.push_os(crate::sys::wide::os(l.name_bytes(i)), Meta { size: e.known_size().unwrap_or(0), modified: e.modified, created: e.created, attrs: e.attrs, dir: at, link: e.link });
                             }
@@ -307,6 +305,20 @@ pub fn is_folder(attrs: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walk_limit() {
+        let s = crate::app::stage::Stage::new("walk-limit", &["a.txt", "b.txt", "c.txt"]);
+        let l = walk(&s.1, &crate::app::parse_query("*.txt"), 1, &Cancel::new(), &mut |_| {});
+        assert_eq!(l.len(), 1);
+    }
+
+    #[test]
+    fn folder_filter_after_case_change() {
+        let s = crate::app::stage::Stage::new("walk-case", &["KK/box/a.txt"]);
+        let l = walk(&s.1.join("KK"), &crate::app::parse_query("in:box"), 10, &Cancel::new(), &mut |_| {});
+        assert_eq!(l.len(), 1);
+    }
 
     #[test]
     fn walks_through_folders() {

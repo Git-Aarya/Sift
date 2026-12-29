@@ -50,6 +50,10 @@ pub fn run(folders: &[PathBuf], query: &str, text: &str, most: usize, stop: &Ato
                     step(Progress { files: files.load(Ordering::Relaxed), bytes: bytes.load(Ordering::Relaxed), counting: true, ..Default::default() }, &dir.to_string_lossy());
                     if let Ok(l) = list::read(&dir, &mut |_| !stop.load(Ordering::Relaxed)) {
                         let mut deeper = Vec::new();
+                        let inside = q.path.is_empty() || {
+                            let path = dir.to_string_lossy().to_lowercase().replace('/', "\\");
+                            q.path.iter().all(|p| path.contains(p))
+                        };
                         for i in 0..l.len() {
                             let e = &l.entries[i];
                             if e.is_dir() {
@@ -59,7 +63,7 @@ pub fn run(folders: &[PathBuf], query: &str, text: &str, most: usize, stop: &Ato
                                 continue;
                             }
                             // Reading a file that is only in the cloud would download it.
-                            if e.size == 0 || e.size > MOST_BYTES || e.attrs & CLOUD_ONLY != 0 || (e.kind.is_media() && !maybe_text(l.ext(i))) || !q.matches(l.name_bytes(i), l.ext(i), e.size, e.modified as u64, e.attrs) {
+                            if !inside || e.size == 0 || e.size > MOST_BYTES || e.attrs & CLOUD_ONLY != 0 || (e.kind.is_media() && !maybe_text(l.ext(i))) || !q.matches(l.name_bytes(i), l.ext(i), e.size, e.modified as u64, e.attrs) {
                                 continue;
                             }
                             if stop.load(Ordering::Relaxed) || hits.load(Ordering::Relaxed) >= most {
@@ -190,6 +194,19 @@ fn shorten(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_folder_filter() {
+        let d = std::env::temp_dir().join(format!("grep-within-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("chosen folder")).unwrap();
+        for path in ["x.txt", "chosen folder/y.txt"] {
+            std::fs::write(d.join(path), "needle").unwrap();
+        }
+        let hits = Mutex::new(Vec::new());
+        run(std::slice::from_ref(&d), "in:\"chosen folder\" text:needle", "needle", 10, &AtomicBool::new(false), &|_, _| {}, &|p, _, _| hits.lock().unwrap().push(p));
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(hits.into_inner().unwrap(), [d.join("chosen folder/y.txt")]);
+    }
 
     #[test]
     fn unicode_hit_in_long_line() {
