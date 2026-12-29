@@ -523,6 +523,13 @@ fn page_note(i: usize, count: usize) -> String {
     format!("page {:0digits$}", i + 1)
 }
 
+/// Puts a new file in the place of an old one. It has to be on the drive first, or a power cut
+/// could leave neither.
+fn take_place(old: &Path, new: &Path, spare: &Path) -> std::io::Result<()> {
+    fs::File::options().write(true).open(new)?.sync_all()?;
+    archive::swap(old, new, spare)
+}
+
 /// Turns an image in place, without losing quality where the format allows it.
 pub fn rotate(image: &Path, quarter_turns: u8, c: &Control) -> Result<()> {
     c.check()?;
@@ -540,7 +547,7 @@ pub fn rotate(image: &Path, quarter_turns: u8, c: &Control) -> Result<()> {
     c.check()?;
     drop(original);
     // Keeps the file's own date of creation and its other details.
-    let done = archive::swap(image, &out, &temp.0.join("before"));
+    let done = take_place(image, &out, &temp.0.join("before"));
     if done.is_err() && !image.exists() {
         // The picture is in there, so it has to stay.
         let dir = std::mem::ManuallyDrop::new(temp);

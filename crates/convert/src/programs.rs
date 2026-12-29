@@ -109,9 +109,17 @@ impl Drop for Job {
     }
 }
 
+/// How long helpers that a program leaves behind get. Edge leaves some behind on purpose.
+const LINGER: Duration = Duration::from_secs(60);
+
+/// Whether there is no more waiting for a program that ended a while ago.
+fn over(busy: bool, ended: Duration, linger: Duration) -> bool {
+    !busy || ended > linger
+}
+
 /// Runs a program to its end. `line` gets each line it prints. Stops it on cancel, or when it
-/// takes longer than `most`.
-fn run(exe: &Path, args: &[OsString], dir: &Path, most: Duration, c: &Control, mut line: impl FnMut(&str)) -> Result<bool> {
+/// takes longer than `most`. What it started gets `linger` to finish after it.
+fn run(exe: &Path, args: &[OsString], dir: &Path, most: Duration, linger: Duration, c: &Control, mut line: impl FnMut(&str)) -> Result<bool> {
     const NO_WINDOW: u32 = 0x0800_0000;
     let job = Job::new()?;
     let mut child = Command::new(exe).args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(NO_WINDOW).spawn()?;
@@ -139,7 +147,7 @@ fn run(exe: &Path, args: &[OsString], dir: &Path, most: Duration, c: &Control, m
             ended = child.try_wait()?.map(|s| (s.success(), Instant::now()));
         }
         // It can leave the work to another one that it started, which ends together with the job.
-        if let Some((well, _)) = ended.filter(|e| !job.is_busy() || e.1.elapsed() > Duration::from_secs(60)) {
+        if let Some((well, _)) = ended.filter(|e| over(job.is_busy(), e.1.elapsed(), linger)) {
             return Ok(well);
         }
         c.check()?;
@@ -224,18 +232,37 @@ pub fn edge(src: &Path, dir: &Path, out: &Path, t: &Tools, c: &Control) -> Resul
         arg("--print-to-pdf=", out.as_os_str()),
         url(&page).into(),
     ];
-    run(exe, &args, dir, Duration::from_secs(120), c, |_| {})?;
-    // A PDF says where it ends.
-    let b = fs::read(out).unwrap_or_default();
-    if b[b.len().saturating_sub(64)..].windows(5).any(|w| w == b"%%EOF") {
+    run(exe, &args, dir, Duration::from_secs(120), LINGER, c, |_| {})?;
+    if ends_pdf(&fs::read(out).unwrap_or_default()) {
         return Ok(());
     }
     Err(Error::Other("Microsoft Edge couldn\u{2019}t print this page.".into()))
 }
 
+/// A PDF says where it ends.
+fn ends_pdf(b: &[u8]) -> bool {
+    b[b.len().saturating_sub(64)..].windows(5).any(|w| w == b"%%EOF")
+}
+
+/// Whether LibreOffice made all of a file. `ok` is how it ended.
+fn complete(ok: bool, made: &[u8], to: &str) -> bool {
+    ok && !made.is_empty() && (to != "pdf" || ends_pdf(made))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::beginning;
+    use super::{beginning, complete, over, Duration, LINGER};
+
+    #[test]
+    fn only_whole_results_count() {
+        assert!(complete(true, b"%PDF-1.7 ... %%EOF\n", "pdf") && complete(true, b"text", "txt"));
+        assert!(!complete(false, b"%PDF-1.7 ... %%EOF\n", "pdf"), "it failed");
+        assert!(!complete(true, b"", "txt"), "nothing in it");
+        assert!(!complete(true, b"%PDF-1.7 and half of", "pdf"), "cut off");
+        let late = Duration::from_secs(61);
+        assert!(over(false, Duration::ZERO, LINGER) && over(true, late, LINGER));
+        assert!(!over(true, late, Duration::MAX), "a helper that still works is waited for");
+    }
 
     #[test]
     fn rules_come_first() {
@@ -277,8 +304,13 @@ pub fn libreoffice(src: &Path, dir: &Path, out: &Path, to: &str, t: &Tools, c: &
         made.as_os_str().into(),
         src.as_os_str().into(),
     ];
-    run(exe, &args, dir, Duration::from_secs(300), c, |_| {})?;
-    let file = fs::read_dir(&made)?.flatten().map(|e| e.path()).find(|p| p.is_file()).ok_or_else(|| Error::Other("LibreOffice couldn't convert this file.".into()))?;
+    // A helper of it does the work, so that one gets all the time there is.
+    let ok = run(exe, &args, dir, Duration::from_secs(300), Duration::MAX, c, |_| {})?;
+    let failed = || Error::Other("LibreOffice couldn't convert this file.".into());
+    let file = fs::read_dir(&made)?.flatten().map(|e| e.path()).find(|p| p.is_file()).ok_or_else(failed)?;
+    if !complete(ok, &fs::read(&file)?, to) {
+        return Err(failed());
+    }
     fs::rename(file, out)?;
     Ok(())
 }
@@ -326,7 +358,7 @@ pub fn ffmpeg(src: &Path, from: &str, out: &Path, to: &str, o: &Options, t: &Too
     args.push(out.as_os_str().into());
     (c.progress)(-1.0);
     let length = length(src).filter(|l| *l > 0.0);
-    let ok = run(exe, &args, super::parent(out), Duration::from_secs(12 * 3600), c, |l| {
+    let ok = run(exe, &args, super::parent(out), Duration::from_secs(12 * 3600), LINGER, c, |l| {
         if let (Some(at), Some(all)) = (l.strip_prefix("out_time_us=").and_then(|v| v.parse::<f64>().ok()), length) {
             (c.progress)((at / 1e6 / all) as f32);
         }

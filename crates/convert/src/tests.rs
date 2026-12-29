@@ -111,6 +111,24 @@ fn long_cell() {
 }
 
 #[test]
+fn what_cannot_be_flushed_replaces_nothing() {
+    let d = Dir::new("flush-first");
+    let (old, new) = (d.0.join("old"), d.0.join("new"));
+    fs::write(&old, "old").unwrap();
+    fs::write(&new, "new").unwrap();
+    // A file that may only be read can't be flushed.
+    let allow = |yes: bool| {
+        let mut p = fs::metadata(&new).unwrap().permissions();
+        p.set_readonly(!yes);
+        fs::set_permissions(&new, p).unwrap();
+    };
+    allow(false);
+    let done = take_place(&old, &new, &d.0.join("spare"));
+    assert_eq!(fs::read_to_string(&old).unwrap(), "old");
+    assert!(done.is_err());
+    allow(true);
+}
+#[test]
 fn busy_rotation() {
     let d = Dir::new("busy-rotation");
     let src = picture(&d, "photo.jpg", 20, 10);
