@@ -292,16 +292,17 @@ pub(crate) fn contains(name: &[u8], word: &str) -> bool {
         return contains(&name, word);
     }
     if word.contains(['*', '?']) {
-        return wildcard(word, &String::from_utf8_lossy(name).to_lowercase());
+        let low = String::from_utf8_lossy(name).to_lowercase();
+        return wildcard(word, &low) || retry(&low, |s| wildcard(word, s));
     }
     if word.is_ascii() {
         let needle = word.as_bytes();
-        return name
-            .windows(needle.len())
-            .any(|v| v.eq_ignore_ascii_case(needle));
+        return name.windows(needle.len()).any(|v| v.eq_ignore_ascii_case(needle))
+            || !name.is_ascii() && without_accents(&String::from_utf8_lossy(name)).as_bytes()
+                .windows(needle.len()).any(|v| v.eq_ignore_ascii_case(needle));
     }
     let low = String::from_utf8_lossy(name).to_lowercase();
-    low.contains(word) || name.iter().any(|b| matches!(b, 0xcc | 0xcd)) && composed(&low).contains(word)
+    has_word(&low, word)
 }
 
 /// A name with the apostrophe from the keyboard, if it has the other one. Phones and Macs use that.
@@ -312,16 +313,71 @@ pub(crate) fn straight(name: &[u8]) -> Option<Vec<u8>> {
 
 /// Letters and their accents as one character each. Names that come from a Mac have them apart.
 fn composed(s: &str) -> String {
-    use windows::Win32::Globalization::{NormalizationC, NormalizeString};
+    normalized(s, windows::Win32::Globalization::NormalizationC)
+}
+
+fn normalized(s: &str, form: windows::Win32::Globalization::NORM_FORM) -> String {
+    use windows::Win32::Globalization::NormalizeString;
     let wide: Vec<u16> = s.encode_utf16().collect();
     let mut out = vec![0; wide.len() + 8];
-    // It never gets longer in this direction, except for a few rare signs.
-    let n = unsafe { NormalizeString(NormalizationC, &wide, Some(&mut out)) };
+    let mut n = unsafe { NormalizeString(form, &wide, Some(&mut out)) };
+    if n < 0 {
+        out.resize((-n) as usize, 0);
+        n = unsafe { NormalizeString(form, &wide, Some(&mut out)) };
+    }
     if n <= 0 {
         return s.into();
     }
     String::from_utf16_lossy(&out[..n as usize])
 }
+
+fn accent(c: char) -> bool {
+    ('\u{300}'..='\u{36f}').contains(&c)
+}
+
+pub fn plain(s: &str) -> String {
+    let low = s.to_lowercase().replace('\u{2019}', "'");
+    if !low.is_ascii() && low.contains(accent) { composed(&low) } else { low }
+}
+
+/// Only names lose accents. An accent in the query must still match.
+pub fn without_accents(s: &str) -> String {
+    let mut out = normalized(s, windows::Win32::Globalization::NormalizationD);
+    out.retain(|c| !accent(c));
+    out
+}
+
+fn retry(s: &str, matches: impl Fn(&str) -> bool) -> bool {
+    !s.is_ascii() && (s.contains(accent) && matches(&composed(s)) || matches(&without_accents(s)))
+}
+
+pub fn has_word(low: &str, word: &str) -> bool {
+    low.contains(word) || retry(low, |s| s.contains(word))
+}
+
+/// Each output byte points back to the whole letter, including any separate accents.
+pub fn mapped(name: &str, fold: bool) -> (String, Vec<(usize, usize)>) {
+    let mut offsets = vec![];
+    let mut lower = String::new();
+    let mut chars = name.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        while chars.next_if(|&(_, c)| accent(c)).is_some() {}
+        let end = chars.peek().map_or(name.len(), |v| v.0);
+        if end == start + ch.len_utf8() && (!fold || ch.is_ascii()) {
+            lower.extend(if ch == '\u{2019}' { '\'' } else { ch }.to_lowercase());
+        } else {
+            let letter = plain(&name[start..end]);
+            if fold {
+                lower.push_str(&without_accents(&letter));
+            } else {
+                lower.push_str(&letter);
+            }
+        }
+        offsets.resize(lower.len(), (start, end))
+    }
+    (lower, offsets)
+}
+
 impl Query {
     pub fn parse(
         text: &str,
@@ -338,10 +394,7 @@ impl Query {
             if original.is_empty() {
                 continue;
             }
-            let mut word = original.to_lowercase().replace('\u{2019}', "'");
-            if !word.is_ascii() {
-                word = composed(&word);
-            }
+            let word = plain(&original);
             if let Some((key, value)) = word.split_once(':') {
                 match key {
                     "ext" => {
@@ -453,6 +506,9 @@ impl Query {
             && self.within.is_none()
             && self.text.is_none()
     }
+    pub fn matches_path(&self, low: &str) -> bool {
+        self.path.iter().all(|s| has_word(low, s))
+    }
     pub fn matches(&self, name: &[u8], ext: &[u8], size: u64, modified: u64, attrs: u32) -> bool {
         let dir = attrs & 16 != 0;
         self.folders.is_none_or(|v| v == dir)
@@ -466,7 +522,8 @@ impl Query {
                     && self
                         .exts
                         .iter()
-                        .any(|v| super::same_name(ext, v.as_bytes())))
+                        .any(|v| super::same_name(ext, v.as_bytes())
+                            || !ext.is_ascii() && retry(&String::from_utf8_lossy(ext).to_lowercase(), |s| s == v)))
             && (self.kinds.is_empty()
                 || self.kinds.contains(&if dir {
                     0
@@ -477,14 +534,8 @@ impl Query {
             && !self.not.iter().any(|v| contains(name, v))
     }
     pub fn marks(&self, name: &str) -> Vec<(usize, usize)> {
-        let mut offsets = vec![];
-        let mut lower = String::new();
-        for (start, ch) in name.char_indices() {
-            for v in ch.to_lowercase() {
-                lower.push(if v == '\u{2019}' { '\'' } else { v });
-                offsets.resize(lower.len(), (start, start + ch.len_utf8()))
-            }
-        }
+        let (lower, offsets) = mapped(name, false);
+        let mut folded = None;
         let mut spans = vec![];
         for word in self
             .words
@@ -492,6 +543,12 @@ impl Query {
             .flat_map(|v| v.split(['*', '?']))
             .filter(|v| !v.is_empty())
         {
+            let (lower, offsets) = if !name.is_ascii() && !lower.contains(word) {
+                let (text, map) = folded.get_or_insert_with(|| mapped(name, true));
+                (&*text, &*map)
+            } else {
+                (&lower, &offsets)
+            };
             for (at, _) in lower.match_indices(word) {
                 spans.push((offsets[at].0, offsets[at + word.len() - 1].1))
             }
@@ -621,6 +678,24 @@ mod tests {
     #[test]
     fn accents_apart_or_together() {
         let (one, two) = ("caf\u{e9}.txt", "Cafe\u{301}.txt");
+        for name in [one, two] {
+            assert!(q("cafe").matches(name.as_bytes(), b"txt", 1, 1, 0));
+            assert!(!q("-cafe").matches(name.as_bytes(), b"txt", 1, 1, 0));
+            assert!(q("caf?.txt").matches(name.as_bytes(), b"txt", 1, 1, 0));
+            assert_eq!(q("cafe").marks(name), [(0, name.len() - 4)]);
+            assert_eq!(q("é").marks(name), [(3, name.len() - 4)]);
+        }
+        for (typed, name) in [("resume", "résumé"), ("uber", "Über"), ("senor", "señor"),
+            ("Naive", "Naïve"), ("\"cafe resume\"", "Café résumé.txt"), ("cafe's*", "Café’s list")] {
+            assert!(q(typed).matches(name.as_bytes(), b"", 1, 1, 0), "{typed}");
+        }
+        for (typed, name) in [("ss", "ß"), ("o", "ø"), ("ae", "æ"), ("l", "ł"), ("é", "è")] {
+            assert!(!q(typed).matches(name.as_bytes(), b"", 1, 1, 0));
+        }
+        assert!(q("ext:ete").matches(b"", "ÉTE\u{301}".as_bytes(), 0, 0, 0));
+        assert!(!q("ext:été").matches(b"", b"ete", 0, 0, 0));
+        assert_eq!(q("resume").marks("🌙 re\u{301}sume\u{301}.txt"), [(5, 15)]);
+        assert!(q("é").marks("cafe").is_empty());
         for typed in ["\u{e9}", "e\u{301}", "CAF\u{c9}"] {
             let q = Query::parse(typed, 0, |_| None, |_| 0);
             assert!(q.matches(one.as_bytes(), b"txt", 1, 1, 0), "{typed}");

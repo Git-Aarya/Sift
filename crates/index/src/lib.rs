@@ -1974,12 +1974,12 @@ impl Index {
                         let mut heap = std::collections::BinaryHeap::new();
                         let mut count = 0;
                         let simple = whole && word.is_some() && q.is_plain() && q.words.len() == 1;
-                        let mut consider = |i: usize| {
+                        let mut consider = |i: usize, check: bool| {
                             if !d.alive(i) {
                                 return;
                             }
                             let name = d.name(i);
-                            if simple && i >= d.n && !q.matches(name, &[], 0, 0, 0) {
+                            if simple && check && !q.matches(name, &[], 0, 0, 0) {
                                 return;
                             }
                             if simple {
@@ -2018,7 +2018,7 @@ impl Index {
                                 }
                                 if !q.path.is_empty() {
                                     let path = path.to_string_lossy().to_lowercase().replace('\u{2019}', "'");
-                                    if !q.path.iter().all(|s| path.contains(s)) {
+                                    if !q.matches_path(&path) {
                                         return;
                                     }
                                 }
@@ -2063,14 +2063,14 @@ impl Index {
                                         .saturating_sub(1)
                                 }
                                 skip = offsets.get(at + 1).map_or(to, |v| *v as usize);
-                                consider(at)
+                                consider(at, !d.names()[hit].is_ascii())
                             });
                         } else {
                             for i in start..end {
                                 if i % 512 == 0 && c.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                consider(i)
+                                consider(i, false)
                             }
                         }
                         if start == 1 {
@@ -2078,7 +2078,7 @@ impl Index {
                                 if i % 512 == 0 && c.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                consider(i)
+                                consider(i, true)
                             }
                         }
                         (count, heap)
@@ -2178,10 +2178,7 @@ fn rank(values: Values, q: &Query, name: &[u8], dot: Option<usize>, today: i64) 
 // Fold ASCII case in parallel. NUL separators and the full comparison in
 // Query::matches reject candidates spanning names or differing in punctuation.
 fn scan(bytes: &[u8], needle: &[u8], cancel: &AtomicBool, mut hit: impl FnMut(usize)) {
-    if bytes.len() < needle.len() {
-        return;
-    }
-    let n = bytes.len() - needle.len() + 1;
+    let n = (bytes.len() + 1).saturating_sub(needle.len());
     let mut i = 0;
     let a = needle[0] | 32;
     let b = needle[needle.len() - 1] | 32;
@@ -2196,15 +2193,17 @@ fn scan(bytes: &[u8], needle: &[u8], cancel: &AtomicBool, mut hit: impl FnMut(us
                     }
                     let ptr = bytes.as_ptr().add(i);
                     let bits = $splat(32);
-                    let left = $eq($or($load(ptr.cast()), bits), $splat(a as i8));
+                    let raw = $load(ptr.cast());
+                    let left = $eq($or(raw, bits), $splat(a as i8));
                     let right = $eq(
                         $or($load(ptr.add(needle.len() - 1).cast()), bits),
                         $splat(b as i8),
                     );
-                    let mut mask = $mask($and(left, right)) as u32;
+                    // A high bit also nominates the name, since an accent can hide any letter.
+                    let mut mask = $mask($or(raw, $and(left, right))) as u32;
                     while mask != 0 {
                         let j = i + mask.trailing_zeros() as usize;
-                        if bytes[j..j + needle.len()].eq_ignore_ascii_case(needle) {
+                        if !bytes[j].is_ascii() || bytes[j..j + needle.len()].eq_ignore_ascii_case(needle) {
                             hit(j)
                         }
                         mask &= mask - 1
@@ -2234,8 +2233,8 @@ fn scan(bytes: &[u8], needle: &[u8], cancel: &AtomicBool, mut hit: impl FnMut(us
             _mm_movemask_epi8
         )
     }
-    while i < n {
-        if bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+    while i < bytes.len() {
+        if !bytes[i].is_ascii() || i < n && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
             hit(i)
         }
         i += 1
@@ -2337,12 +2336,32 @@ mod tests {
         update(&o, &RUN, &mut |_| {}).unwrap();
         let index = Index::open(&o.dir);
         assert!(index.find(&root.join("études/note.txt")).is_some());
+        assert_eq!(index.search(&q("in:etudes note"), 1, &RUN).total, 1);
         let mut query = q("note");
         query.within = Some(root.join("études"));
         assert_eq!(index.search(&query, 1, &RUN).total, 1);
         let o = Options { skip: vec![root.join("études")], ..o };
         update(&o, &RUN, &mut |_| {}).unwrap();
         assert!(Index::open(&o.dir).is_empty());
+    }
+
+    #[test]
+    fn accented_names() {
+        let t = Temp::new();
+        let root = t.0.join("input");
+        fs::create_dir(&root).unwrap();
+        for name in ["Café.txt", "Cafe\u{301}.txt", "Cafe.txt", "Résumé.txt", "other"] {
+            fs::write(root.join(name), []).unwrap();
+        }
+        let o = Options { dir: t.0.join("cache"), drives: vec![root], skip: vec![] };
+        update(&o, &RUN, &mut |_| {}).unwrap();
+        let index = Index::open(&o.dir);
+        let found = index.search(&q("cafe"), 1, &RUN);
+        assert_eq!(found.total, 3);
+        assert!(index.info(found.hits[0].id).unwrap().path.ends_with("Cafe.txt"));
+        assert_eq!(index.search(&q("café"), 0, &RUN).total, 2);
+        assert_eq!(index.search(&q("resume ext:txt"), 0, &RUN).total, 1);
+        assert_eq!(index.search(&q("resume"), 0, &RUN).total, 1);
     }
 
     #[test]
@@ -2429,14 +2448,11 @@ mod tests {
     struct Temp(PathBuf);
     impl Temp {
         fn new() -> Self {
-            let p = std::env::temp_dir().join(format!(
-                "index-test-{}-{}",
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
+            // Tests that run side by side can ask for the time at the same moment.
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let (id, n) = (std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+            let p = std::env::temp_dir().join(format!("index-test-{id}-{n}"));
+            let _ = fs::remove_dir_all(&p);
             fs::create_dir(&p).unwrap();
             Self(p)
         }
