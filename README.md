@@ -12,7 +12,7 @@
 [![No tracking](https://img.shields.io/badge/tracking-none-0047ff?style=flat-square)](#privacy)
 [![Licence: PolyForm Noncommercial](https://img.shields.io/badge/licence-PolyForm%20Noncommercial-0047ff?style=flat-square)](LICENSE.md)
 
-[See it move](#see-it-move) · [What it does](#what-it-does) · [Keyboard](#made-for-the-keyboard) · [Looks](#make-it-yours) · [Get it](#get-it) · [Privacy](#privacy) · [Every feature](FEATURES.md)
+[See it move](#see-it-move) · [Accounts](#your-accounts-right-next-to-your-files) · [What it does](#what-it-does) · [Keyboard](#made-for-the-keyboard) · [Looks](#make-it-yours) · [Get it](#get-it) · [Privacy](#privacy) · [Every feature](FEATURES.md)
 
 <img src="docs/pictures/window.png" alt="Sift with a folder open and the preview of a silver logo beside it">
 
@@ -34,6 +34,28 @@
 <div align="center">
 <img src="docs/pictures/demo.png" alt="A short tour: previews, Quick Look, the search box, themes, two folders side by side, an open archive, new names for many files, the map of used space, and the letters for the keyboard">
 </div>
+
+## Your accounts, right next to your files
+
+Your files aren't only on your PC. Sift puts your cloud drives, your mail and your code in the same window, so you don't have to look for them in browser tabs.
+
+<img src="docs/pictures/accounts.png" alt="Google Drive on the left and the attachments from Gmail on the right, in one window. The sidebar also has OneDrive, two Outlook accounts and GitHub">
+
+<sub>Google Drive next to the attachments from Gmail. The files are examples.</sub>
+
+| | |
+|---|---|
+| **Google Drive, OneDrive** | Folders like any other: browse, search, open, upload and download |
+| **Gmail, Outlook** | Every attachment in one list, with who sent it and what the mail was about. Nothing is saved unless you download it |
+| **GitHub** | All your repositories and the code in them, without cloning. Any public one opens by its link |
+| **Other mail** | Any provider with IMAP |
+| **Dropbox, Box, S3 and many more** | Through [rclone](https://rclone.org), a free program |
+
+- **As many as you like.** Work and private, side by side, each with a name of your own
+- **One search.** <kbd>Ctrl</kbd> <kbd>K</kbd> finds what is in your accounts together with what is on your PC
+- **Safe.** You sign in in your browser, Sift never sees your Google or Microsoft password, and it can only read until you allow changes
+
+Google, Microsoft and GitHub need a free setup once: [how to connect](#accounts). These connections pass their tests, but Google and Microsoft haven't been tried with real accounts yet. If something doesn't work, [open an issue](https://github.com/Git-Aarya/Sift/issues/new/choose).
 
 ## What it does
 
@@ -90,7 +112,6 @@ Details, tiles, a grid or columns, and Sift remembers which. Folders full of pic
 
 **And there is more:**
 
-- **Your accounts in the sidebar.** Google Drive, OneDrive and GitHub open like folders. Gmail and Outlook show their attachments as a list of files, and nothing is saved unless you download it. Connect as many accounts as you like
 - **Phones.** Phones and cameras on a cable open like folders. Quick Share sends files over Wi-Fi with a QR code
 - **Order.** Colour tags, notes and to-dos on folders, smart folders that fill themselves, and rules that tidy up your downloads
 - **Tools.** Compare files and folders, checksums, your own scripts, a terminal in every folder, and "What's using this?" for files that can't be deleted
