@@ -317,8 +317,10 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     fn file(name: &str, b: &[u8]) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("peek-test-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("peek-test-{}-{n}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
         let p = d.join(name);
         std::fs::write(&p, b).unwrap();
         p
@@ -327,7 +329,7 @@ mod tests {
         let p = file(name, b);
         let stop = AtomicBool::new(false);
         let r = peek(&p, name, how, None, false, &Control { cancel: &stop, progress: &|_| {} }).unwrap();
-        std::fs::remove_file(p).unwrap();
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
         r
     }
     fn text(p: Peek) -> Text {
@@ -386,7 +388,7 @@ mod tests {
         let end = peek(&p, "grow.log", How::Auto, None, true, &c).unwrap();
         assert_eq!(end.to, end.size);
         assert!(end.from > 0 && end.from.is_multiple_of(11));
-        std::fs::remove_file(p).unwrap();
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }
 
     #[test]
