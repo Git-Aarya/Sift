@@ -1,5 +1,6 @@
-# Windows 11 needs these CPU features anyway, and they let the compiler vectorise the pixel loops.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-cpu=x86-64-v2"]
+# Windows 11 needs these CPU features anyway, and they let the compiler vectorise the pixel loops.
+# With the C runtime inside, the program also starts on a PC that never got it from another one.
+rustflags = ["-C", "target-cpu=x86-64-v2", "-C", "target-feature=+crt-static"]
 # Ships with Rust and links several times faster than the default linker.
 linker = "rust-lld.exe"
