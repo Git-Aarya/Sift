@@ -1272,7 +1272,7 @@ impl App {
     }
 
     /// The next kind of result, or the one before it.
-    fn palette_only(&mut self, back: bool) {
+    pub(super) fn palette_only(&mut self, back: bool) {
         let Some(p) = self.palette.as_mut().filter(|p| p.pick.is_none()) else { return };
         let i = CHIPS.iter().position(|c| c.0 == p.only).unwrap_or(0);
         p.only = CHIPS[(i + if back { CHIPS.len() - 1 } else { 1 }) % CHIPS.len()].0;
@@ -1339,13 +1339,25 @@ impl App {
         let mut row = b.cut_top(chips).inset(16.0, 0.0);
         if p.pick.is_none() {
             let small = ui.f.small;
-            for (i, (only, label, _)) in CHIPS.iter().enumerate() {
-                let cw = ui.c.measure(label, small) + 22.0;
-                if cw > row.w {
+            let widths = CHIPS.map(|(_, label, _)| ui.c.measure(label, small) + 22.0);
+            let mut start = 0;
+            if widths.iter().sum::<f32>() + 6.0 * (CHIPS.len() - 1) as f32 > row.w {
+                let next = row.cut_right(28.0).cut_top(28.0);
+                ui.icon_button(Wid::PaletteNext, next, glyph::RIGHT, 12.0, "Next filter (Tab)", true, false);
+                let active = CHIPS.iter().position(|c| c.0 == p.only).unwrap_or(0);
+                start = active;
+                let mut room = row.w - widths[active];
+                while start > 0 && room >= widths[start - 1] + 6.0 {
+                    start -= 1;
+                    room -= widths[start] + 6.0;
+                }
+            }
+            for (i, (only, label, _)) in CHIPS.iter().enumerate().skip(start) {
+                if widths[i] > row.w && i != start {
                     break;
                 }
-                let c = Rect::new(row.x, row.y, cw, 28.0);
-                row.cut_left(cw + 6.0);
+                let c = row.cut_left(widths[i]).cut_top(28.0);
+                row.cut_left(6.0);
                 let id = Wid::PaletteChip(i as u8);
                 ui.hit(id, c);
                 let on = *only == p.only;
@@ -1607,6 +1619,33 @@ fn row_top(rows: &[Row], i: usize) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_palette_follows_the_active_filter() {
+        let mut s = crate::app::stage::Stage::new("palette-small", &[]);
+        let a = &mut s.0;
+        a.programs.since = Some(a.ui.now);
+        a.open_palette();
+        for (w, h, scale, zoom) in [(420, 300, 1., 1.), (525, 375, 1.25, 1.25)] {
+            a.cfg.zoom = zoom;
+            for (i, (only, _, _)) in CHIPS.iter().enumerate() {
+                a.frame(w, h, scale, a.ui.now + 0.05);
+                assert_eq!(a.palette.as_ref().unwrap().only, *only);
+                assert!(a.ui.rect_of(Wid::PaletteChip(i as u8)).is_some(), "{only:?}");
+                assert!(a.ui.rect_of(Wid::PaletteNext).is_some());
+                if i == 0 {
+                    assert!(a.ui.rect_of(Wid::PaletteChip((CHIPS.len() - 1) as u8)).is_none());
+                }
+                a.key(Key::parse("Tab").unwrap());
+            }
+            for (i, (only, _, _)) in CHIPS.iter().enumerate() {
+                a.frame(w, h, scale, a.ui.now + 0.05);
+                assert_eq!(a.palette.as_ref().unwrap().only, *only);
+                assert!(a.ui.rect_of(Wid::PaletteChip(i as u8)).is_some(), "{only:?}");
+                a.click(Wid::PaletteNext, Mods::default());
+            }
+        }
+    }
 
     #[test]
     fn menu_after_reorder() {

@@ -69,6 +69,7 @@ pub enum Wid {
     /// One folder up, when choosing one.
     PaletteUp,
     PaletteChip(u8),
+    PaletteNext,
 
     /// A control on a page or in a dialog, numbered as it was drawn.
     Act(u16),

@@ -746,6 +746,7 @@ impl App {
             Wid::PaletteInto(i) => self.palette_into(i as usize),
             Wid::PaletteUp => self.palette_up(),
             Wid::PaletteChip(i) => self.palette_chip(i as usize),
+            Wid::PaletteNext => self.palette_only(false),
             Wid::Scrim if self.palette.is_some() => self.close_palette(),
             Wid::Act(_) => match self.place_of(id).filter(|_| m.ctrl).cloned() {
                 Some(p) => self.add_tab(vec![p], true),
