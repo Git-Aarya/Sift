@@ -118,6 +118,8 @@ struct Since {
 }
 
 const MOST: usize = 60;
+/// How a step starts that made something which doesn't have a name of its own yet.
+const CREATING: &str = "creating a ";
 /// Looking at more files than this again isn't worth the time and memory.
 const MOST_MARKS: usize = 20_000;
 
@@ -165,6 +167,23 @@ impl App {
         }
         self.redo.clear();
         let past = self.past(what.into(), change);
+        // A new folder gets its name right after it was made. That is one thing, not two.
+        let named = match (&past.change, self.undo.last()) {
+            (Change::Renamed(v), Some(Past { what, change: Change::New(n), .. })) if what.starts_with(CREATING) => match &v[..] {
+                [(from, to)] if n[..] == [from.clone()] => Some(to.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let (Some(to), Some(last)) = (named, self.undo.last_mut()) {
+            last.what = format!("creating {}", things(std::slice::from_ref(&to)));
+            last.change = Change::New(vec![to]);
+            // What it was like right after it was made is what counts, if that is known already.
+            if !matches!(last.marks[..], [Some(_)]) {
+                (last.id, last.at) = (past.id, past.at);
+            }
+            return;
+        }
         self.undo.push(past);
         if self.undo.len() > MOST {
             self.undo.remove(0);
@@ -506,6 +525,42 @@ mod tests {
         s.until(|app| !app.redo.is_empty());
         assert_eq!(s.0.note_of(&a.join("x")), Some("first"));
         assert_eq!(s.0.note_of(&b.join("x")), Some("second"));
+    }
+
+    #[test]
+    fn a_new_folder_and_its_name_are_one_step() {
+        let mut s = Stage::new("new-and-named", &["a.txt"]);
+        let enter = crate::cmd::Key::parse("Enter").unwrap();
+        let mut name = |s: &mut Stage, cmd: Cmd, name: &str| {
+            s.0.run(cmd);
+            s.until(|a| a.rename.is_some());
+            s.0.rename.as_mut().unwrap().field.set("");
+            name.chars().for_each(|c| s.0.typed(c));
+            s.0.key(enter);
+            s.settle();
+        };
+        name(&mut s, Cmd::NewFolder, "Photos");
+        name(&mut s, Cmd::NewFile, "list.txt");
+        let steps = |s: &Stage| s.0.undo.iter().map(|p| (p.what.clone(), p.change.clone())).collect::<Vec<_>>();
+        let (photos, list) = (s.1.join("Photos"), s.1.join("list.txt"));
+        let made = |what: &str, p: &PathBuf| (format!("creating \u{201c}{what}\u{201d}"), Change::New(vec![p.clone()]));
+        assert_eq!(steps(&s), [made("Photos", &photos), made("list.txt", &list)]);
+        // Naming it once more is something else, and so is naming another file.
+        name(&mut s, Cmd::Rename, "other.txt");
+        assert_eq!(s.0.undo.len(), 3);
+        // Written to before it got its name: undoing has to ask first.
+        s.0.run(Cmd::NewFile);
+        s.until(|a| a.rename.is_some());
+        s.0.finish_rename(false);
+        s.settle();
+        let new = s.1.join("New text file.txt");
+        std::fs::write(&new, "a lot of work").unwrap();
+        s.0.rename_paths(vec![(new, s.1.join("work.txt"))], None);
+        s.settle();
+        assert_eq!(s.0.undo.len(), 4);
+        s.0.undo();
+        s.settle();
+        assert!(!s.0.dialogs.is_empty() && s.1.join("work.txt").is_file());
     }
 
     #[test]
