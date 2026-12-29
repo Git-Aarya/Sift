@@ -234,6 +234,21 @@ fn layers(pairs: Vec<(PathBuf, PathBuf)>) -> Vec<Vec<(PathBuf, PathBuf)>> {
     out
 }
 
+/// What is in a folder that gets a new name ends up under that name. The folders come first.
+fn follow_folders(list: &mut [(String, String)]) {
+    list.sort_by_key(|p| p.0.len());
+    for i in 1..list.len() {
+        let (before, rest) = list.split_at_mut(i);
+        let (old, new) = &mut rest[0];
+        let Some((parent, _)) = old.rsplit_once('/') else { continue };
+        // The nearest renamed folder above, which already knows about the ones above itself.
+        let moved = before.iter().rev().find_map(|(a, b)| parent.strip_prefix(a.as_str()).filter(|r| r.is_empty() || r.starts_with('/')).map(|r| format!("{b}{r}")));
+        if let Some(moved) = moved {
+            *new = format!("{moved}/{}", new.rsplit('/').next().unwrap_or_default());
+        }
+    }
+}
+
 fn work_out(files: &[File], details: &Sorted, recipe: &Recipe, names: &HashSet<String>) -> Plan {
     let mut plan = Plan::default();
     match rename::plan(files, recipe, details, &|p| names.contains(&key(p))) {
@@ -927,6 +942,7 @@ impl App {
                     let Some(new) = super::remote::archive_path(&file, &path.with_file_name(&plan.rows[i].name)) else { return };
                     list.push((old, new));
                 }
+                follow_folders(&mut list);
                 return self.rename_inside(file, "", list);
             }
         }

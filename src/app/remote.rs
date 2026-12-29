@@ -473,7 +473,8 @@ impl App {
         for p in self.tabs.iter_mut().flat_map(super::Tab::lists_mut).filter(|p| p.place.is_in_archive(file)) {
             let Place::Archive { inner, .. } = &mut p.place else { continue };
             let (folder, search) = super::place::archive_parts(inner);
-            let new = names.iter().find_map(|(a, b)| folder.strip_prefix(a.as_str()).filter(|r| r.is_empty() || r.starts_with('/')).map(|r| format!("{b}{r}")));
+            let below = |(a, b): &(String, String)| folder.strip_prefix(a.as_str()).filter(|r| r.is_empty() || r.starts_with('/')).map(|r| (a.len(), format!("{b}{r}")));
+            let new = names.iter().filter_map(below).max_by_key(|n| n.0).map(|n| n.1);
             if let Some(new) = new {
                 *inner = search.map_or_else(|| new.clone(), |q| format!("{new}{FIND}{q}"));
             }
@@ -1144,6 +1145,33 @@ mod tests {
         s.settle();
         assert_eq!(s.0.here().len(), 1);
         assert_eq!(s.0.here().path(0), keep);
+    }
+
+    #[test]
+    fn a_folder_and_what_is_in_it_get_new_names() {
+        let mut s = Stage::new("archive-nested-names", &["Set\\old\\old\\old.txt", "Set\\old\\keep.txt"]);
+        let file = pack(&s, "set.zip", "Set", None);
+        let files = |zip: &Path| {
+            let ctl = archive::Control { cancel: &Default::default(), progress: &|_, _, _| {} };
+            let mut all: Vec<String> = archive::list(zip, &ctl).unwrap().into_iter().filter(|e| !e.is_dir).map(|e| e.path).collect();
+            all.sort();
+            all
+        };
+        s.0.go(Place::Archive { file: file.clone(), inner: String::new() });
+        s.settle();
+        find(&mut s, "old");
+        s.0.here_mut().pick_all();
+        s.0.run(Cmd::BulkRename);
+        s.settle();
+        s.write(super::super::renaming::FIND, "old");
+        s.write(super::super::renaming::WITH, "new");
+        s.settle();
+        s.0.accept_dialog();
+        s.settle();
+        assert_eq!(files(&file), ["Set/new/keep.txt", "Set/new/new/new.txt"]);
+        s.0.undo();
+        s.settle();
+        assert_eq!(files(&file), ["Set/old/keep.txt", "Set/old/old/old.txt"]);
     }
 
     #[test]
