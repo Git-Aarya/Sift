@@ -116,12 +116,15 @@ pub fn find(
             }
             let Ok(f) = available(&p) else { continue };
             let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // Another name of the same file is no copy. Some network drives give every file the
+            // same number, which says nothing.
             if unsafe { GetFileInformationByHandle(handle(&f), &mut info) }.is_err()
-                || !seen.insert((
-                    info.dwVolumeSerialNumber,
-                    info.nFileIndexHigh,
-                    info.nFileIndexLow,
-                ))
+                || (info.nFileIndexHigh | info.nFileIndexLow) != 0
+                    && !seen.insert((
+                        info.dwVolumeSerialNumber,
+                        info.nFileIndexHigh,
+                        info.nFileIndexLow,
+                    ))
             {
                 continue;
             }

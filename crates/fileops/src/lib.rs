@@ -480,16 +480,16 @@ pub fn rename_all_with(
             let go_on = !done.is_multiple_of(32) || step(done, total);
             let tried = if go_on { rename(a, b, false) } else { Err(Error::Stopped) };
             if let Err(e) = tried {
+                // Another program can get in the way of this too. Then people have to know where
+                // their files are.
+                let mut left = vec![];
                 for (a, b) in history.into_iter().rev() {
-                    // Another program can get in the way of this too. Then people have to know
-                    // where their file is.
                     if rename(b, a, false).is_err() {
                         let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                        let text = format!("{e} “{}” couldn't get its name back and is called “{}” now.", name(a), name(b));
-                        return Err((i, Error::Other(text)));
+                        left.push(format!("“{}” couldn't get its name back and is called “{}” now.", name(a), name(b)));
                     }
                 }
-                return Err((i, e));
+                return Err((i, if left.is_empty() { e } else { Error::Other(format!("{e} {}", left.join(" "))) }));
             }
             history.push((a, b))
         }
@@ -1123,7 +1123,9 @@ fn copy_file(t: &Task, j: &Job) -> Result<Option<File>, Error> {
     } else {
         let result = unsafe { CopyFile2(&wide(&t.src)?, &wide(&tmp)?, Some(&params)) };
         if let Err(e) = result {
-            if !matches!(e.code().0 & 0xffff, 80 | 183) {
+            // Windows takes away what it began. Whatever has the real name by now belongs to
+            // somebody else.
+            if !direct && !matches!(e.code().0 & 0xffff, 80 | 183) {
                 let _ = dispose(&tmp, false);
             }
             j.not_done(cb.last);
@@ -2081,6 +2083,22 @@ mod tests {
             there.sort();
             assert_eq!(there, ["old", "one", "two"]);
             fs::remove_dir_all(&out).unwrap();
+        }
+    }
+
+    #[test]
+    fn half_a_copy_is_nothing() {
+        let t = Tmp::new();
+        let (from, to) = (t.0.join("from"), t.0.join("to"));
+        fs::create_dir(&to).unwrap();
+        for size in [1 << 20, 5 << 20] {
+            fs::write(&from, vec![7; size]).unwrap();
+            // It can be opened, but not read.
+            let held = File::open(&from).unwrap();
+            held.lock().unwrap();
+            let r = copy_to(&[(from.clone(), to.join("copy"))], &W);
+            assert_eq!((r.failed.len(), fs::read_dir(&to).unwrap().count()), (1, 0), "{size}");
+            drop(held);
         }
     }
 
