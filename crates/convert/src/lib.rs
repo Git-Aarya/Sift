@@ -279,6 +279,10 @@ pub fn convert(source: &Path, ext: &str, dest_dir: &Path, options: &Options, too
     let from = ext_of(source)?;
     let to = routes::normal(ext);
     let route = routes::route(&from, &to, tools).ok_or(Error::Unsupported)?;
+    if fs::metadata(source)?.len() == 0 {
+        // Every reader would call it damaged.
+        return Err(Error::Other("This file is empty, so there is nothing to convert.".into()));
+    }
     runtime();
     let temp = Temp::new(dest_dir)?;
     let mut files: Vec<Piece> = vec![std::path::absolute(source)?.into()];

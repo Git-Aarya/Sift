@@ -612,3 +612,14 @@ fn every_file_to_every_type() {
         }
     }
 }
+
+#[test]
+fn there_is_nothing_to_convert_in_an_empty_file() {
+    let d = Dir::new("empty");
+    for (name, ext) in [("a.png", "jpg"), ("b.csv", "json"), ("c.md", "html")] {
+        let p = d.file(name, b"");
+        let e = quiet(|c| convert(&p, ext, &d.0, &Options::default(), tools(), c)).unwrap_err();
+        assert!(e.to_string().contains("empty"), "{name}: {e}");
+    }
+    assert_eq!(fs::read_dir(&d.0).unwrap().count(), 3, "nothing is left behind");
+}
