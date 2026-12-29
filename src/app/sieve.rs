@@ -187,10 +187,12 @@ fn range(about: About, from: &str, to: &str) -> Option<String> {
 /// What is typed in the two fields for a filter that is there already.
 fn ends(about: About, text: &str) -> (String, String) {
     let v = value(text);
+    // Bare numbers mean bytes in a query and megabytes in the dialog.
+    let end = |s: &str| if about == About::Size && !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.') { format!("{s}b") } else { s.to_owned() };
     match (v.split_once(".."), v.strip_prefix('>'), v.strip_prefix('<')) {
-        (Some((a, b)), ..) => (if a == "1980" { String::new() } else { a.into() }, b.into()),
-        (_, Some(a), _) if about == About::Size => (a.into(), String::new()),
-        (.., Some(b)) if about == About::Size => (String::new(), b.into()),
+        (Some((a, b)), ..) => (if about == About::Date && a == "1980" { String::new() } else { end(a) }, end(b)),
+        (_, Some(a), _) if about == About::Size => (end(a), String::new()),
+        (.., Some(b)) if about == About::Size => (String::new(), end(b)),
         _ => Default::default(),
     }
 }
@@ -463,6 +465,15 @@ impl App {
 mod tests {
     use super::super::stage::Stage;
     use super::*;
+
+    #[test]
+    fn edit_byte_range() {
+        for text in ["size:1980..2000", "size:>15", "size:<400"] {
+            let (a, b) = ends(About::Size, text);
+            let edited = range(About::Size, &a, &b).unwrap();
+            assert_eq!(parse_query(&edited).size, parse_query(text).size);
+        }
+    }
 
     #[test]
     fn one_filter_at_a_time() {
