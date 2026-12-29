@@ -106,20 +106,27 @@ impl Space {
             }
         }
         let got = ix.contents(top, &parts, ROWS, |e| class_of(kind::of(e)), stop);
+        // A saturated sum means the index cannot give a reliable breakdown. Count on disk.
+        let total = got.kinds.iter().try_fold(0u64, |n, k| n.checked_add(k.size))?;
+        if total == u64::MAX {
+            return None;
+        }
         let mut all = parts.iter().zip(&got.parts).map(|(&id, (sum, class))| {
             let i = ix.info(id)?;
             Some(Block { dir: i.attrs & list::DIRECTORY != 0, path: i.path, size: sum.size, files: sum.files, class: (*class).min(CLASSES.len() as u8 - 1), kids: Vec::new() })
         });
         let mut blocks: Vec<Block> = all.by_ref().take(tops).map(Option::unwrap_or_default).collect();
         for (k, i) in all.zip(owner) {
-            if let Some(k) = k.filter(|k| k.size > 0) {
+            if let Some(k) = k {
                 blocks[i].size += k.size;
                 blocks[i].files += k.files;
-                blocks[i].kids.push(k);
+                if k.size > 0 {
+                    blocks[i].kids.push(k);
+                }
             }
         }
         let mut s = Space {
-            total: got.kinds.iter().map(|k| k.size).sum(),
+            total,
             files: got.kinds.iter().map(|k| k.files).sum(),
             online: got.online,
             classes: std::array::from_fn(|i| got.kinds[i].size),
@@ -743,6 +750,33 @@ mod tests {
         assert_eq!(s.largest[0], (root.join("films\\a.mp4"), 500));
         assert_eq!(s.largest.len(), 6);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn indexed_empty_children() {
+        let s = crate::app::stage::Stage::new("space-empty", &["mixed/a.txt", "mixed/b.txt"]);
+        std::fs::write(s.1.join("mixed/b.txt"), []).unwrap();
+        std::fs::write(s.1.join("mixed/a.txt"), [1]).unwrap();
+        let o = index::Options { dir: s.1.join("cache"), drives: vec![s.1.clone()], skip: vec![] };
+        let stop = AtomicBool::new(false);
+        index::update(&o, &stop, &mut |_| {}).unwrap();
+        let known = Space::from_index(&index::Index::open(&o.dir), &s.1, &stop).unwrap();
+        assert_eq!(known.blocks.iter().find(|b| b.name() == "mixed").unwrap().files, 2);
+    }
+
+    #[test]
+    fn oversized_index_blocks() {
+        let s = crate::app::stage::Stage::new("space-size", &["mixed/a.txt", "mixed/b.zip"]);
+        let root = s.1.join("mixed");
+        let o = index::Options { dir: s.1.join("cache"), drives: vec![root.clone()], skip: vec![] };
+        let stop = AtomicBool::new(false);
+        index::update(&o, &stop, &mut |_| {}).unwrap();
+        let file = std::fs::read_dir(&o.dir).unwrap().next().unwrap().unwrap().path();
+        let mut data = std::fs::read(&file).unwrap();
+        // The first column after the header holds the root size and both file sizes.
+        data[80..104].fill(255);
+        std::fs::write(file, data).unwrap();
+        assert!(Space::from_index(&index::Index::open(&o.dir), &root, &stop).is_none());
     }
 
     #[test]
