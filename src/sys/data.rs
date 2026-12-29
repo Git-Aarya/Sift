@@ -178,19 +178,19 @@ pub(super) unsafe fn fetch(d: &IDataObject, f: u16, index: i32) -> Option<Vec<u8
     let mut m = [either, TYMED_HGLOBAL, TYMED_ISTREAM].into_iter().find_map(|t| d.GetData(&etc(f, index, t)).ok())?;
     let out = match TYMED(m.tymed as i32) {
         TYMED_HGLOBAL => Some(bytes_of(m.u.hGlobal)),
-        TYMED_ISTREAM => m.u.pstm.as_ref().map(|s| {
+        TYMED_ISTREAM => m.u.pstm.as_ref().and_then(|s| {
             let _ = s.Seek(0, STREAM_SEEK_SET, None);
             let mut out = Vec::new();
             let mut buf = vec![0u8; 256 * 1024];
             loop {
                 let mut n = 0;
-                let r = s.Read(buf.as_mut_ptr() as *mut _, buf.len() as u32, Some(&mut n));
-                out.extend_from_slice(&buf[..n as usize]);
-                if n == 0 || r.is_err() {
-                    break;
+                // Half of something is worse than nothing.
+                s.Read(buf.as_mut_ptr() as *mut _, buf.len() as u32, Some(&mut n)).ok().ok()?;
+                out.extend_from_slice(&buf[..(n as usize).min(buf.len())]);
+                if n == 0 {
+                    break Some(out);
                 }
             }
-            out
         }),
         _ => None,
     };
@@ -257,7 +257,7 @@ pub fn read(d: &IDataObject, dropped: bool) -> Data {
                 return Data::Picture(png);
             }
         }
-        if let Some(url) = fetch(d, format(w!("UniformResourceLocatorW")), -1).map(|b| until_null(&wide_of(&b))).filter(|u| u.contains("://")) {
+        if let Some(url) = fetch(d, format(w!("UniformResourceLocatorW")), -1).map(|b| until_null(&wide_of(&b))).filter(|u| u.contains("://") && !u.contains(char::is_control)) {
             // Browsers put the title after the address.
             let title = text.and_then(|t| t.lines().map(str::trim).find(|l| !l.is_empty() && !l.contains("://")).map(String::from)).unwrap_or_default();
             return Data::Link { url, title };
@@ -279,7 +279,11 @@ unsafe fn dib_to_png(b: &[u8]) -> Option<Vec<u8>> {
     let (head, w, h) = (u32_at(0) as usize, i32_at(4), i32_at(8));
     let bits = u16::from_le_bytes([b[14], b[15]]) as u32;
     let (packed, used) = (u32_at(16), u32_at(32));
-    if w <= 0 || h == 0 || w > 32_000 || h.unsigned_abs() > 32_000 || head < 40 {
+    if w <= 0 || h == 0 || w > 32_000 || h.unsigned_abs() > 32_000 || w as u64 * h.unsigned_abs() as u64 > 150_000_000 || head < 40 {
+        return None;
+    }
+    // Only what isn't packed says how long it has to be. Windows would read beyond the end of the rest.
+    if packed != 0 && packed != 3 {
         return None;
     }
     // After a 40-byte BI_BITFIELDS header come three channel masks; indexed formats have a palette.
@@ -291,21 +295,19 @@ unsafe fn dib_to_png(b: &[u8]) -> Option<Vec<u8>> {
         let count = if used == 0 { 1usize << bits } else { (used as usize).min(256) };
         count.checked_mul(4)?
     } else {
-        0
+        // Colours that somebody recommends.
+        (used as usize).checked_mul(4)?
     };
     let offset = head.checked_add(masks)?.checked_add(colors)?;
     let data = b.get(offset..)?;
     let rows = h.unsigned_abs();
-    // Uncompressed DIBs (BI_RGB and BI_BITFIELDS) must hold all 4-byte-padded scanlines.
-    if packed == 0 || packed == 3 {
-        if bits == 0 || bits > 32 {
-            return None;
-        }
-        let stride = (w as u64).checked_mul(bits as u64)?.checked_add(31)? / 32 * 4;
-        let need = stride.checked_mul(rows as u64)?;
-        if (data.len() as u64) < need {
-            return None;
-        }
+    // All 4-byte-padded scanlines have to be there.
+    if bits == 0 || bits > 32 {
+        return None;
+    }
+    let stride = (w as u64).checked_mul(bits as u64)?.checked_add(31)? / 32 * 4;
+    if (data.len() as u64) < stride.checked_mul(rows as u64)? {
+        return None;
     }
     let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: -(rows as i32), biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
     let dc = CreateCompatibleDC(None);
@@ -332,7 +334,7 @@ unsafe fn dib_to_png(b: &[u8]) -> Option<Vec<u8>> {
 /// A name for text that was pasted into a folder, chosen by what it looks like.
 pub fn name_for(text: &str) -> (&'static str, String) {
     let t = text.trim();
-    let one = !t.contains('\n');
+    let one = !t.contains(char::is_control);
     if one && (t.starts_with("http://") || t.starts_with("https://")) && !t.contains(' ') {
         return ("url", format!("[InternetShortcut]\r\nURL={t}\r\n"));
     }
@@ -397,6 +399,8 @@ mod tests {
         for (t, ext) in [
             ("https://example.com/x?y=1", "url"),
             ("see https://example.com", "txt"),
+            // Nothing may get into the file of a link that way.
+            ("https://example.com\rIconFile=\\\\server\\share\\a.ico", "txt"),
             ("{\"a\": 1}", "json"),
             ("{ not json }", "txt"),
             ("# Title\n\n- one\n- two", "md"),

@@ -175,8 +175,9 @@ impl Loose {
 
     fn write(&self, d: Option<&IDataObject>, to: &Path, stop: &dyn Fn() -> bool, tell: &mut dyn FnMut(Progress, &Path), out: &mut Saved) {
         let mut p = Progress { total_files: self.list.iter().filter(|o| !o.dir).count() as u64, total_bytes: self.list.iter().filter_map(|o| o.size).fold(0, u64::saturating_add), ..Default::default() };
-        // Folders that get another name because there is one with theirs.
-        let mut tops: HashMap<OsString, PathBuf> = HashMap::new();
+        // Folders that get another name because there is one with theirs. Nothing for the ones that
+        // can't be made, which was said once.
+        let mut tops: HashMap<OsString, Option<PathBuf>> = HashMap::new();
         let mut last = Instant::now();
         for one in self.list.iter() {
             if stop() {
@@ -189,15 +190,21 @@ impl Loose {
             let deep = one.dir || rest.components().next().is_some();
             let place = if deep {
                 let folder = match tops.get(top) {
-                    Some(f) => f.clone(),
+                    Some(Some(f)) => f.clone(),
+                    Some(None) => {
+                        p.files += !one.dir as u64;
+                        continue;
+                    }
                     None => {
                         let f = fileops::free_name(&to.join(top));
                         if let Err(e) = std::fs::create_dir(&f) {
-                            out.failed.push((one.path.clone(), e.into()));
-                            return;
+                            out.failed.push((top.into(), e.into()));
+                            tops.insert(top.to_owned(), None);
+                            p.files += !one.dir as u64;
+                            continue;
                         }
                         out.made.push(f.clone());
-                        tops.insert(top.to_owned(), f.clone());
+                        tops.insert(top.to_owned(), Some(f.clone()));
                         f
                     }
                 };
@@ -316,7 +323,7 @@ impl Read for Stream {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         let mut n = 0;
         let r = unsafe { self.0.Read(b.as_mut_ptr() as *mut _, b.len() as u32, Some(&mut n)) };
-        r.ok().map(|_| n as usize).map_err(|_| io::Error::other(NOT_GIVEN))
+        r.ok().map(|_| (n as usize).min(b.len())).map_err(|_| io::Error::other(NOT_GIVEN))
     }
 }
 

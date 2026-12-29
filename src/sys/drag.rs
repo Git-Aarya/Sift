@@ -299,8 +299,10 @@ impl IDropTarget_Impl for Target_Impl {
             let may = *e;
             let done = if some { self.to.dropped(data::read(d, true), p.x, p.y, Held::from(keys)) } else { Effect::None };
             // Files are moved here, not by whoever is giving them away. Saying "moved" would make
-            // some programs delete their copy a second time.
-            *e = if done == Effect::Move { DROPEFFECT_NONE } else { allowed(done, may) };
+            // some programs delete their copy a second time, or before it was read. That goes as
+            // well for the ones that allow nothing but moving.
+            let said = allowed(done, may);
+            *e = if done == Effect::Move || said == DROPEFFECT_MOVE { DROPEFFECT_NONE } else { said };
         }
         Ok(())
     }
