@@ -833,9 +833,10 @@ impl App {
             return self.open_page(&link);
         }
         // Anything else that names a program or a protocol isn't followed.
-        let path = link.split(['#', '?']).next().unwrap_or_default();
-        let Some(dir) = dir.filter(|_| !path.is_empty() && !path.contains(':') && !path.starts_with(['/', '\\'])) else { return };
-        let to = dir.join(percent(path).replace('/', "\\"));
+        // What it says only counts once every sign is what it stands for.
+        let path = percent(link.split(['#', '?']).next().unwrap_or_default()).replace('/', "\\");
+        let Some(dir) = dir.filter(|_| is_beside(&path)) else { return };
+        let to = dir.join(path);
         self.go_where(to, "What this leads to isn\u{2019}t there.");
     }
 
@@ -1060,6 +1061,11 @@ impl App {
     }
 }
 
+/// Whether a link stays with the file it is in, and doesn't lead to another drive or computer.
+fn is_beside(path: &str) -> bool {
+    !path.is_empty() && !path.starts_with('\\') && !path.contains([':', '\0'])
+}
+
 /// Undoes the escapes in a link to a file.
 fn percent(s: &str) -> String {
     let b = s.as_bytes();
@@ -1100,5 +1106,11 @@ mod tests {
         assert_eq!(percent("100%"), "100%");
         assert_eq!(percent("%zz%4"), "%zz%4");
         assert_eq!(percent("%ff"), "%ff", "not text");
+        let goes = |link: &str| super::is_beside(&percent(link).replace('/', "\\"));
+        assert!(goes("notes/a.md") && goes("../b.md") && goes("a%20b.md"));
+        // Not to another computer or drive, and not into something hidden, however it is written.
+        for away in ["//server/share/x.md", "%5C%5Cserver%5Cshare%5Cx.md", "\\\\?\\C:\\x.md", "C:/x.md", "C%3A/x.md", "a.md:hidden", "/x.md", "a%00.md", ""] {
+            assert!(!goes(away), "{away}");
+        }
     }
 }
