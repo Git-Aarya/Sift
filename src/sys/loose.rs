@@ -63,7 +63,9 @@ impl Drop for Source {
                 }
             },
             Source::Copies(dir) => {
-                let _ = std::fs::remove_dir_all(dir);
+                // This can be the window's thread, and a virus scanner may still look at them.
+                let dir = std::mem::take(dir);
+                std::thread::spawn(move || longpath::clear(&dir));
             }
             _ => {}
         }
@@ -365,7 +367,7 @@ unsafe fn save_storage(s: &IStorage, to: &Path) -> Result<(), Error> {
     let done = s.CopyTo(None, None, &file).and_then(|_| file.Commit(STGC_DEFAULT.0 as u32));
     drop(file);
     done.map_err(|_| {
-        let _ = std::fs::remove_file(to);
+        longpath::clear(to);
         not_given()
     })
 }
@@ -391,7 +393,7 @@ fn pour(from: &mut dyn Read, to: &Path, go: &mut dyn FnMut(u64) -> bool) -> Resu
     };
     drop(file);
     if done.is_err() {
-        let _ = std::fs::remove_file(to);
+        longpath::clear(to);
     }
     done
 }
@@ -685,7 +687,11 @@ mod tests {
         assert!(copies.join("1").exists() && !copies.join("8").exists());
         let r = l.save(&dir, &|| false, &mut |_, _| {});
         check(&dir, &r);
-        assert!(!copies.exists());
+        let gone = || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            !copies.exists()
+        };
+        assert!((0..60).any(|_| gone()), "they are removed in the background");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
