@@ -190,7 +190,7 @@ impl App {
             Cmd::Delete | Cmd::Erase => self.delete(c == Cmd::Erase),
             Cmd::Undo => self.undo_last(),
             Cmd::Redo => self.redo(),
-            Cmd::NewFolder => self.make_folder(|_, _| {}),
+            Cmd::NewFolder => self.new_folder(),
             Cmd::NewFile => self.make_file("New text file.txt"),
             Cmd::FolderFrom => self.folder_from(),
             Cmd::Properties => self.properties(),

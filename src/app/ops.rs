@@ -12,7 +12,7 @@ use super::openers::By;
 use super::place::Place;
 use super::remote::Inner;
 use super::run::path_key;
-use super::undo::Change;
+use super::undo::{Change, PUTTING};
 use super::{thumbs, App, Focus, Rename};
 use crate::cmd::Cmd;
 use crate::helper::{Ask, Classic, Failure, Handler, Outcome, Role, Tell};
@@ -262,7 +262,11 @@ impl App {
 
     // Copying and moving
 
-    pub fn transfer(&mut self, mut from: Vec<PathBuf>, to: PathBuf, moving: bool) {
+    pub fn transfer(&mut self, from: Vec<PathBuf>, to: PathBuf, moving: bool) {
+        self.transfer_then(from, to, moving, App::transferred);
+    }
+
+    fn transfer_then(&mut self, mut from: Vec<PathBuf>, to: PathBuf, moving: bool, then: impl FnOnce(&mut App, String, bool, PathBuf, Outcome) + 'static) {
         let key = path_key(&to);
         if moving {
             from.retain(|p| p.parent().is_none_or(|d| path_key(d) != key));
@@ -281,7 +285,7 @@ impl App {
             if moving {
                 app.touch(&dirs);
             }
-            app.transferred(done, moving, dest, o);
+            then(app, done, moving, dest, o);
         });
         self.job_classic(id, if moving { Classic::Move } else { Classic::Copy }, pairs);
     }
@@ -471,10 +475,25 @@ impl App {
 
     // New things
 
+    /// Shows something new in the list it was made in, ready for a name of its own.
+    fn name_new(&mut self, id: u32, p: &Path) {
+        self.want_paths(&[p.to_path_buf()]);
+        if let Some(pane) = self.pane_by_id(id).filter(|pane| pane.place.folder() == p.parent()) {
+            pane.want_rename = true;
+        }
+    }
+
     /// Creates a folder in a pane's folder and starts naming it.
-    pub fn make_folder(&mut self, then: impl FnOnce(&mut App, PathBuf) + Send + 'static) {
+    pub fn new_folder(&mut self) {
+        let id = self.here().id;
+        self.make_folder(move |app, p| {
+            app.name_new(id, &p);
+            app.did("creating a folder", Change::New(vec![p]));
+        });
+    }
+
+    fn make_folder(&mut self, then: impl FnOnce(&mut App, PathBuf) + Send + 'static) {
         let p = self.here();
-        let id = p.id;
         let Place::Folder(dir) = p.place.clone() else {
             return if p.caps.make_dir { self.make_remote_folder() } else { self.warn("New folders can't be made here.") };
         };
@@ -484,14 +503,7 @@ impl App {
                 std::fs::create_dir(&p).map(|_| p).map_err(|e| (fileops::Error::from(e), dir))
             },
             move |app, r| match r {
-                Ok(p) => {
-                    app.want_paths(std::slice::from_ref(&p));
-                    if let Some(pane) = app.pane_by_id(id) {
-                        pane.want_rename = true;
-                    }
-                    app.did("creating a folder", Change::New(vec![p.clone()]));
-                    then(app, p);
-                }
+                Ok(p) => then(app, p),
                 Err((fileops::Error::Denied, dir)) => {
                     let p = fileops::free_name(&dir.join("New folder"));
                     app.as_admin("Windows doesn't let you create folders here.", Classic::NewFolder, vec![(p.clone(), p)]);
@@ -501,12 +513,22 @@ impl App {
         );
     }
 
-    /// Puts the selection into a new folder.
+    /// Puts the selection into a new folder. That gets its name once everything is in there, so that
+    /// nothing is still on the way to a folder that is called something else by now.
     pub fn folder_from(&mut self) {
-        let files = self.chosen_on_disk();
+        let (files, id) = (self.chosen_on_disk(), self.here().id);
         self.make_folder(move |app, to| {
-            // Undone in one go: the files go back, and then the folder.
-            app.transfer(files, to, true);
+            app.transfer_then(files, to, true, move |app, _, _, to, o| {
+                app.say_failures("Some files couldn't be moved", &o);
+                app.name_new(id, &to);
+                let all: Vec<(PathBuf, PathBuf)> = o.done.into_iter().chain(o.merged).collect();
+                if all.is_empty() {
+                    return app.did("creating a folder", Change::New(vec![to]));
+                }
+                // Undone in one go: the files go back, and the folder goes with them.
+                let what = format!("{PUTTING}{} into a new folder", things(&all.iter().map(|p| p.0.clone()).collect::<Vec<_>>()));
+                app.did_making(what, Change::Moved(all), vec![to]);
+            });
         });
     }
 
@@ -525,10 +547,7 @@ impl App {
             },
             move |app, r| match r {
                 Ok(p) => {
-                    app.want_paths(std::slice::from_ref(&p));
-                    if let Some(pane) = app.pane_by_id(id) {
-                        pane.want_rename = true;
-                    }
+                    app.name_new(id, &p);
                     app.did("creating a file", Change::New(vec![p]));
                 }
                 Err(e) => app.warn(e.to_string()),
@@ -985,6 +1004,31 @@ pub fn terminal(chosen: &str, dir: &Path) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_folder_gets_its_name_last() {
+        let mut s = crate::app::stage::Stage::new("folder-from", &["a", "b", "c"]);
+        s.keys("Home Shift+Down Ctrl+G");
+        s.until(|a| a.rename.is_some());
+        // Nothing is on its way there any more, and nothing leads to the name it has until now.
+        assert_eq!(s.on_disk(), ["New folder\\a = a", "New folder\\b = b", "c = c"]);
+        assert!(s.0.toasts.is_empty());
+        "Trip".chars().for_each(|c| s.0.typed(c));
+        s.keys("Enter");
+        s.settle();
+        assert_eq!(s.on_disk(), ["Trip\\a = a", "Trip\\b = b", "c = c"]);
+        // Taken back and done again in one go.
+        let before = ["a = a", "b = b", "c = c"];
+        for _ in 0..2 {
+            s.keys("Ctrl+Z");
+            s.settle();
+            assert_eq!((s.on_disk().iter().map(|f| &**f).collect::<Vec<_>>(), s.1.join("Trip").exists()), (before.to_vec(), false));
+            s.keys("Ctrl+Y");
+            s.settle();
+            assert_eq!(s.on_disk(), ["Trip\\a = a", "Trip\\b = b", "c = c"]);
+        }
+        assert!(!s.1.join("New folder").exists());
+    }
 
     #[test]
     fn editor_checks_folder_on_worker() {

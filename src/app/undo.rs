@@ -120,6 +120,8 @@ struct Since {
 const MOST: usize = 60;
 /// How a step starts that made something which doesn't have a name of its own yet.
 const CREATING: &str = "creating a ";
+/// The same for a new folder that things went into right away.
+pub const PUTTING: &str = "putting ";
 /// Looking at more files than this again isn't worth the time and memory.
 const MOST_MARKS: usize = 20_000;
 
@@ -169,13 +171,19 @@ impl App {
         let past = self.past(what.into(), change);
         // A new folder gets its name right after it was made. That is one thing, not two.
         let named = match (&past.change, self.undo.last()) {
-            (Change::Renamed(v), Some(Past { what, change: Change::New(n), .. })) if what.starts_with(CREATING) => match &v[..] {
-                [(from, to)] if n[..] == [from.clone()] => Some(to.clone()),
+            (Change::Renamed(v), Some(last)) => match (&v[..], &last.change) {
+                ([(from, to)], Change::New(n)) if last.what.starts_with(CREATING) && n[..] == [from.clone()] => Some((from.clone(), to.clone())),
+                ([(from, to)], Change::Moved(_)) if last.what.starts_with(PUTTING) && last.made[..] == [from.clone()] => Some((from.clone(), to.clone())),
                 _ => None,
             },
             _ => None,
         };
-        if let (Some(to), Some(last)) = (named, self.undo.last_mut()) {
+        if let (Some((from, to)), Some(last)) = (named, self.undo.last_mut()) {
+            if let Change::Moved(v) = &mut last.change {
+                v.iter_mut().for_each(|p| if let Ok(rest) = p.1.strip_prefix(&from) { p.1 = to.join(rest) });
+                last.made = vec![to];
+                return;
+            }
             last.what = format!("creating {}", things(std::slice::from_ref(&to)));
             last.change = Change::New(vec![to]);
             // What it was like right after it was made is what counts, if that is known already.
