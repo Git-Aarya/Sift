@@ -367,6 +367,41 @@ fn drawings() {
     assert!(fs::read(one(&svg, "ico")).unwrap().len() > 500);
 }
 
+/// Pages that mix colours on their own arrive without paper, which nobody can read on a dark window.
+#[test]
+fn pdf_paper_is_white() {
+    let d = Dir::new("pdf-paper");
+    for (name, group) in [("plain", ""), ("mixed", "/Group<</S/Transparency/CS/DeviceRGB>>"), ("alone", "/Group<</S/Transparency/CS/DeviceRGB/I true>>")] {
+        let draw = "/G gs 0 0 1 rg 20 20 40 40 re f";
+        let mut b = b"%PDF-1.4\n".to_vec();
+        let mut at = vec![];
+        for (i, body) in [
+            "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+            "<</Type/Pages/Count 1/Kids[3 0 R]>>".into(),
+            format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Contents 4 0 R/Resources<</ExtGState<</G<</ca 0.5>>>>>>{group}>>"),
+            format!("<</Length {}>>stream\n{draw}\nendstream", draw.len()),
+        ]
+        .iter()
+        .enumerate()
+        {
+            at.push(b.len());
+            b.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).bytes());
+        }
+        let x = b.len();
+        b.extend(b"xref\n0 5\n0000000000 65535 f \n");
+        at.iter().for_each(|a| b.extend(format!("{a:010} 00000 n \n").bytes()));
+        b.extend(format!("trailer <</Size 5/Root 1 0 R>>\nstartxref\n{x}\n%%EOF").bytes());
+        let p = d.0.join(format!("{name}.pdf"));
+        fs::write(&p, b).unwrap();
+        let l = look(&p, 200, 100, 0).unwrap();
+        assert_eq!((l.w, l.h), (200, 100));
+        let dot = |x: u32, y: u32| { let i = ((y * l.w + x) * 4) as usize; <[u8; 4]>::try_from(&l.px[i..i + 4]).unwrap() };
+        assert_eq!(dot(150, 20), [255; 4], "{name}: the paper");
+        let [blue, _, red, alpha] = dot(40, 60);
+        assert!(blue == 255 && (120..136).contains(&red) && alpha == 255, "{name}: half blue on white, {:?}", dot(40, 60));
+    }
+}
+
 #[test]
 fn pdfs() {
     let d = Dir::new("pdfs");

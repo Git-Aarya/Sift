@@ -8,7 +8,7 @@ use windows::Data::Pdf::PdfDocument;
 use windows::Foundation::{PropertyType, PropertyValue};
 use windows::Graphics::Imaging::*;
 use windows::Storage::Streams::InMemoryRandomAccessStream;
-use windows::Win32::Graphics::Direct2D::Common::D2D_COLOR_F;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_COLOR_F};
 use windows::Win32::System::WinRT::Pdf::{PdfCreateRenderer, PDF_RENDER_PARAMS};
 
 use super::{bad, bare, canvas, ext_of, page_note, pdf, routes, stream, svg, Control, Error, Options, Piece, Quality, Result};
@@ -403,7 +403,11 @@ fn render(doc: &PdfDocument, page: u32, size: impl Fn(f32, f32) -> f32) -> Resul
     let (w, h) = (side(z.Width), side(z.Height));
     let white = D2D_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
     let how = PDF_RENDER_PARAMS { DestinationWidth: w, DestinationHeight: h, BackgroundColor: white, IgnoreHighContrast: true, ..Default::default() };
-    let data = canvas::draw(w, h, |ctx, device| unsafe { PdfCreateRenderer(device)?.RenderPageToDeviceContext(&page, ctx, Some(&how)) })?;
+    let data = canvas::draw(w, h, |ctx, device| unsafe {
+        // Windows leaves the paper out when anything on the page is see-through.
+        ctx.Clear(Some(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }));
+        PdfCreateRenderer(device)?.RenderPageToDeviceContext(&page, ctx, Some(&how))
+    })?;
     Ok(Pixels { w, h, data })
 }
 
