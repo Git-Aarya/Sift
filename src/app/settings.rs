@@ -35,6 +35,18 @@ pub const PAGES: [(u8, &str, char); 11] = [
     (9, "About", glyph::INFO),
 ];
 
+/// One of the settings, as something to search for.
+pub struct Setting {
+    pub page: u8,
+    /// The name of the page.
+    pub part: &'static str,
+    pub glyph: char,
+    pub title: String,
+    /// What shows it alone when it is typed into the search on the page.
+    pub find: String,
+    pub words: String,
+}
+
 /// What the index says about itself.
 #[derive(Clone, Copy)]
 pub struct IndexFacts {
@@ -45,6 +57,31 @@ pub struct IndexFacts {
 
 impl App {
     /// Shows a topic. Leafing through them doesn't fill the history.
+    /// Every single setting, for searching. Shortcuts and types of files are found elsewhere.
+    pub fn list_settings(&mut self) -> Vec<Setting> {
+        let page = std::mem::take(&mut self.form);
+        // Nothing is drawn while something that isn't there is looked for.
+        self.form.seek = "\u{1}".into();
+        let mut all: Vec<Setting> = Vec::new();
+        for (n, part, glyph) in PAGES {
+            all.push(Setting { page: n, part: "Settings", glyph, title: part.into(), find: String::new(), words: "settings options".into() });
+            if matches!(n, 6 | super::openers::PAGE) {
+                continue;
+            }
+            self.form.listen = Some(Vec::new());
+            self.settings_part(n);
+            for (head, name, words) in self.form.listen.take().unwrap_or_default() {
+                // Rows without a name of their own only list words that fit them.
+                let title = if name.chars().next().is_some_and(char::is_uppercase) { name } else { head.clone() };
+                if !title.is_empty() && !all.iter().any(|s| s.page == n && s.title == title) {
+                    all.push(Setting { page: n, part, glyph, find: title.clone(), title, words: format!("{words} {} {}", head.to_lowercase(), part.to_lowercase()) });
+                }
+            }
+        }
+        self.form = page;
+        all
+    }
+
     pub fn open_settings(&mut self, n: u8) {
         if !matches!(self.here().place, Place::Settings(_)) {
             return self.go(Place::Settings(n));

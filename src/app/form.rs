@@ -98,6 +98,8 @@ pub struct Form {
     /// The heading that rows belong to, and whether it still has to be drawn.
     head: String,
     head_waits: bool,
+    /// The heading, name and words of every row, while they are only being listed.
+    pub listen: Option<Vec<(String, String, String)>>,
     /// The page a heading comes from, while all of them are being searched.
     pub part: &'static str,
     /// Space that the open card still needs below its last row.
@@ -214,6 +216,10 @@ impl App {
     /// Whether a row is left out because someone is looking for something else. Its heading counts
     /// as well, so "sidebar" finds everything about it.
     pub fn f_skip(&mut self, words: &[&str]) -> bool {
+        if let Some(heard) = &mut self.form.listen {
+            heard.push((self.form.head.clone(), words.first().copied().unwrap_or_default().into(), words.join(" ").to_lowercase()));
+            return true;
+        }
         if self.form.seek.is_empty() {
             return false;
         }

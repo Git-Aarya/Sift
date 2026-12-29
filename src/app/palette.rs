@@ -101,6 +101,8 @@ pub struct Palette {
     waiting: bool,
     /// There is no index to search yet.
     blind: bool,
+    /// Every setting, once something was typed.
+    settings: Option<Vec<super::settings::Setting>>,
     /// When to ask the accounts.
     ask_at: Option<f64>,
     /// Enter was pressed before the answer was there.
@@ -137,6 +139,8 @@ pub struct Programs {
 enum What {
     Run(Cmd),
     Script(usize),
+    /// A page of the settings, and what to look for there.
+    Setting(u8, String),
     Program(PathBuf),
     Go(Place),
     Workspace(usize),
@@ -183,6 +187,7 @@ impl What {
             (What::Program(a), What::Program(b)) => a == b,
             (What::Run(a), What::Run(b)) => a == b,
             (What::Script(a), What::Script(b)) => a == b,
+            (What::Setting(a, x), What::Setting(b, y)) => a == b && x == y,
             (What::Go(a), What::Go(b)) => a == b,
             (What::Tab(a), What::Tab(b)) | (What::Workspace(a), What::Workspace(b)) => a == b,
             (What::Remote(a, x), What::Remote(b, y)) => a == b && x.id == y.id,
@@ -561,6 +566,7 @@ impl App {
             cancel: Default::default(),
             waiting: false,
             blind: false,
+            settings: None,
             ask_at: None,
             hurry: None,
             scroll: Scroll::default(),
@@ -703,7 +709,7 @@ impl App {
         // Until there is something new, what was found for the letters before stays on screen.
         if commands {
             p.far.clear();
-            p.waiting = false;
+            (p.total, p.blind, p.waiting) = (0, false, false);
             return self.merge();
         }
         let typed = if is_path(&text) { Place::typed(&text, here.as_deref()) } else { None };
@@ -790,6 +796,12 @@ impl App {
     /// Commands and places that match, the best group first.
     fn nearby(&mut self) -> Vec<Row> {
         self.refresh_side();
+        if self.palette.as_ref().is_some_and(|p| p.settings.is_none() && p.pick.is_none() && !p.field.text.trim().is_empty()) {
+            let all = self.list_settings();
+            if let Some(p) = &mut self.palette {
+                p.settings = Some(all);
+            }
+        }
         let Some(p) = &self.palette else { return Vec::new() };
         let text = p.field.text.trim().to_lowercase();
         let commands = p.only == Only::Commands || text.starts_with('>');
@@ -929,8 +941,23 @@ impl App {
             programs.truncate(4);
         }
 
+        let mut settings: Vec<Row> = Vec::new();
+        if p.pick.is_none() && !typed.is_empty() && !text.contains(':') && matches!(p.only, Only::All | Only::Commands) {
+            for s in p.settings.iter().flatten() {
+                let mut r = Row::new(What::Setting(s.page, s.find.clone()), s.title.clone(), s.glyph, "Settings");
+                r.keys = s.part.into();
+                settings.extend(good(r, &s.words));
+            }
+            settings.sort_by_key(|r| -r.score);
+            if !commands {
+                // Among everything else, only those that are called like that.
+                settings.retain(|r| !r.marks.is_empty());
+                settings.truncate(3);
+            }
+        }
+
         // The app's own commands go first when something else has the same name.
-        let mut groups = [orders, places, programs];
+        let mut groups = [orders, places, settings, programs];
         groups.sort_by_key(|g| std::cmp::Reverse(g.first().map_or(i32::MIN, |r| r.score)));
         groups.into_iter().flatten().collect()
     }
@@ -1070,6 +1097,10 @@ impl App {
         match what {
             What::Run(c) => self.run(c),
             What::Script(i) => self.run_saved_script(i),
+            What::Setting(n, find) => {
+                self.open_settings(n);
+                self.form.set("find", &find);
+            }
             What::Program(p) => {
                 if let Some(name) = self.programs.list.iter().find(|q| q.1 == p).map(|q| q.0.clone()) {
                     self.cfg.launched(&name);
@@ -1572,6 +1603,40 @@ mod tests {
         a.palette.as_mut().unwrap().rows.swap(0, 1);
         a.menu_click(Wid::Menu(0, 4)); // Move to
         assert_eq!(a.palette.as_ref().unwrap().pick.as_ref().unwrap().skip[0], s.1.join("one"));
+    }
+
+    #[test]
+    fn settings_by_name() {
+        let mut s = crate::app::stage::Stage::new("palette-settings", &["a.txt"]);
+        s.settle();
+        s.frame();
+        s.0.run(Cmd::Search);
+        "dark mode".chars().for_each(|c| s.0.typed(c));
+        s.settle();
+        let find = |s: &crate::app::stage::Stage| s.0.palette.as_ref().unwrap().rows.iter().position(|r| r.head == "Settings");
+        let i = find(&s).unwrap();
+        let p = s.0.palette.as_mut().unwrap();
+        assert_eq!((p.rows[i].title.as_str(), p.rows[i].keys.as_str()), ("Dark or light mode", "Appearance"));
+        p.focus_result(i);
+        s.keys("Enter");
+        s.frame();
+        assert_eq!((s.0.here().place.clone(), s.0.form.text("find")), (Place::Settings(1), "Dark or light mode".into()));
+        // Every page is among them, and most rows have a name of their own.
+        let all = s.0.list_settings();
+        assert!(super::super::settings::PAGES.iter().all(|p| all.iter().any(|s| s.title == p.1 && s.find.is_empty())));
+        assert!(all.len() > 60 && all.iter().all(|s| !s.title.is_empty()), "{}", all.len());
+        // Listing them leaves the page that is open alone.
+        assert_eq!(s.0.form.text("find"), "Dark or light mode");
+        // A word that only a note has doesn't push files out of the way.
+        s.0.run(Cmd::Search);
+        "a.txt".chars().for_each(|c| s.0.typed(c));
+        s.settle();
+        assert_eq!(find(&s), None);
+        // Among commands there are no files, so there are no results of a search either.
+        s.0.palette.as_mut().unwrap().total = 7;
+        s.0.palette.as_mut().unwrap().field.set(">nothing like that");
+        s.0.palette_changed();
+        assert!(s.0.palette.as_ref().unwrap().rows.is_empty());
     }
 
     #[test]
