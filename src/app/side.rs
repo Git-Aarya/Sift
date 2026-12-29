@@ -248,22 +248,44 @@ impl App {
     }
 
     /// Moves the keyboard on: from the files to the other side of a split view, to the sidebar,
-    /// and back again.
+    /// and back again. The filters above search results come before the files.
     pub fn next_focus(&mut self, back: bool) {
         if self.focus == Focus::Filter && !back {
             self.focus = Focus::Files;
             return;
         }
-        let t = &self.tabs[self.tab];
-        let stops = t.panes.len() + (self.side.area.h > 0.0) as usize;
-        let at = if self.focus == Focus::Side { t.panes.len() } else { t.active };
-        let to = (at + if back { stops - 1 } else { 1 }) % stops;
-        if to == t.panes.len() {
-            return self.focus_side();
+        #[derive(PartialEq)]
+        enum Stop {
+            Filters(u8),
+            Files(u8),
+            Side,
         }
-        self.leave_fields();
-        self.activate(to as u8);
-        self.focus = Focus::Files;
+        let t = &self.tabs[self.tab];
+        let first = |side: u8| self.pills.iter().find(|p| p.side == side).map(|p| p.id);
+        let mut stops: Vec<Stop> = Vec::new();
+        for side in 0..t.panes.len() as u8 {
+            stops.extend(first(side).map(|_| Stop::Filters(side)));
+            stops.push(Stop::Files(side));
+        }
+        if self.side.area.h > 0.0 {
+            stops.push(Stop::Side);
+        }
+        let now = if self.focus == Focus::Side { Stop::Side } else { self.pill_at().map_or(Stop::Files(t.active as u8), |p| Stop::Filters(p.side)) };
+        let at = stops.iter().position(|s| *s == now).unwrap_or(0);
+        match stops[(at + if back { stops.len() - 1 } else { 1 }) % stops.len()] {
+            Stop::Side => return self.focus_side(),
+            Stop::Files(side) => {
+                self.leave_fields();
+                self.activate(side);
+                self.focus = Focus::Files;
+            }
+            Stop::Filters(side) => {
+                let id = first(side).unwrap_or_default();
+                self.leave_fields();
+                self.activate(side);
+                (self.focus, self.ui.focus) = (Focus::Form, id);
+            }
+        }
         self.ui.show_focus = true;
     }
 

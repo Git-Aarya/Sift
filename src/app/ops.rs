@@ -443,8 +443,10 @@ impl App {
         self.work.run(
             move || {
                 let p = fileops::free_name(&dir.join(&name));
-                // Word and PowerPoint start from an empty file. Excel wants a real workbook.
-                let body = if name.ends_with(".xlsx") { convert::blank_workbook() } else { Vec::new() };
+                // Programs can say what a new file of theirs starts with. Many begin with an empty
+                // one, but Excel can't open that.
+                let own = p.extension().and_then(|e| crate::sys::fresh::body(&e.to_string_lossy().to_lowercase())).filter(|b| !b.is_empty());
+                let body = own.unwrap_or_else(|| if name.ends_with(".xlsx") { convert::blank_workbook() } else { Vec::new() });
                 std::fs::write(&p, body).map(|_| p).map_err(fileops::Error::from)
             },
             move |app, r| match r {

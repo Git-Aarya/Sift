@@ -506,7 +506,11 @@ impl App {
         let cols = if details { columns(p, cfg, r.w - 12.0) } else { Vec::new() };
         if details {
             let head = r.cut_top(33.0);
-            draw_head(ui, side, p, head, &cols);
+            let held = match grab {
+                super::Grab::Head { side: s, id, moved: true, .. } if *s == side => Some(*id),
+                _ => None,
+            };
+            draw_head(ui, side, p, head, &cols, held);
         }
         p.area = r;
         if let State::Failed { title, text, fix } = &p.state {
@@ -669,7 +673,7 @@ pub fn marquee(a: (f32, f32), b: (f32, f32)) -> Rect {
     Rect::new(a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs())
 }
 
-fn draw_head(ui: &mut Ui, side: u8, p: &Pane, r: Rect, cols: &[Col]) {
+fn draw_head(ui: &mut Ui, side: u8, p: &Pane, r: Rect, cols: &[Col], held: Option<Column>) {
     let c = ui.t.border;
     ui.c.line_h(r.x, r.bottom() - 1.0, r.w, c);
     let x0 = r.x + 6.0;
@@ -678,7 +682,12 @@ fn draw_head(ui: &mut Ui, side: u8, p: &Pane, r: Rect, cols: &[Col]) {
         let b = Rect::new(x0 + c.x - 8.0, r.y + 3.0, c.w - 2.0, r.h - 7.0);
         let id = Wid::Head(side, i as u8);
         ui.hit(id, b);
-        ui.wash(id, b, 6.0);
+        if held == Some(c.id) {
+            let c = ui.t.select;
+            ui.c.round(b, 6.0, c);
+        } else if held.is_none() {
+            ui.wash(id, b, 6.0);
+        }
         let on = p.view.sort == c.id && p.sets.is_empty();
         let g = ui.glow(id);
         let ink = if on { ui.t.text2 } else { ui.t.text3.mix(ui.t.text2, g) };

@@ -25,6 +25,9 @@ pub fn path_key(p: &Path) -> String {
 impl App {
     /// Runs a command from a button, so that menus open right below it.
     pub fn run_from(&mut self, c: Cmd, id: Wid) {
+        if c == Cmd::NewMenu {
+            self.find_new_kinds();
+        }
         let from = self.ui.rect_of(id).unwrap_or_default();
         let items = match c {
             Cmd::NewMenu => self.new_items(),
@@ -260,6 +263,9 @@ impl App {
             Cmd::AsColumns => self.show_columns(),
             Cmd::Bigger | Cmd::Smaller => self.resize_icons(c == Cmd::Bigger),
             Cmd::NewMenu | Cmd::SortMenu | Cmd::ViewMenu | Cmd::ColumnMenu | Cmd::MoreMenu => {
+                if c == Cmd::NewMenu {
+                    self.find_new_kinds();
+                }
                 let items = match c {
                     Cmd::NewMenu => self.new_items(),
                     Cmd::SortMenu => self.sort_items(),
@@ -288,6 +294,7 @@ impl App {
             }
             Cmd::ContextMenu => {
                 self.find_tools();
+                self.find_new_kinds();
                 let items = if self.here().picked.count > 0 { self.file_items() } else { self.blank_items() };
                 self.menu_by_cursor(items);
             }

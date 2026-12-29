@@ -430,15 +430,24 @@ impl App {
 
     pub fn new_items(&self) -> Vec<Item> {
         let make = |label: &str, glyph: char, name: &'static str| Item::new(label, glyph, move |app| app.make_file(name));
-        vec![
+        let mut out = vec![
             self.item(Cmd::NewFolder),
             make("Text file", glyph::PAGE, "New text file.txt").line().keys(self.keys.label(Cmd::NewFile)),
             make("Markdown document", glyph::DOCUMENT, "New document.md"),
             make("Word document", glyph::DOCUMENT, "New document.docx"),
             make("Excel workbook", glyph::LIST, "New workbook.xlsx"),
             make("PowerPoint presentation", glyph::CHART, "New presentation.pptx"),
-            Item::new("Other file\u{2026}", glyph::ADD, |app| app.make_file("New file")),
-        ]
+        ];
+        // What the programs here can start with, such as an empty database.
+        for (i, (label, ext)) in self.new_kinds.iter().flatten().take(12).enumerate() {
+            let sign = if crate::sys::kind::of(ext.as_bytes()) == Kind::Archive { glyph::ZIP } else { glyph::PAGE };
+            let name = format!("New {label}.{ext}");
+            let name = if fileops::name_problem(&name).is_none() { name } else { format!("New file.{ext}") };
+            let item = Item::new(label.as_str(), sign, move |app| app.make_file(&name));
+            out.push(if i == 0 { item.line() } else { item });
+        }
+        out.push(Item::new("Other file\u{2026}", glyph::ADD, |app| app.make_file("New file")).line());
+        out
     }
 
     pub fn sort_items(&self) -> Vec<Item> {
@@ -502,8 +511,10 @@ impl App {
                     if on {
                         app.cfg.columns.retain(|x| *x != c);
                     } else {
-                        app.cfg.columns.push(c);
-                        app.cfg.columns.sort_by_key(|c| Column::CHOICES.iter().position(|x| x == c));
+                        // Before the first one that usually comes after it. The others stay where they are.
+                        let usual = |c: Column| Column::CHOICES.iter().position(|x| *x == c);
+                        let at = app.cfg.columns.iter().position(|x| usual(*x) > usual(c)).unwrap_or(app.cfg.columns.len());
+                        app.cfg.columns.insert(at, c);
                     }
                     app.changed();
                 })
@@ -915,6 +926,27 @@ impl App {
 mod tests {
     use super::super::stage::Stage;
     use super::*;
+
+    #[test]
+    fn programs_add_to_the_new_menu() {
+        let mut s = Stage::new("new-menu", &["a.txt"]);
+        let before = s.0.new_items().len();
+        s.0.new_kinds = Some(vec![("Drawing 1/2".into(), "zqd".into()), ("ZIP archive".into(), "zip".into())]);
+        let items = s.0.new_items();
+        assert_eq!(items.len(), before + 2);
+        assert_eq!(items.iter().map(|i| &*i.label).skip(before - 1).collect::<Vec<_>>(), ["Drawing 1/2", "ZIP archive", "Other file\u{2026}"]);
+        // The label of the first one can't be a name.
+        for i in [before - 1, before] {
+            (items[i].run.clone().unwrap())(&mut s.0);
+            s.settle();
+            s.0.finish_rename(false);
+        }
+        for f in ["New ZIP archive.zip", "New file.zqd"] {
+            assert!(s.1.join(f).is_file(), "{f}");
+        }
+        let zip = std::fs::read(s.1.join("New ZIP archive.zip")).unwrap();
+        assert_eq!(zip.len(), crate::sys::fresh::body("zip").map_or(0, |b| b.len()));
+    }
 
     #[test]
     fn archive_menu_respects_default_apps() {

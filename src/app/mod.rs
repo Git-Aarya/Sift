@@ -163,6 +163,8 @@ pub enum Grab {
     PreviewEdge,
     PaneEdge,
     Column { side: u8, col: u8, from: f32, width: f32 },
+    /// The name of a column, to put it somewhere else.
+    Head { side: u8, id: crate::config::Column, at: f32, moved: bool },
     Tab { from: usize, at: f32, moved: bool },
     /// The edge of a column in the columns view.
     StripEdge { side: u8, n: u8 },
@@ -306,6 +308,8 @@ pub struct App {
     overflow: Vec<crate::cmd::Cmd>,
     /// What this PC can convert with, once somebody asked.
     tools: Option<Arc<convert::Tools>>,
+    /// Kinds of new files that other programs offer: what they are called, and their ending.
+    new_kinds: Option<Vec<(String, String)>>,
     pub acts: Vec<Act>,
     pub system_dark: bool,
     pub maximized: bool,
@@ -320,6 +324,8 @@ pub struct App {
     pub picked_at: f64,
     /// Where that bar is in this frame.
     pub bar: Option<gfx::Rect>,
+    /// The buttons above search results in this frame, from left to right.
+    pub pills: Vec<sieve::Pill>,
     /// Letters typed in quick succession, and when.
     pub jump: (String, f64),
     /// The filter has the keyboard, but the files were touched after it.
@@ -419,6 +425,7 @@ impl App {
             look: Default::default(),
             overflow: Vec::new(),
             tools: None,
+            new_kinds: None,
             acts: Vec::new(),
             system_dark,
             maximized: false,
@@ -428,6 +435,7 @@ impl App {
             asked: Vec::new(),
             picked_at: 0.0,
             bar: None,
+            pills: Vec::new(),
             jump: (String::new(), 0.0),
             on_rows: false,
             letters: None,
@@ -854,6 +862,7 @@ impl App {
             self.ui.focus = Wid::None;
         }
         self.form.clear();
+        self.pills.clear();
         self.bar = None;
         self.draw_panes(all);
         if self.cfg.status { self.draw_status(status); }

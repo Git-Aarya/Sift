@@ -10,7 +10,7 @@ use super::remote::Inner;
 use super::side::{gap_at, What};
 use super::{Act, App, Focus, Grab};
 use crate::cmd::{Cmd, Key};
-use crate::config::{Mode, Typing};
+use crate::config::{Column, Mode, Typing};
 use crate::sys::data::Data;
 use crate::sys::drag::Held;
 use crate::ui::field::Move;
@@ -35,6 +35,8 @@ pub enum Mouse {
 
 /// How far the mouse moves before a press becomes a drag.
 const SLOP: f32 = 5.0;
+/// After so many seconds without a letter, the next one starts another name to jump to.
+const PAUSE: f64 = 0.9;
 
 impl App {
     /// A point in the window as a point in a list's content.
@@ -153,6 +155,12 @@ impl App {
                     self.save_at = Some(self.ui.now + 0.8);
                 }
             }
+            Grab::Head { side, id, at, moved } => {
+                if moved || (x - at).abs() > SLOP {
+                    self.grab = Grab::Head { side, id, at, moved: true };
+                    self.move_column(side, id, x);
+                }
+            }
             Grab::Tab { from, at, moved } => {
                 if !moved && (x - at - self.strip.x(from)).abs() < SLOP {
                     return;
@@ -191,6 +199,28 @@ impl App {
     pub fn mouse_leave(&mut self) {
         if self.grab == Grab::None {
             self.ui.mouse = None;
+        }
+    }
+
+    /// Lets a column change places with the one next to it, once the mouse is past the middle of that.
+    fn move_column(&mut self, side: u8, id: Column, x: f32) {
+        let Some(p) = self.tabs[self.tab].panes.get(side as usize) else { return };
+        let cols = super::files::columns(p, &self.cfg, p.area.w - 12.0);
+        let Some(i) = cols.iter().position(|c| c.id == id) else { return };
+        let middle = |i: usize| Some(self.ui.rect_of(Wid::Head(side, i as u8 + 1))?.cx());
+        let to = if i > 0 && middle(i - 1).is_some_and(|m| x < m) {
+            i - 1
+        } else if i + 1 < cols.len() && middle(i + 1).is_some_and(|m| x > m) {
+            i + 1
+        } else {
+            return;
+        };
+        // Some that are chosen may not fit right now, so places are counted among all of them.
+        let all = &mut self.cfg.columns;
+        let place = |all: &[Column], id| all.iter().position(|c| *c == id);
+        if let (Some(from), Some(to)) = (place(all, id), place(all, cols[to].id)) {
+            all.remove(from);
+            all.insert(to, id);
         }
     }
 
@@ -336,6 +366,8 @@ impl App {
                 Wid::Blank(side) => {
                     self.activate(side);
                     self.here_mut().pick_none();
+                    // The menu opens when the button goes up.
+                    self.find_new_kinds();
                 }
                 _ => {}
             }
@@ -375,6 +407,15 @@ impl App {
                 if let Some((s, r)) = self.scroll_of(bar) {
                     let grab = s.grab(r, y);
                     self.grab = Grab::Bar { bar, grab };
+                }
+            }
+            // Its menu opens when the button goes up, and this takes a moment.
+            Wid::Do(Cmd::NewMenu) => self.find_new_kinds(),
+            // Only folders have columns that people choose, and names always come first.
+            Wid::Head(side, c) if c > 0 => {
+                let p = &self.tabs[self.tab].panes[side as usize];
+                if let (Place::Folder(_), Some(col)) = (&p.place, super::files::columns(p, &self.cfg, p.area.w - 12.0).get(c as usize - 1)) {
+                    self.grab = Grab::Head { side, id: col.id, at: x, moved: false };
                 }
             }
             Wid::SideEdge => self.grab = Grab::SideEdge,
@@ -504,6 +545,7 @@ impl App {
                     }
                     return;
                 }
+                Grab::Head { moved: true, .. } => return self.changed(),
                 Grab::Carry => return self.drop_carried(),
                 Grab::Order { list, row, moved: false, .. } => return self.open_row(list, row),
                 Grab::Tab { moved: true, .. } | Grab::Marquee { .. } | Grab::Bar { .. } | Grab::SideEdge | Grab::PreviewEdge | Grab::PaneEdge | Grab::StripEdge { .. } | Grab::Column { .. } | Grab::Text(_) | Grab::Slide(_) | Grab::Order { .. } | Grab::Look { .. } | Grab::Zoom => return,
@@ -811,8 +853,18 @@ impl App {
         if k == Key::new(0x20) && self.focus == Focus::Files && self.jumping() {
             return false;
         }
-        if self.dialogs.is_empty() && !k.ctrl && !k.alt && k.code == 0x09 && (matches!(self.focus, Focus::Files | Focus::Filter) && !self.here().place.is_page() || self.focus == Focus::Side) {
+        // It takes back a letter of that name, too, and right after the last one it does nothing.
+        if k == Key::new(0x08) && self.focus == Focus::Files && self.dialogs.is_empty() && self.cfg.typing == Typing::Jump && self.ui.now - self.jump.1 < PAUSE && self.jump.1 > 0.0 {
+            self.jump.0.pop();
+            self.jump.1 = self.ui.now;
+            return true;
+        }
+        let pill = self.pill_at().is_some();
+        if self.dialogs.is_empty() && !k.ctrl && !k.alt && k.code == 0x09 && (matches!(self.focus, Focus::Files | Focus::Filter) && !self.here().place.is_page() || self.focus == Focus::Side || pill) {
             self.next_focus(k.shift);
+            return true;
+        }
+        if self.pill_key(k) {
             return true;
         }
         let side = self.focus == Focus::Side && self.dialogs.is_empty();
@@ -842,7 +894,7 @@ impl App {
             // Plain keys belong to the text while something is being typed.
             if files || self.typing_in().is_none() || k.ctrl || k.alt || (0x70..=0x87).contains(&k.code) {
                 // The selected files aren't what someone in the sidebar is looking at.
-                if side && super::palette::needs_files(c) {
+                if (side || pill) && super::palette::needs_files(c) {
                     return true;
                 }
                 self.run(c);
@@ -874,6 +926,9 @@ impl App {
             0x5a if ctrl => on,
             // A text can only be pasted there, and files only in the folder.
             0x56 if ctrl => !matches!(self.clip(), Data::Text(_)),
+            // Selecting one by one.
+            0x20 if ctrl => true,
+            0x2d if !k.ctrl && !k.alt && !k.shift => true,
             0x2e if !k.ctrl && !k.alt => on || f.at_end(),
             0x20 | 0x23 | 0x24 if !k.ctrl && !k.alt => on,
             // Sideways there is only something in a grid.
@@ -915,6 +970,17 @@ impl App {
         let page = (p.area.h / p.flow.step.1.max(1.0)).floor().max(1.0) as i32 - 1;
         let at = p.cursor.unwrap_or(0).min(p.len() - 1);
         let fresh = p.cursor.is_none();
+        // Ctrl keeps what is selected, so files can be picked one by one: Ctrl and the arrow keys go
+        // to one, and with Space it is in or out. Insert does that, too, and goes on to the next.
+        if matches!((k.code, k.ctrl, k.shift, k.alt), (0x20, true, false, false) | (0x2d, false, false, false)) {
+            p.pick_toggle(at);
+            if k.code == 0x2d {
+                p.cursor = Some((at + 1).min(p.len() - 1));
+            }
+            p.reveal();
+            (self.ui.show_focus, self.picked_at, self.on_rows) = (true, self.ui.now, true);
+            return true;
+        }
         let to = match k.code {
             0x25 if p.flow.cols > 1 => p.flow.step(at, -1, 0),
             0x27 if p.flow.cols > 1 => p.flow.step(at, 1, 0),
@@ -1152,13 +1218,13 @@ impl App {
 
     /// Whether someone is typing a name to jump to it.
     fn jumping(&self) -> bool {
-        self.cfg.typing == Typing::Jump && !self.jump.0.is_empty() && self.ui.now - self.jump.1 < 0.9
+        self.cfg.typing == Typing::Jump && !self.jump.0.is_empty() && self.ui.now - self.jump.1 < PAUSE
     }
 
     /// Moves to the next name that starts with what was typed in quick succession.
     fn jump_to(&mut self, ch: char) {
         let now = self.ui.now;
-        if now - self.jump.1 > 0.9 {
+        if now - self.jump.1 > PAUSE {
             self.jump.0.clear();
         }
         self.jump.0.extend(ch.to_lowercase());
@@ -1194,6 +1260,72 @@ mod tests {
         a.sort_by(crate::config::Column::Name, Some(true));
         a.mouse_up(Mouse::Left, 0.0, 0.0, Mods::default());
         assert!(a.here().is_picked(2));
+    }
+
+    #[test]
+    fn columns_are_put_in_order_by_dragging() {
+        let mut s = super::super::stage::Stage::new("drag-column", &["a", "b"]);
+        s.0.cfg.columns = vec![Column::Modified, Column::Type, Column::Size];
+        s.frame();
+        let at = |s: &super::super::stage::Stage, i: u8| s.0.ui.rect_of(Wid::Head(0, i)).unwrap();
+        let (size, first) = (at(&s, 3), at(&s, 1));
+        let sort = (s.0.here().view.sort, s.0.here().view.down);
+        s.0.mouse_down(Mouse::Left, size.cx(), size.cy(), 1, Mods::default());
+        s.0.mouse_move(size.cx() - 3.0, size.cy());
+        s.frame();
+        assert_eq!(s.0.cfg.columns, [Column::Modified, Column::Type, Column::Size], "that could still be a click");
+        let mut x = size.cx();
+        while x > first.x + 4.0 {
+            x -= 7.0;
+            s.0.mouse_move(x, size.cy());
+            s.frame();
+        }
+        assert_eq!(s.0.cfg.columns, [Column::Size, Column::Modified, Column::Type]);
+        s.0.mouse_up(Mouse::Left, x, size.cy(), Mods::default());
+        assert_eq!((s.0.here().view.sort, s.0.here().view.down), sort, "a drag doesn't sort");
+        // A click still does.
+        s.frame();
+        let r = at(&s, 1);
+        s.0.mouse_down(Mouse::Left, r.cx(), r.cy(), 1, Mods::default());
+        s.0.mouse_up(Mouse::Left, r.cx(), r.cy(), Mods::default());
+        assert_eq!(s.0.here().view.sort, Column::Size);
+    }
+
+    #[test]
+    fn files_are_picked_one_by_one_with_keys() {
+        let mut s = super::super::stage::Stage::new("pick-keys", &["a", "b", "c", "d"]);
+        let picked = |s: &super::super::stage::Stage| s.0.here().chosen();
+        s.keys("Home Ctrl+Down Ctrl+Down Ctrl+Space");
+        assert_eq!(picked(&s), [0, 2]);
+        s.keys("Ctrl+Up Ctrl+Up Ctrl+Space");
+        assert_eq!(picked(&s), [2]);
+        s.keys("Insert Insert");
+        assert_eq!((picked(&s), s.0.here().cursor), (vec![0, 1, 2], Some(2)));
+        // While a name is being typed to narrow the list down, too.
+        s.0.typed('d');
+        assert_eq!(s.0.focus, Focus::Filter);
+        s.keys("Ctrl+Space");
+        assert_eq!((picked(&s).len(), &*s.0.here().filter.text), (0, "d"));
+    }
+
+    #[test]
+    fn a_typed_name_can_be_shortened() {
+        let mut s = super::super::stage::Stage::new("jump-back", &["alpha", "beta", "bus"]);
+        s.0.cfg.typing = Typing::Jump;
+        let here = s.0.here().place.clone();
+        s.0.go(Place::Home);
+        s.0.go(here.clone());
+        s.settle();
+        "bu".chars().for_each(|c| s.0.typed(c));
+        assert_eq!(s.0.here().chosen(), [2]);
+        s.keys("Backspace");
+        assert_eq!(s.0.jump.0, "b");
+        // One more than there are letters doesn't leave the folder.
+        s.keys("Backspace Backspace");
+        assert_eq!(s.0.here().place, here);
+        s.pass(2.0);
+        s.keys("Backspace");
+        assert_eq!(s.0.here().place, Place::Home);
     }
 
     #[test]

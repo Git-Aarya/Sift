@@ -13,8 +13,8 @@ use super::ops::capital;
 use super::pane::Pane;
 use super::place::Place;
 use super::world::World;
-use super::{parse_query, App};
-use crate::cmd::Cmd;
+use super::{parse_query, App, Focus};
+use crate::cmd::{Cmd, Key};
 use crate::sys::drives::Known;
 use crate::sys::fmt;
 use crate::ui::{glyph, Cursor, Wid};
@@ -50,6 +50,15 @@ const SIZES: [Choice; 5] = [
     ("Over 100 MB", "size:>100mb", glyph::CHART),
     ("Over 1 GB", "size:>1gb", glyph::CHART),
 ];
+
+/// A button in the row above the results, for the keyboard.
+#[derive(Clone, Copy)]
+pub struct Pill {
+    pub side: u8,
+    pub id: Wid,
+    /// It opens a menu.
+    opens: bool,
+}
 
 fn choices(about: About) -> &'static [Choice] {
     match about {
@@ -241,10 +250,15 @@ impl App {
     fn sift(&mut self, id: u32, change: impl FnOnce(&mut String, &mut Option<PathBuf>)) {
         let Some((mut text, mut within)) = self.searched(id) else { return };
         change(&mut text, &mut within);
+        // Whoever does this with keys can go on with the next filter.
+        let key = self.pill_at().filter(|_| self.ui.show_focus);
         if let Some(side) = self.tabs[self.tab].panes.iter().position(|p| p.id == id) {
             self.activate(side as u8);
         }
         self.go_in(id, Place::Search { text, within });
+        if let Some(p) = key {
+            (self.focus, self.ui.focus) = (Focus::Form, p.id);
+        }
     }
 
     /// The command: what can be chosen for the open search. Anywhere else it lists everything in
@@ -374,6 +388,41 @@ impl App {
 
     // The row above the results
 
+    /// Which button of that row has the keyboard.
+    pub fn pill_at(&self) -> Option<Pill> {
+        self.pills.iter().find(|p| p.id == self.ui.focus && self.focus == Focus::Form && self.dialogs.is_empty()).copied()
+    }
+
+    /// A key while a button of that row has the keyboard. Tab stops there once, and the arrow keys
+    /// do the rest. Returns whether it meant something there.
+    pub fn pill_key(&mut self, k: Key) -> bool {
+        let Some(at) = self.pill_at().filter(|_| !k.ctrl && !k.alt) else { return false };
+        let row: Vec<Wid> = self.pills.iter().filter(|p| p.side == at.side).map(|p| p.id).collect();
+        let i = row.iter().position(|id| *id == at.id).unwrap_or(0);
+        let to = match k.code {
+            0x25 => i.saturating_sub(1),
+            0x27 => (i + 1).min(row.len() - 1),
+            0x24 => 0,
+            0x23 => row.len() - 1,
+            0x26 => i,
+            0x0d | 0x20 => {
+                self.form_click(at.id);
+                return true;
+            }
+            0x28 if at.opens => {
+                self.form_click(at.id);
+                return true;
+            }
+            0x1b | 0x28 => {
+                self.focus = Focus::Files;
+                return true;
+            }
+            _ => return false,
+        };
+        (self.ui.focus, self.ui.show_focus) = (row[to], true);
+        true
+    }
+
     /// Draws the filters at the top of `r`. Returns how much room they took.
     pub fn draw_sieve(&mut self, side: u8, r: Rect) -> f32 {
         let id = self.tabs[self.tab].panes[side as usize].id;
@@ -382,14 +431,7 @@ impl App {
         self.ui.c.line_h(r.x, r.y + HIGH - 1.0, r.w, edge);
         let mut line = Rect::new(r.x + 9.0, r.y, r.w - 18.0, HIGH - 1.0);
         let kept = self.cfg.searches.iter().any(|s| s.text == text && s.within == within) || within.is_none() && super::side::SMART.iter().any(|s| s.1 == text);
-        if !kept && !text.is_empty() {
-            let b = line.cut_right(32.0).center(30.0, PILL);
-            let save = self.on(move |app| {
-                app.activate(side);
-                app.run(Cmd::SaveSearch);
-            });
-            self.ui.icon_button(save, b, glyph::SAVE, 14.0, "Save this search in the sidebar", true, false);
-        }
+        let save = (!kept && !text.is_empty()).then(|| line.cut_right(32.0).center(30.0, PILL));
         let get = |about| Some(apart(&text, about).1).filter(|s| !s.is_empty()).map(|s| said(about, &s));
         let place = match &within {
             Some(d) => self.names().title(&Place::Folder(d.clone())),
@@ -404,24 +446,37 @@ impl App {
         let label = if some > 0 { format!("Filters: {some}") } else { "Filters".into() };
         // The menu has the folders in it too, for when there isn't even room for two.
         if wide <= line.w || self.pill_width(&place) + self.pill_width(&label) <= line.w {
-            x += self.pill(x, line, &place, within.is_some(), "Where to look", move |app| app.where_items(id));
+            x += self.pill(side, x, line, &place, within.is_some(), "Where to look", move |app| app.where_items(id));
         }
         if wide > line.w {
-            self.pill(x, line, &label, some > 0, "Filters", move |app| app.sieve_items(id));
+            self.pill(side, x, line, &label, some > 0, "Filters", move |app| app.sieve_items(id));
+            self.pill_save(side, save);
             return HIGH;
         }
         for (name, about, now) in filters {
-            x += self.pill(x, line, now.as_deref().unwrap_or(name), now.is_some(), name, move |app| app.choice_items(id, about));
+            x += self.pill(side, x, line, now.as_deref().unwrap_or(name), now.is_some(), name, move |app| app.choice_items(id, about));
         }
         let on = !inside.is_empty();
         let b = Rect::new(x, line.cy() - PILL * 0.5, self.pill_width("Inside files") - 24.0, PILL);
         let look = self.on(move |app| app.toggle_inside(id));
         self.pill_back(look, b, on, "Look for the words inside files", "Inside files");
+        self.pills.push(Pill { side, id: look, opens: false });
         x = b.right() + 6.0;
         if some > 0 {
-            let clear = self.on(move |app| app.clear_sieve(id));
-            self.ui.icon_button(clear, Rect::new(x, line.cy() - PILL * 0.5, 28.0, PILL), glyph::CLOSE, 9.0, "Clear the filters", true, false);
+            let first = self.pills.iter().find(|p| p.side == side).map(|p| p.id);
+            let clear = self.on(move |app| {
+                // The keyboard can't stay on a button that goes away.
+                if let Some(first) = first.filter(|_| app.pill_at().is_some()) {
+                    app.ui.focus = first;
+                }
+                app.clear_sieve(id);
+            });
+            let b = Rect::new(x, line.cy() - PILL * 0.5, 28.0, PILL);
+            self.ui.icon_button(clear, b, glyph::CLOSE, 9.0, "Clear the filters", true, false);
+            self.pill_ring(clear, b);
+            self.pills.push(Pill { side, id: clear, opens: false });
         }
+        self.pill_save(side, save);
         HIGH
     }
 
@@ -432,7 +487,8 @@ impl App {
     }
 
     /// A button with a menu. Returns how much room it took.
-    fn pill(&mut self, x: f32, line: Rect, label: &str, on: bool, tip: &str, items: impl Fn(&App) -> Vec<Item> + 'static) -> f32 {
+    #[allow(clippy::too_many_arguments)]
+    fn pill(&mut self, side: u8, x: f32, line: Rect, label: &str, on: bool, tip: &str, items: impl Fn(&App) -> Vec<Item> + 'static) -> f32 {
         let w = self.pill_width(label);
         let b = Rect::new(x, line.cy() - PILL * 0.5, (w - 6.0).min(line.right() - x), PILL);
         let id = self.on_drop_down(b, items);
@@ -440,7 +496,27 @@ impl App {
         let ink = if on { self.ui.t.link } else { self.ui.t.text3 };
         self.ui.c.icon(glyph::DOWN, Rect::new(b.right() - 24.0, b.y, 14.0, b.h), 8.0, ink);
         self.ui.describe(id, |n| n.expanded = Some(false));
+        self.pills.push(Pill { side, id, opens: true });
         w
+    }
+
+    /// The button that keeps the search, at the end of the row.
+    fn pill_save(&mut self, side: u8, at: Option<Rect>) {
+        let Some(b) = at else { return };
+        let id = self.on(move |app| {
+            app.activate(side);
+            app.run(Cmd::SaveSearch);
+        });
+        self.ui.icon_button(id, b, glyph::SAVE, 14.0, "Save this search in the sidebar", true, false);
+        self.pill_ring(id, b);
+        self.pills.push(Pill { side, id, opens: false });
+    }
+
+    /// Shows which one has the keyboard.
+    fn pill_ring(&mut self, id: Wid, b: Rect) {
+        if self.focus == Focus::Form {
+            self.ui.focus_ring(id, b, PILL * 0.5);
+        }
     }
 
     fn pill_back(&mut self, id: Wid, b: Rect, on: bool, tip: &str, label: &str) {
@@ -458,6 +534,7 @@ impl App {
         ui.c.round(b, PILL * 0.5, fill);
         ui.c.stroke(b, PILL * 0.5, edge);
         ui.c.text(label, Rect::new(b.x + 12.0, b.y, (b.w - 24.0).min(190.0), b.h), f, Align::Left, ink);
+        self.pill_ring(id, b);
     }
 }
 
@@ -561,6 +638,47 @@ mod tests {
         assert_eq!(at(Place::Recent, "C:\\me\\papers\\Tax"), "Documents\\Tax");
         assert_eq!(at(Place::Recent, "C:\\me\\Papers"), "Documents");
         assert_eq!(at(Place::Recent, "C:\\me\\Other"), "C:\\me\\Other");
+    }
+
+    #[test]
+    fn filters_without_a_mouse() {
+        let mut s = Stage::new("sieve-keys", &["a.txt"]);
+        s.0.open_filters();
+        s.frame();
+        s.frame();
+        let ids: Vec<Wid> = s.0.pills.iter().map(|p| p.id).collect();
+        assert_eq!(ids.len(), 5, "where, kind, date, size, inside");
+        // They come before the files, and Tab stops there only once.
+        s.0.focus = Focus::Files;
+        s.keys("Shift+Tab");
+        assert_eq!((s.0.focus, s.0.ui.focus), (Focus::Form, ids[0]));
+        s.keys("Tab");
+        assert_eq!(s.0.focus, Focus::Files);
+        s.keys("Tab");
+        assert_eq!(s.0.focus, Focus::Side);
+        s.keys("Tab");
+        assert_eq!((s.0.focus, s.0.ui.focus), (Focus::Form, ids[0]));
+        // The arrow keys go along the row.
+        s.keys("Left Right");
+        assert_eq!(s.0.ui.focus, ids[1]);
+        s.keys("End Right");
+        assert_eq!(s.0.ui.focus, ids[4]);
+        s.keys("Home Right Down");
+        assert!(s.0.menu.is_some());
+        // "Any kind" comes first.
+        s.keys("Down Down Enter");
+        s.settle();
+        assert!(s.0.menu.is_none());
+        let Place::Search { text, .. } = &s.0.here().place else { panic!() };
+        assert_eq!(text, "is:file");
+        assert_eq!(s.0.ui.focus, ids[1], "the next filter is one key away");
+        // The one that clears them is gone afterwards.
+        s.keys("End Left Enter");
+        s.settle();
+        let Place::Search { text, .. } = &s.0.here().place else { panic!() };
+        assert_eq!((text.as_str(), s.0.ui.focus), ("", ids[0]));
+        s.keys("Escape");
+        assert_eq!(s.0.focus, Focus::Files);
     }
 
     #[test]

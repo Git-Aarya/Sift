@@ -75,6 +75,13 @@ impl Stage {
         self.0.form_click(Wid::Act(self.0.form.base + i));
         self.frame();
     }
+    /// Presses keys one after the other, such as "Down Ctrl+Space".
+    pub fn keys(&mut self, all: &str) {
+        for k in all.split_whitespace() {
+            self.0.key(crate::cmd::Key::parse(k).unwrap());
+            self.frame();
+        }
+    }
     /// Lets so many seconds go by.
     pub fn pass(&mut self, secs: f64) {
         self.0.ui.now += secs;

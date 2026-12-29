@@ -320,6 +320,24 @@ impl App {
         }
     }
 
+    /// Asks Windows which other new files the programs here have something for, before a menu
+    /// needs it. That takes a moment, and only happens once.
+    pub fn find_new_kinds(&mut self) {
+        if self.new_kinds.is_some() {
+            return;
+        }
+        self.new_kinds = Some(Vec::new());
+        self.work.run(
+            || {
+                let ours = ["txt", "md", "docx", "xlsx", "pptx"];
+                let mut all: Vec<(String, String)> = crate::sys::fresh::types().into_iter().filter(|e| !ours.contains(&e.as_str())).map(|e| (kind::type_name(kind::of(e.as_bytes()), e.as_bytes()).to_string(), e)).collect();
+                all.sort();
+                all
+            },
+            |app, all| app.new_kinds = Some(all),
+        );
+    }
+
     /// What all selected files can become, for menus. Empty until the tools are known.
     pub fn can_become(&self) -> Vec<convert::Target> {
         let (Some(t), files) = (&self.tools, self.chosen_on_disk()) else { return Vec::new() };
@@ -351,6 +369,7 @@ impl App {
             let media = kinds.iter().all(|k| matches!(k, Kind::Audio | Kind::Video)) && tools.ffmpeg.is_none();
             let text = match (exts.len(), media) {
                 (_, true) => "Windows can't convert this kind of video or sound by itself. With FFmpeg installed, Sift can. Run \u{201c}winget install Gyan.FFmpeg\u{201d} in a terminal to get it.".into(),
+                (1, _) if exts[0].is_empty() => "Without an ending, nobody can say what kind of file this is.".into(),
                 (1, _) => format!("There is nothing sensible to turn {} files into.", exts[0].to_uppercase()),
                 _ => "These files have nothing in common that all of them could become. Try fewer at once.".to_string(),
             };
