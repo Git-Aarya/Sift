@@ -199,12 +199,12 @@ impl App {
             let (done, left) = say.split_at(l.typed.len());
             let (before, tw) = (ui.c.measure(done, f), ui.c.measure(&say, f));
             let (bw, bh) = ((tw + 9.0).max(17.0).round(), 17.0);
-            // On the edge of small buttons, at the start of anything wide, and beside the words of a
-            // setting.
+            // Below small buttons, over the edge of anything wide, and beside the words of a setting:
+            // what they belong to should still be readable.
             let (x, y) = match id {
-                _ if r.w < 64.0 => (r.cx() - bw * 0.5, r.bottom() - bh * 0.62),
-                Wid::Act(_) if r.h > 34.0 && r.w > 240.0 => (r.x - bw + 3.0, r.cy() - bh * 0.5),
-                _ => (r.x + 2.0, r.cy() - bh * 0.5),
+                _ if r.w < 110.0 => (r.cx() - bw * 0.5, r.bottom() - bh * 0.4),
+                Wid::Act(_) if r.h > 34.0 && r.w > 240.0 => (r.x - bw - 1.0, r.cy() - bh * 0.5),
+                _ => (r.x - bw + 7.0, r.cy() - bh * 0.5),
             };
             let b = Rect::new(x.clamp(1.0, w - bw - 1.0).round(), y.clamp(1.0, h - bh - 1.0).round(), bw, bh);
             ui.c.round(Rect::new(b.x - 1.0, b.y - 1.0, b.w + 2.0, b.h + 2.0), 6.0, edge);
