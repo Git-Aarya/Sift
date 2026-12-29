@@ -189,7 +189,7 @@ pub fn render(src: &Path, size: Size) -> Result<Pixels> {
     let scale = scale.min(8192.0 / w.max(h));
     let (w, h) = (((w * scale).round() as u32).max(1), ((h * scale).round() as u32).max(1));
     let data = draw(&xml, w, h).map_err(|e| match Error::from(e) {
-        Error::Unreadable(_) => Error::Unreadable("Windows can't draw this SVG.".into()),
+        Error::Unreadable(_) => Error::Unreadable("Windows can\u{2019}t draw this SVG.".into()),
         e => e,
     })?;
     Ok(Pixels { w, h, data })

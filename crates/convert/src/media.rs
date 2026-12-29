@@ -115,7 +115,7 @@ pub fn longest(p: &Path) -> Option<u32> {
 }
 
 fn unreadable() -> Error {
-    Error::Unreadable("Windows can't read this file. Installing FFmpeg adds support for many more kinds.".into())
+    Error::Unreadable("Windows can\u{2019}t read this file. Installing FFmpeg adds support for many more kinds.".into())
 }
 
 pub fn convert(src: &Path, out: &Path, to: &str, o: &Options, c: &Control) -> Result<()> {
@@ -148,7 +148,7 @@ pub fn convert(src: &Path, out: &Path, to: &str, o: &Options, c: &Control) -> Re
         let video = profile.Video()?;
         let (w, h) = (from.Width()?, from.Height()?);
         if w == 0 || h == 0 {
-            return Err(Error::Unreadable("There's no picture in this file, only sound.".into()));
+            return Err(Error::Unreadable("There\u{2019}s no picture in this file, only sound.".into()));
         }
         let scale = o.max_side.map_or(1.0, |m| (m as f64 / w.max(h) as f64).min(1.0));
         let even = |v: u32| (((v as f64 * scale).round() as u32) & !1).max(2);

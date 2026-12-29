@@ -590,7 +590,7 @@ pub fn rotate(src: &Path, turn: u8, out: &Path, c: &Control) -> Result<()> {
         }
     }
     if d.FrameCount()? > 1 {
-        return Err(Error::Other("Pictures with several frames can't be turned.".into()));
+        return Err(Error::Other("Pictures with several frames can\u{2019}t be turned.".into()));
     }
     write(out, &e, pixels(&d.cast()?, None, turn, BitmapAlphaMode::Straight)?, Quality::Best)?;
     if e == "jpg" { copy_details(src, out) } else { Ok(()) }

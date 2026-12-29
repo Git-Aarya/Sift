@@ -573,7 +573,7 @@ impl Writer {
 
     pub fn append_pages(&mut self, doc: &Reader, which: &[usize]) -> Result<()> {
         if doc.is_locked() {
-            return Err(Error::Unreadable("This PDF is protected, so its pages can't be copied.".into()));
+            return Err(Error::Unreadable("This PDF is protected, so its pages can\u{2019}t be copied.".into()));
         }
         // Links to pages that don't come along lead nowhere.
         let mut map: HashMap<u32, Option<u32>> = doc.pages.iter().filter_map(|p| Some((p.num?, None))).collect();

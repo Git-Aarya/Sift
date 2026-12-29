@@ -28,7 +28,7 @@ struct Grid {
 pub fn read(src: &Path) -> Result<Vec<Block>> {
     let bytes = fs::read(src)?;
     if bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]) {
-        return Err(Error::Unreadable("This document has a password, or it's in the format of an older Word.".into()));
+        return Err(Error::Unreadable("This document has a password, or it\u{2019}s in the format of an older Word.".into()));
     }
     let z = Zip::open(&bytes)?;
     let xml = z.text("word/document.xml").ok_or_else(bad)?;

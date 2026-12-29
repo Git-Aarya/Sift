@@ -54,7 +54,7 @@ pub fn read(src: &Path, c: &Control) -> Result<Vec<(String, Table)>> {
         }
     }
     if out.is_empty() {
-        return Err(Error::Unreadable("There's nothing in this workbook.".into()));
+        return Err(Error::Unreadable("There\u{2019}s nothing in this workbook.".into()));
     }
     Ok(out)
 }

@@ -105,7 +105,7 @@ fn read(src: &Path, from: &str, c: &Control) -> Result<Vec<(String, Table)>> {
         _ => cells(&text(src)?, from == "vcf"),
     };
     if t.iter().all(|r| r.iter().all(String::is_empty)) {
-        return Err(Error::Unreadable("There's nothing in this file.".into()));
+        return Err(Error::Unreadable("There\u{2019}s nothing in this file.".into()));
     }
     Ok(vec![(String::new(), t)])
 }
@@ -238,7 +238,7 @@ fn delimited(t: &Table, sep: char) -> String {
 }
 
 fn json(s: &str) -> Result<Value> {
-    serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|e| Error::Unreadable(format!("This isn't valid JSON: there's a mistake in line {}, column {}.", e.line(), e.column())))
+    serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|e| Error::Unreadable(format!("This isn\u{2019}t valid JSON: there\u{2019}s a mistake in line {}, column {}.", e.line(), e.column())))
 }
 
 fn plain(v: &Value) -> String {

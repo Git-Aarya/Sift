@@ -62,8 +62,8 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Unreadable(m) | Error::Missing(m) | Error::Other(m) => f.write_str(m),
-            Error::Unsupported => f.write_str("There's no way to convert between these two types."),
-            Error::DiskFull => f.write_str("There isn't enough free space."),
+            Error::Unsupported => f.write_str("There\u{2019}s no way to convert between these two types."),
+            Error::DiskFull => f.write_str("There isn\u{2019}t enough free space."),
             Error::Cancelled => f.write_str("Cancelled."),
         }
     }
@@ -76,7 +76,7 @@ impl From<io::Error> for Error {
         match e.raw_os_error() {
             Some(112 | 39) => Error::DiskFull,
             Some(32 | 33) => Error::Other("Another program is using this file.".into()),
-            Some(5) => Error::Other("You don't have permission to do this here.".into()),
+            Some(5) => Error::Other("You don\u{2019}t have permission to do this here.".into()),
             _ => Error::Other(e.to_string()),
         }
     }
@@ -384,7 +384,7 @@ fn run(step: &Step, src: &Path, from: &str, dir: &Path, o: &Options, t: &Tools, 
             c.check()?;
             let text = text.ok_or_else(bad)?;
             if text.trim().is_empty() {
-                return Err(Error::Unreadable("There's no text in here. It may be a scan, which is only a picture of text.".into()));
+                return Err(Error::Unreadable("There\u{2019}s no text in here. It may be a scan, which is only a picture of text.".into()));
             }
             fs::write(&out, text.replace("\r\n", "\n").replace('\n', "\r\n"))?;
         }

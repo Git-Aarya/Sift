@@ -230,7 +230,7 @@ pub fn edge(src: &Path, dir: &Path, out: &Path, t: &Tools, c: &Control) -> Resul
     if b[b.len().saturating_sub(64)..].windows(5).any(|w| w == b"%%EOF") {
         return Ok(());
     }
-    Err(Error::Other("Microsoft Edge couldn't print this page.".into()))
+    Err(Error::Other("Microsoft Edge couldn\u{2019}t print this page.".into()))
 }
 
 #[cfg(test)]
