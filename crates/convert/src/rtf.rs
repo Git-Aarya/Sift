@@ -12,6 +12,8 @@ const DEEPEST: usize = 500;
 struct Group {
     /// Nothing in here is meant to be read.
     skip: bool,
+    /// Words that are there but not shown.
+    hidden: bool,
     /// The list of fonts.
     fonts: bool,
     /// How the letters beyond the usual ones are written.
@@ -35,7 +37,7 @@ pub fn text(bytes: &[u8], most: usize, stop: &dyn Fn() -> bool) -> Option<String
         at: 0,
         out: Vec::new(),
         raw: Vec::new(),
-        now: Group { skip: false, fonts: false, page: 1252, spare: 1 },
+        now: Group { skip: false, hidden: false, fonts: false, page: 1252, spare: 1 },
         usual: 1252,
         first: None,
         fonts: HashMap::new(),
@@ -50,7 +52,7 @@ pub fn text(bytes: &[u8], most: usize, stop: &dyn Fn() -> bool) -> Option<String
         if turns % 65_536 == 0 && stop() {
             return None;
         }
-        if r.out.len() >= most {
+        if r.out.len() + r.raw.len() >= most {
             break;
         }
         r.at += 1;
@@ -106,17 +108,25 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    /// Whether what comes now is for nobody.
+    fn quiet(&self) -> bool {
+        self.now.skip || self.now.hidden
+    }
     fn byte(&mut self, c: u8) {
         if self.pass > 0 {
             self.pass -= 1;
-        } else if !self.now.skip {
+        } else if !self.quiet() {
             self.raw.push(c);
+            // A space is never half of a letter.
+            if c == b' ' && self.raw.len() > 32_768 {
+                self.flush();
+            }
         }
     }
     fn put(&mut self, c: char) {
         if self.pass > 0 {
             self.pass -= 1;
-        } else if !self.now.skip {
+        } else if !self.quiet() {
             self.flush();
             self.out.extend_from_slice(c.encode_utf16(&mut [0; 2]));
         }
@@ -212,7 +222,7 @@ impl Reader<'_> {
             "emspace" | "enspace" | "qmspace" => self.put(' '),
             "u" => {
                 let unit = number.unwrap_or(0) as u16;
-                if !self.now.skip && unit != 0 {
+                if !self.quiet() && unit != 0 {
                     self.flush();
                     self.out.push(unit);
                 }
@@ -246,10 +256,9 @@ impl Reader<'_> {
             "fonttbl" => (self.now.skip, self.now.fonts) = (true, true),
             // The words in a box that was drawn, which are inside of something to leave out.
             "shptxt" => self.now.skip = false,
-            // Hidden, or only for programs that turn it back into a web page.
-            "v" | "htmlrtf" | "deleted" => {
+            "v" | "deleted" => {
                 self.flush();
-                self.now.skip = on;
+                self.now.hidden = on;
             }
             "colortbl" | "stylesheet" | "info" | "pict" | "objdata" | "objclass" | "objname" | "fldinst" | "shprslt" | "nonshppict" | "listtable" | "listoverridetable" | "revtbl" | "filetbl" | "ftnsep"
             | "ftnsepc" | "aftnsep" | "aftnsepc" | "header" | "headerl" | "headerr" | "headerf" | "footer" | "footerl" | "footerr" | "footerf" | "xe" | "tc" | "bkmkstart" | "bkmkend" | "sn" | "sv" => {
@@ -310,6 +319,8 @@ mod tests {
         assert_eq!(said(&format!(r"{head}{{\header Top}}\pard\f0 Words{{\pict\pngblip 89504e47}} here{{\*\bkmkstart x}}.\par}}")), "Words here.");
         assert_eq!(said(r#"{\rtf1 See {\field{\*\fldinst HYPERLINK "https://example.com"}{\fldrslt the page}} now}"#), "See the page now");
         assert_eq!(said(r"{\rtf1 a{\v hidden}b\v c\v0 d}"), "abd");
+        // What is left out stays out, even when something in it is shown.
+        assert_eq!(said(r"{\rtf1{\stylesheet{\s0\v0 Normal;}}{\header\deleted0 Top}{\*\htmltag72 <p>\v0 x}\htmlrtf {\htmlrtf0 Words\htmlrtf\par}\htmlrtf0 here}"), "Words\nhere");
         assert_eq!(said(r"{\rtf1 a{\shp{\*\shpinst\shpleft0{\sp{\sn x}{\sv 1}}{\shptxt in a box\par}}{\shprslt in a box}}b}"), "ain a box\nb");
         assert_eq!(said("{\\rtf1 a{\\pict\\bin5 }}}}}x}b}"), "ab");
     }
@@ -346,6 +357,11 @@ mod tests {
             let s: String = (0..next() % 40).map(|_| parts[next() % parts.len()]).collect();
             let _ = said(&format!("{{\\rtf1{s}"));
         }
-        assert_eq!(text(b"{\\rtf1 aaaaaaaa\\par bbbb}", 5, &|| false).as_deref(), Some("aaaaaaaa"));
+        assert_eq!(text(b"{\\rtf1 aaaaaaaa\\par bbbb}", 5, &|| false).as_deref(), Some("aaaaa"));
+        // Nothing but letters, more than fit at once.
+        let long = "word ".repeat(30_000);
+        // The last letter is a space, which goes.
+        assert_eq!(said(&format!("{{\\rtf1 {long}")).len(), 99_999);
+        assert_eq!(text(format!("{{\\rtf1 {long}").as_bytes(), usize::MAX, &|| false).unwrap(), long.trim_end());
     }
 }

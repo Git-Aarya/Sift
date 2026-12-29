@@ -89,6 +89,7 @@ fn read(filter: &IFilter, most: usize, stop: &dyn Fn() -> bool) -> Option<String
     let mut out = String::new();
     let mut buf = [0u16; 4096];
     // Bounded, since a broken filter could otherwise go on forever.
+    let mut pieces = 2_000_000;
     for _ in 0..500_000 {
         if stop() {
             return None;
@@ -125,6 +126,13 @@ fn read(filter: &IFilter, most: usize, stop: &dyn Fn() -> bool) -> Option<String
             // The last piece of this chunk.
             if code == 0x0004_1709 || n == 0 {
                 break;
+            }
+            pieces -= 1;
+            if pieces == 0 {
+                return Some(out);
+            }
+            if stop() {
+                return None;
             }
         }
     }
