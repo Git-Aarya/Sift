@@ -94,7 +94,7 @@ impl App {
     }
 
     pub fn draw_settings(&mut self, side: u8, mut r: Rect, n: u8) {
-        let seek = self.form.text("find").trim().to_lowercase();
+        let seek = fmt::plain(self.form.text("find").trim());
         self.form.seek = seek.clone();
         self.on_edit("find", move |app| {
             if let Some(p) = app.side_pane(side) {

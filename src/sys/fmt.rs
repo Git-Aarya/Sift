@@ -70,6 +70,11 @@ pub fn wall(t: Ticks) -> i64 {
     }
 }
 
+/// Text to compare with: small letters, and the apostrophe that is on the keyboard.
+pub fn plain(s: &str) -> String {
+    s.to_lowercase().replace('\u{2019}', "'")
+}
+
 /// Midnight today, local time.
 pub fn today() -> Ticks {
     local(now()).and_then(|l| from_local(l.wYear, l.wMonth, l.wDay, 0, 0, 0)).unwrap_or(0)

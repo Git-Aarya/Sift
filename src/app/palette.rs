@@ -218,11 +218,11 @@ fn in_order(mut rows: Vec<Row>, typed: bool) -> Vec<Row> {
 
 /// The first line of a note with one of these words, when all of them are somewhere in the note.
 fn line_with(note: &str, typed: &[String]) -> Option<String> {
-    let low = note.to_lowercase();
+    let low = fmt::plain(note);
     if typed.is_empty() || typed.iter().any(|w| !low.contains(w.as_str())) {
         return None;
     }
-    let line = note.lines().find(|l| typed.iter().any(|w| l.to_lowercase().contains(w.as_str())))?;
+    let line = note.lines().find(|l| typed.iter().any(|w| fmt::plain(l).contains(w.as_str())))?;
     let line = line.trim_start_matches(|c: char| c.is_whitespace() || "#-*>+".contains(c));
     Some(line.trim_start_matches("[ ]").trim_start_matches("[x]").trim().chars().take(160).collect())
 }
@@ -238,7 +238,7 @@ const STRONG: i32 = 40;
 /// How well a name fits what was typed, and which parts of it do. Every word has to be in there,
 /// and the start of a word counts most.
 fn fit(title: &str, more: &str, typed: &[String]) -> Option<(i32, Vec<(usize, usize)>)> {
-    let low = title.to_lowercase();
+    let low = fmt::plain(title);
     let same = low.len() == title.len();
     let mut marks = Vec::new();
     let mut score = 0;
@@ -357,7 +357,7 @@ impl Look {
     /// has to wait until all of the PC is listed.
     fn nearby(&self, got: &mut Got) {
         let Some(here) = &self.here else { return };
-        let typed: Vec<String> = self.text.to_lowercase().split_whitespace().map(String::from).collect();
+        let typed: Vec<String> = fmt::plain(&self.text).split_whitespace().map(String::from).collect();
         let mut rows = Vec::new();
         for dir in [Some(here.as_path()), here.parent().filter(|_| !typed.is_empty())].into_iter().flatten() {
             let l = list::read(dir, &mut |_| !self.stop.load(Ordering::Relaxed)).unwrap_or_default();
@@ -715,7 +715,7 @@ impl App {
         let typed = if is_path(&text) { Place::typed(&text, here.as_deref()) } else { None };
         let typed = typed.and_then(|t| if let Place::Folder(f) = t { Some(f) } else { None });
         let skip = p.pick.as_ref().map(|p| p.skip.clone()).unwrap_or_default();
-        let words: Vec<String> = text.to_lowercase().split_whitespace().map(String::from).collect();
+        let words: Vec<String> = fmt::plain(&text).split_whitespace().map(String::from).collect();
         let noted = p.pick.is_none() && matches!(p.only, Only::All | Only::Files) && text.chars().count() >= 3;
         let notes = self.cfg.notes.iter().filter(|_| noted).filter_map(|(p, t)| Some((p.into(), line_with(t, &words)?))).take(3).collect();
         let look = Look { text, notes, only: p.only, typed, recent, visits, picking: p.pick.as_ref().map(|p| p.ends), make: p.pick.as_ref().is_some_and(|p| p.make), here, skip, programs, index, stop: p.stop.clone() };
@@ -803,7 +803,7 @@ impl App {
             }
         }
         let Some(p) = &self.palette else { return Vec::new() };
-        let text = p.field.text.trim().to_lowercase();
+        let text = fmt::plain(p.field.text.trim());
         let commands = p.only == Only::Commands || text.starts_with('>');
         let typed: Vec<String> = text.trim_start_matches('>').split_whitespace().map(String::from).collect();
         if typed.is_empty() && !commands && p.pick.is_none() {
@@ -846,7 +846,7 @@ impl App {
                 r.tint = s.tint;
                 r.keys = if s.used.is_some() { s.note.clone() } else { String::new() };
                 r.note = s.tip.clone();
-                let more = if s.title == "Recycle Bin" { "trash deleted".into() } else { s.tip.to_lowercase() };
+                let more = if s.title == "Recycle Bin" { "trash deleted".into() } else { fmt::plain(&s.tip) };
                 places.extend(good(r, &more));
             }
             // Folders that are open are where things go most often.
@@ -1765,6 +1765,23 @@ mod tests {
         assert!(score("Zip and encrypt", "", "crypt").unwrap() < STRONG);
         let (_, marks) = fit("Open in new tab", "", &["tab".into(), "new".into()]).unwrap();
         assert_eq!(marks, [(8, 11), (12, 15)]);
+    }
+
+    /// The one on the keyboard and the one in the texts.
+    #[test]
+    fn either_apostrophe_finds_the_other() {
+        let mut s = crate::app::stage::Stage::new("palette-apostrophe", &["a.txt"]);
+        s.0.here_mut().pick_all();
+        for typed in [">what's using", ">what\u{2019}s using"] {
+            s.0.run(Cmd::Search);
+            typed.chars().for_each(|c| s.0.typed(c));
+            assert!(s.0.palette.as_ref().unwrap().rows.iter().any(|r| r.title == Cmd::WhoUses.title()), "{typed}");
+            s.0.close_palette();
+        }
+        // The rows in the settings are found the same way.
+        s.0.form.seek = "isn't synced".into();
+        assert!(!s.0.f_skip(&["OneDrive", "Also what isn\u{2019}t synced to this PC"]));
+        assert!(s.0.f_skip(&["Google Drive", "Browse, search and copy files both ways"]));
     }
 
     #[test]

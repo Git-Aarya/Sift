@@ -14,6 +14,7 @@ use super::place::Place;
 use super::thumbs::Want;
 use super::{App, Focus, Grab};
 use crate::cmd::Key;
+use crate::sys::fmt;
 use crate::ui::area::Writes;
 use crate::ui::wid::Bar;
 use crate::ui::{glyph, Button, Cursor, Field, Wid};
@@ -219,13 +220,13 @@ impl App {
     /// as well, so "sidebar" finds everything about it.
     pub fn f_skip(&mut self, words: &[&str]) -> bool {
         if let Some(heard) = &mut self.form.listen {
-            heard.push((self.form.head.clone(), words.first().copied().unwrap_or_default().into(), words.join(" ").to_lowercase()));
+            heard.push((self.form.head.clone(), words.first().copied().unwrap_or_default().into(), fmt::plain(&words.join(" "))));
             return true;
         }
         if self.form.seek.is_empty() {
             return false;
         }
-        let all = words.iter().copied().chain([self.form.head.as_str()]).collect::<Vec<_>>().join(" ").to_lowercase();
+        let all = fmt::plain(&words.iter().copied().chain([self.form.head.as_str()]).collect::<Vec<_>>().join(" "));
         if !self.form.seek.split_whitespace().all(|w| all.contains(w)) {
             return true;
         }

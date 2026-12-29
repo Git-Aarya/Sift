@@ -560,7 +560,7 @@ impl App {
         for (name, ends) in f.formats.iter().filter(|_| folds) {
             let ends_said = dotted(ends);
             // Looking for a heading finds the types below it, and not each of their formats.
-            let words = format!("{name} {ends_said}").to_lowercase();
+            let words = crate::sys::fmt::plain(&format!("{name} {ends_said}"));
             if if seeking { !self.form.seek.split_whitespace().all(|w| words.contains(w)) || self.f_skip(&[&words]) } else { !open } {
                 continue;
             }
