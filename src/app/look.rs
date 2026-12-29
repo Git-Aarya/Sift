@@ -622,7 +622,7 @@ impl App {
                 };
                 if way(v.of.kind, &v.of.name) == Way::Plain {
                     v.body = Body::Plain;
-                } else if force || v.of.size.is_some_and(|s| s <= most << 20) {
+                } else if force || !private && v.of.size.is_some_and(|s| s <= most << 20) {
                     self.look_fetch(run, inner);
                 } else {
                     v.body = Body::Offer;
@@ -1272,6 +1272,23 @@ mod tests {
         assert_eq!(f(&[("Length", "00:03:25")])[0].1, "3:25");
         assert_eq!(f(&[("Length", "00:00:07")])[0].1, "0:07");
         assert_eq!(f(&[("Length", "01:12:07")])[0].1, "1:12:07");
+    }
+
+    #[test]
+    fn mail_needs_a_click_even_at_zero_bytes() {
+        let mut s = Stage::new("empty-mail", &["note.txt"]);
+        let account = "../test".to_string();
+        s.0.cfg.accounts.push(connect::Account {
+            id: account.clone(), service: Service::Imap, label: "test".into(), name: String::new(),
+            client_id: String::new(), host: String::new(), write: false,
+        });
+        let p = s.0.here_mut();
+        p.place = Place::Cloud { account, trail: Vec::new() };
+        p.list = remote::listing(&[connect::Item { name: "note.txt".into(), size: Some(0), ..Default::default() }]);
+        p.pick_only(0);
+        s.0.load_look(1.0);
+        let v = s.0.look.next.as_ref().unwrap();
+        assert!(matches!(v.body, Body::Offer) && v.held.is_none());
     }
 
     #[test]
