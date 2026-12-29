@@ -20,14 +20,15 @@ use crate::config::{Config, PutAway};
 use crate::helper::Ask;
 use crate::sys::drives;
 use crate::sys::fmt::{self, Ticks, SECOND};
-use crate::sys::list::{Entry, CLOUD_ONLY};
+use crate::sys::list::{self, Entry, CLOUD_ONLY};
 use crate::sys::turn::Turn;
 use crate::sys::watch::Watch;
 use crate::sys::wide::Wide;
 use crate::ui::{glyph, Button};
 
-/// How many files that were put away are remembered.
-pub const KEPT: usize = 60;
+/// How many files that were put away are remembered, and how many of those that were put back.
+const KEPT: usize = 60;
+const BACK: usize = 1000;
 /// How often to look without being told about a change, in seconds.
 const EVERY: f64 = 1800.0;
 /// The same where nothing tells about changes.
@@ -101,6 +102,46 @@ fn settled(p: &Path, e: &Entry) -> bool {
     }
 }
 
+/// Files that the rules have nothing to do with any more.
+#[derive(Default)]
+struct Leave {
+    /// Where they are, how large they are, and when they changed.
+    same: HashSet<(String, u64, Ticks)>,
+    /// Where those that somebody put back are, and when they were made.
+    back: HashSet<(String, Ticks)>,
+}
+
+impl Leave {
+    fn new(list: &[PutAway]) -> Self {
+        let mut out = Leave::default();
+        for p in list {
+            let from = path_key(&p.from);
+            if p.back != 0 {
+                out.back.insert((from.clone(), p.back));
+            }
+            // What only got another name would get one again and again.
+            if p.from.parent().map(path_key) == p.to.parent().map(path_key) {
+                out.same.insert((path_key(&p.to), p.size, p.modified));
+            }
+            out.same.insert((from, p.size, p.modified));
+        }
+        out
+    }
+    fn has(&self, key: &str, e: &Entry) -> bool {
+        self.back.contains(&(key.into(), e.created)) || self.same.contains(&(key.into(), e.size, e.modified))
+    }
+}
+
+/// Forgets files that were put away long ago.
+pub fn forget(list: &mut Vec<PutAway>, new: usize) {
+    let (mut away, mut back) = (0, 0);
+    list.retain(|p| {
+        let (n, most) = if p.back == 0 { (&mut away, KEPT.max(new)) } else { (&mut back, BACK) };
+        *n += 1;
+        *n <= most
+    });
+}
+
 /// What the rules want to put away right now.
 #[derive(Default)]
 struct Look {
@@ -113,7 +154,7 @@ struct Look {
     gone: bool,
 }
 
-fn look_over(dir: &Path, rules: Vec<tidy::Rule>, leave: &HashSet<(String, u64, Ticks)>, failed: &HashSet<(String, Ticks)>) -> Look {
+fn look_over(dir: &Path, rules: Vec<tidy::Rule>, leave: &Leave, failed: &HashSet<(String, Ticks)>) -> Look {
     let Ok(seen) = look(dir) else { return Look { gone: true, ..Default::default() } };
     let how = How::by(rules);
     let plan = work_out(dir, &seen.files, &how, &HashSet::new());
@@ -122,7 +163,7 @@ fn look_over(dir: &Path, rules: Vec<tidy::Rule>, leave: &HashSet<(String, u64, T
         let (e, from) = (&seen.entries[s.file], dir.join(&seen.files[s.file].name));
         let key = path_key(&from);
         // What somebody put back stays, and so does what can't be moved.
-        if failed.contains(&(key.clone(), e.modified)) || leave.contains(&(key, e.size, e.modified)) {
+        if leave.has(&key, e) || failed.contains(&(key, e.modified)) {
             continue;
         }
         if !settled(&from, e) {
@@ -187,7 +228,7 @@ impl App {
                 );
                 continue;
             }
-            let leave: HashSet<(String, u64, Ticks)> = self.cfg.put_away.iter().map(|p| (path_key(&p.from), p.size, p.modified)).collect();
+            let leave = Leave::new(&self.cfg.put_away);
             let (failed, at) = (self.keeper.failed.clone(), dir.clone());
             self.work.run(move || look_over(&at, rules, &leave, &failed), move |app, l| app.looked_over(dir, l));
         }
@@ -245,7 +286,7 @@ impl App {
                 .iter()
                 .map(|(from, to)| {
                     let (size, modified) = marks.get(from).copied().unwrap_or_default();
-                    PutAway { from: from.clone(), to: to.clone(), size, modified, at }
+                    PutAway { from: from.clone(), to: to.clone(), size, modified, at, back: 0 }
                 })
                 .collect();
             if new.is_empty() {
@@ -258,7 +299,7 @@ impl App {
                 all => format!("Put {} files from \u{201c}{}\u{201d} away", all.len(), name_of(&dir)),
             };
             app.cfg.put_away.splice(0..0, new.iter().cloned());
-            app.cfg.put_away.truncate(KEPT.max(new.len()));
+            forget(&mut app.cfg.put_away, new.len());
             app.changed();
             app.toast_with(glyph::BROOM, text, "Put back", move |app| app.bring_back(new.clone(), made.clone()));
         });
@@ -282,6 +323,7 @@ impl App {
                 }
                 app.follow(&o.done);
                 let back: Vec<PathBuf> = o.done.iter().map(|d| d.1.clone()).collect();
+                app.leave_alone(back.clone());
                 app.touch(&Change::Moved(o.done).dirs());
                 app.take_folders(&made);
                 app.want_paths(&back);
@@ -290,14 +332,26 @@ impl App {
         });
     }
 
+    /// Notes that somebody put these files back.
+    fn leave_alone(&mut self, files: Vec<PathBuf>) {
+        let made = move || files.iter().filter_map(|f| Some((path_key(f), list::stat(f).ok()?.created))).collect::<HashMap<String, Ticks>>();
+        self.work.run(made, |app, made| {
+            for p in &mut app.cfg.put_away {
+                p.back = made.get(&path_key(&p.from)).copied().unwrap_or(p.back);
+            }
+            app.changed();
+        });
+    }
+
     /// The end of the page about rules: where files went lately.
     pub fn settings_put_away(&mut self) {
-        if self.cfg.put_away.is_empty() {
+        let list: Vec<PutAway> = self.cfg.put_away.iter().filter(|p| p.back == 0).take(12).cloned().collect();
+        if list.is_empty() {
             return;
         }
         self.f_head("Put away lately");
         let today = fmt::today();
-        for p in self.cfg.put_away.iter().take(12).cloned().collect::<Vec<_>>() {
+        for p in list {
             let name = name_of(&p.to);
             let note = format!("{}  \u{2192}  {}  \u{b7}  {}", p.from.parent().map(name_of).unwrap_or_default(), folder_text(&p), fmt::friendly_date(p.at, today));
             if self.f_skip(&[&name, &note]) {
@@ -338,7 +392,36 @@ mod tests {
         f.set_times(std::os::windows::fs::FileTimesExt::set_created(std::fs::FileTimes::new().set_modified(t), t)).unwrap();
     }
 
-    // One test for all of it, as only one keeper can work at a time.
+    // Only one keeper can work at a time.
+    static KEEPER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn what_was_put_back_is_remembered_for_longer() {
+        let p = |n: i64, back| PutAway { at: n, back, ..Default::default() };
+        let mut list: Vec<PutAway> = (0..200).map(|n| p(n, (n % 2) * 7)).collect();
+        forget(&mut list, 1);
+        assert_eq!((list.iter().filter(|p| p.back == 0).count(), list.iter().filter(|p| p.back != 0).count()), (KEPT, 100));
+        assert_eq!(list[0].at, 0, "the newest ones come first");
+        // All that were put away at once can be put back at once.
+        let mut list: Vec<PutAway> = (0..200).map(|n| p(n, 0)).collect();
+        forget(&mut list, 150);
+        assert_eq!(list.len(), 150);
+    }
+
+    #[test]
+    fn rename_once() {
+        let _turn = KEEPER.lock().unwrap();
+        let mut s = Stage::new("keeper-prefix", &["a.jpg"]);
+        age(&s.1.join("a.jpg"), 100);
+        let rule = tidy::Rule { when: vec![tidy::Test::Folder(false)], rename: "sorted-{name}".into(), ..Default::default() };
+        s.0.cfg.tidy.push(Tidied { path: s.1.clone(), rules: vec![rule], auto: true });
+        s.0.keeper.again(s.0.ui.now);
+        s.until(|a| !a.cfg.put_away.is_empty());
+        s.pass(5.0);
+        s.pass(20.0);
+        assert!(s.1.join("sorted-a.jpg").exists());
+    }
+
     #[test]
     fn stale_rules() {
         let mut s = Stage::new("stale-rules", &["a.jpg"]);
@@ -356,6 +439,7 @@ mod tests {
 
     #[test]
     fn folders_keep_themselves_tidy() {
+        let _turn = KEEPER.lock().unwrap();
         let mut s = Stage::new("keeper", &["a.jpg", "b.jpg", "letter.txt"]);
         ["a.jpg", "letter.txt"].iter().for_each(|f| age(&s.1.join(f), 100));
         let images = tidy::examples().into_iter().find(|r| r.name == "Images").unwrap();
@@ -387,6 +471,16 @@ mod tests {
         s.0.bring_back(vec![p], Vec::new());
         s.settle();
         s.until(|a| a.jobs.is_empty());
+        s.pass(5.0);
+        s.pass(4000.0);
+        assert!(s.1.join("a.jpg").exists());
+        // Also after it was worked on.
+        let made = std::fs::metadata(s.1.join("a.jpg")).unwrap().created().unwrap();
+        std::fs::write(s.1.join("a.jpg"), "longer than it was").unwrap();
+        let f = std::fs::File::options().write(true).open(s.1.join("a.jpg")).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+        drop(f);
+        assert_eq!(std::fs::metadata(s.1.join("a.jpg")).unwrap().created().unwrap(), made);
         s.pass(5.0);
         s.pass(4000.0);
         assert!(s.1.join("a.jpg").exists());

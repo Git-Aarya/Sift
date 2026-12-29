@@ -260,6 +260,9 @@ pub struct PutAway {
     pub size: u64,
     pub modified: i64,
     pub at: i64,
+    /// When the file was made, once somebody has put it back. This stays the same while it is
+    /// being worked on, and so does the file.
+    pub back: i64,
 }
 
 macro_rules! config {
@@ -488,7 +491,7 @@ impl Config {
         }
         self.commands.truncate(12);
         self.renames.truncate(crate::app::renaming::RECENT);
-        self.put_away.truncate(crate::app::keeper::KEPT);
+        crate::app::keeper::forget(&mut self.put_away, 0);
         let fix = |v: &mut f32, lo: f32, hi: f32, or: f32| *v = if v.is_finite() { v.clamp(lo, hi) } else { or };
         fix(&mut self.zoom, 0.75, 2.0, 1.0);
         fix(&mut self.corner, 0.0, 16.0, 10.0);
