@@ -7,6 +7,14 @@ use gfx::Align;
 
 /// How wide the strip is that shows where the differences are.
 const MAP: f32 = 12.;
+const BAR: f32 = 38.;
+const CHIP_ROW: f32 = 32.;
+const TEXT_FILTERS: [(&str, char); 4] = [
+    ("Ignore spaces", glyph::CODE),
+    ("Ignore capitals", glyph::FONT),
+    ("Ignore blank lines", glyph::LIST),
+    ("Only differences", glyph::FILTER),
+];
 
 fn halves(mut r: Rect) -> [Rect; 2] {
     [r.cut_left((r.w * 0.5).floor()), r]
@@ -19,8 +27,20 @@ impl App {
         let mut scroll = p.scroll;
         p.area = r;
         self.ui.c.push_clip(r);
-        self.compare_headers(&c, r.cut_top(if c.meta.is_some() { 76. } else { 58. }));
-        let mut bar = r.cut_top(38.).inset(10., 4.);
+        let text = matches!(c.content, Content::Text(_));
+        let tree = matches!(c.content, Content::Tree(_));
+        let chips = self.compare_chips(&c, r.w);
+        let chip_height = chips.last().map_or(0., |(_, _, b)| b.bottom() + 10.);
+        let mut head = if c.meta.is_some() { 76. } else { 58. };
+        let one_bar = text && r.h < head + BAR + chip_height + 1. + 4. * ROW;
+        let bar_height = if one_bar { 32. } else { BAR };
+        let one_line = one_bar && r.h < head + bar_height + 1. + 4. * ROW;
+        if one_line {
+            head = 30.;
+        }
+        self.compare_headers(&c, r.cut_top(head), one_line);
+        let mut bar = r.cut_top(bar_height).inset(10., 4.);
+        let button_width = if one_bar { (bar.w / 8.).min(32.) } else { 32. };
         let status = match &c.content {
             Content::Tree(t) if !t.picked.is_empty() => format!("{} selected", fmt::count(t.picked.len() as u64)),
             Content::Tree(t) => format!("{} shown", fmt::count(t.shown.len() as u64)),
@@ -37,8 +57,6 @@ impl App {
             _ => "Compare".into(),
         };
         let status = c.progress.map_or(status, |n| if n == 0 { "Comparing\u{2026}".into() } else { format!("{} checked", fmt::count(n as u64)) });
-        let text = matches!(c.content, Content::Text(_));
-        let tree = matches!(c.content, Content::Tree(_));
         for (i, (ch, tip)) in [
             (glyph::REFRESH, "Read again  F5"),
             (glyph::SWAP, "Swap sides  S"),
@@ -56,15 +74,15 @@ impl App {
                 1 => app.swap_compare(),
                 _ => app.difference(i == 3),
             });
-            let b = bar.cut_right(32.).inset(2., 1.);
+            let b = bar.cut_right(button_width).inset(2., 1.);
             let enabled = i < 2 || matches!(&c.content, Content::Text(t) if !t.changes.is_empty());
-            self.ui.icon_button(id, b, ch, 14., tip, enabled, false);
+            self.ui.icon_button(id, b, ch, b.w.min(14.), tip, enabled, false);
             if enabled {
                 self.ui.focus_ring(id, b, 6.);
             }
         }
         if tree {
-            let mut buttons = if bar.w < 440. { r.cut_top(38.).inset(10., 4.) } else { bar.cut_right(324.) };
+            let mut buttons = if bar.w < 440. { r.cut_top(BAR).inset(10., 4.) } else { bar.cut_right(324.) };
             for right in [true, false] {
                 let id = self.on(move |app| app.compare_copy(right));
                 let b = buttons.cut_right(154f32.min(buttons.w / if right { 2. } else { 1. })).inset(3., 1.);
@@ -72,10 +90,18 @@ impl App {
                 self.ui.button(id, b, label, Some(if right { glyph::FORWARD } else { glyph::BACK }), Button::Plain, c.progress.is_none());
             }
         }
-        let ui = &mut self.ui;
-        ui.c.text(&status, bar.inset(6., 0.), ui.f.strong, Align::Left, ui.t.text);
-        if tree || text {
-            self.compare_chips(&c, &mut r);
+        if one_bar {
+            for (i, ((label, ch), (_, on, _))) in TEXT_FILTERS.iter().zip(chips).enumerate() {
+                let id = self.on(move |a| a.compare_option(i));
+                let b = bar.cut_left(button_width).inset(2., 1.);
+                self.ui.icon_button(id, b, *ch, b.w.min(14.), label, true, on);
+                self.ui.focus_ring(id, b, 7.);
+            }
+        } else {
+            let ui = &mut self.ui;
+            ui.c.text(&status, bar.inset(6., 0.), ui.f.strong, Align::Left, ui.t.text);
+            let origin = r.cut_top(chip_height);
+            self.draw_compare_chips(chips, origin);
         }
         self.ui.c.line_h(r.x, r.y, r.w, self.ui.t.border);
         r.cut_top(1.);
@@ -168,7 +194,7 @@ impl App {
         }
     }
 
-    fn compare_headers(&mut self, c: &Compare, mut r: Rect) {
+    fn compare_headers(&mut self, c: &Compare, mut r: Rect, one_line: bool) {
         self.ui.c.fill(r, self.ui.t.hover);
         // The strip beside the text doesn't belong to either side.
         r.cut_right(if matches!(c.content, Content::Text(_)) { MAP } else { 0. });
@@ -183,7 +209,7 @@ impl App {
             ui.hit_with(id, half, Cursor::Hand, Some(&format!("Open folder\n{}", path.display())));
             ui.focus_ring(id, half.inset(5., 5.), 6.);
             ui.wash(id, half, 0.);
-            let mut title = b.cut_top(if parent.as_os_str().is_empty() && c.meta.is_none() { b.h } else { 23. });
+            let mut title = b.cut_top(if one_line || parent.as_os_str().is_empty() && c.meta.is_none() { b.h } else { 23. });
             let art = title.cut_left(24.);
             let art = Rect::new(art.x, art.y, 18., art.h);
             if c.meta.is_some() {
@@ -193,6 +219,9 @@ impl App {
                 self.icons.folder(ui, art, 18., ui.t.folder, None, 1.);
             }
             ui.c.text(&name(path), title, ui.f.strong, Align::Left, ui.t.text);
+            if one_line {
+                continue;
+            }
             let folder = parent.to_string_lossy();
             ui.c.text_keep_end(&folder, folder.rfind('\\').map_or(0, |a| folder.len() - a), b.cut_top(19.), ui.f.small, ui.t.text2);
             if let Some(meta) = c.meta {
@@ -201,7 +230,7 @@ impl App {
         }
     }
 
-    fn compare_chips(&mut self, c: &Compare, r: &mut Rect) {
+    fn compare_chips(&mut self, c: &Compare, width: f32) -> Vec<(String, bool, Rect)> {
         let o = c.options;
         let tabs: Vec<_> = if let Content::Tree(t) = &c.content {
             ["All", "Different", "Only left", "Only right", "Same"]
@@ -209,33 +238,35 @@ impl App {
                 .enumerate()
                 .map(|(i, s)| (format!("{s}  {}", fmt::count(t.counts[i] as u64)), if i == 0 { o.filter == 30 } else { o.filter & (1 << i) != 0 }))
                 .collect()
+        } else if matches!(c.content, Content::Text(_)) {
+            TEXT_FILTERS.iter().zip([o.ignore.space, o.ignore.case, o.ignore.blank_lines, o.only]).map(|((s, _), on)| ((*s).into(), on)).collect()
         } else {
-            [
-                ("Ignore spaces", o.ignore.space),
-                ("Ignore capitals", o.ignore.case),
-                ("Ignore blank lines", o.ignore.blank_lines),
-                ("Only differences", o.only),
-            ]
-            .into_iter()
-            .map(|(s, on)| (s.into(), on))
-            .collect()
+            return Vec::new();
         };
-        let mut line = r.cut_top(32.).inset(12., 3.);
-        for (i, (s, on)) in tabs.iter().enumerate() {
-            let w = self.ui.c.measure(s, self.ui.f.small).ceil() + 24.;
-            if line.w < w && line.x > r.x + 12. {
-                line = r.cut_top(32.).inset(12., 3.);
-            }
-            let b = line.cut_left(w).inset(2., 0.);
+        let row = Rect::new(0., 0., width, CHIP_ROW).inset(12., 3.);
+        let mut line = row;
+        tabs.into_iter()
+            .map(|(s, on)| {
+                let w = self.ui.c.measure(&s, self.ui.f.small).ceil() + 24.;
+                if line.w < w && line.x > row.x {
+                    line = row.offset(0., line.y - row.y + CHIP_ROW);
+                }
+                (s, on, line.cut_left(w).inset(2., 0.))
+            })
+            .collect()
+    }
+
+    fn draw_compare_chips(&mut self, chips: Vec<(String, bool, Rect)>, origin: Rect) {
+        for (i, (s, on, b)) in chips.into_iter().enumerate() {
+            let b = b.offset(origin.x, origin.y);
             let id = self.on(move |a| a.compare_option(i));
             let ui = &mut self.ui;
             ui.hit(id, b);
             ui.focus_ring(id, b, 7.);
-            ui.c.round(b, 7., if *on { ui.t.select } else { ui.t.hover });
+            ui.c.round(b, 7., if on { ui.t.select } else { ui.t.hover });
             ui.wash(id, b, 7.);
-            ui.c.text(s, b, ui.f.small, Align::Center, if *on { ui.t.link } else { ui.t.text2 });
+            ui.c.text(&s, b, ui.f.small, Align::Center, if on { ui.t.link } else { ui.t.text2 });
         }
-        r.cut_top(7.);
     }
 
     fn compare_map(&mut self, map: Rect, t: &Text, s: &Scroll) {

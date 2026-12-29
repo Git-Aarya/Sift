@@ -360,6 +360,28 @@ fn name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_rows_in_a_small_compare() {
+        let mut s = crate::app::stage::Stage::new("compare-small", &["left.txt", "right.txt"]);
+        let (left, right) = (s.1.join("left.txt"), s.1.join("right.txt"));
+        std::fs::write(&left, "left\n".repeat(8)).unwrap();
+        std::fs::write(&right, "right\n".repeat(8)).unwrap();
+        s.0.go(Place::Compare { left, right });
+        s.until(|a| a.here().compare.as_ref().is_some_and(|c| matches!(&c.content, Content::Text(t) if t.shown.len() >= 4)));
+        let a = &mut s.0;
+        a.cfg.status = true;
+        for (w, h, scale, zoom) in [(420, 300, 1., 1.), (525, 375, 1.25, 1.1)] {
+            a.cfg.zoom = zoom;
+            a.frame(w, h, scale, a.ui.now + 0.05);
+            let body = a.here().compare.as_ref().unwrap().body;
+            assert!(body.h >= 4. * ROW, "{body:?}");
+            let filters: Vec<_> = a.ui.hits.iter().filter(|hit| hit.tip.as_deref().is_some_and(|tip| tip.starts_with("Ignore ") || tip == "Only differences")).collect();
+            assert_eq!(filters.len(), 4);
+            assert!(filters.iter().all(|hit| hit.r.y == filters[0].r.y && hit.r.bottom() < body.y));
+        }
+    }
+
     #[test]
     fn ordered_choices() {
         let a = ("z".into(), false);
