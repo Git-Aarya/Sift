@@ -263,7 +263,7 @@ pub fn walk(root: &Path, q: &index::Query, most: usize, cancel: &Cancel, part: &
                     queue.lock().unwrap().extend(below);
                     // `in:` looks at the part of the path that isn't the same for everything.
                     let tail = format!("\\{}", dir.strip_prefix(root).unwrap_or(&dir).to_string_lossy().to_lowercase());
-                    if q.path.iter().all(|p| tail.contains(p.as_str())) {
+                    if q.matches_path(&tail) {
                         let found: Vec<usize> = (0..l.len()).filter(|&i| q.matches(l.name_bytes(i), l.ext(i), l.entries[i].known_size().unwrap_or(0), l.entries[i].modified as u64, l.entries[i].attrs)).collect();
                         if !found.is_empty() {
                             let mut h = hits.lock().unwrap();

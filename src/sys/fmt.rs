@@ -70,10 +70,7 @@ pub fn wall(t: Ticks) -> i64 {
     }
 }
 
-/// Text to compare with: small letters, and the apostrophe that is on the keyboard.
-pub fn plain(s: &str) -> String {
-    s.to_lowercase().replace('\u{2019}', "'")
-}
+pub use index::query::{has_word, plain};
 
 /// Midnight today, local time.
 pub fn today() -> Ticks {

@@ -219,10 +219,10 @@ fn in_order(mut rows: Vec<Row>, typed: bool) -> Vec<Row> {
 /// The first line of a note with one of these words, when all of them are somewhere in the note.
 fn line_with(note: &str, typed: &[String]) -> Option<String> {
     let low = fmt::plain(note);
-    if typed.is_empty() || typed.iter().any(|w| !low.contains(w.as_str())) {
+    if typed.is_empty() || typed.iter().any(|w| !fmt::has_word(&low, w)) {
         return None;
     }
-    let line = note.lines().find(|l| typed.iter().any(|w| fmt::plain(l).contains(w.as_str())))?;
+    let line = note.lines().find(|l| typed.iter().any(|w| fmt::has_word(&fmt::plain(l), w)))?;
     let line = line.trim_start_matches(|c: char| c.is_whitespace() || "#-*>+".contains(c));
     Some(line.trim_start_matches("[ ]").trim_start_matches("[x]").trim().chars().take(160).collect())
 }
@@ -239,26 +239,40 @@ const STRONG: i32 = 40;
 /// and the start of a word counts most.
 fn fit(title: &str, more: &str, typed: &[String]) -> Option<(i32, Vec<(usize, usize)>)> {
     let low = fmt::plain(title);
-    let same = low.len() == title.len();
+    let mut original = None;
+    let mut folded = None;
     let mut marks = Vec::new();
     let mut score = 0;
     for w in typed {
+        let (low, map) = if !low.is_ascii() && !low.contains(w.as_str()) {
+            let (text, offsets) = folded.get_or_insert_with(|| index::query::mapped(title, true));
+            (text.as_str(), Some(offsets))
+        } else {
+            (low.as_str(), None)
+        };
         let start = low.match_indices(w.as_str()).map(|m| m.0).find(|&i| !low[..i].chars().next_back().is_some_and(char::is_alphanumeric));
         let whole = start.is_some_and(|i| !low[i + w.len()..].chars().next().is_some_and(char::is_alphanumeric));
         let points = match (start, low.find(w.as_str())) {
             (Some(0), _) => 12,
             (Some(_), _) if whole => 11,
             (Some(_), _) => 9,
-            _ if more.split_whitespace().any(|m| m.starts_with(w.as_str())) => 6,
+            _ if more.split_whitespace().any(|m| m.starts_with(w.as_str())
+                || !m.is_ascii() && index::query::without_accents(m).starts_with(w.as_str())) => 6,
             (_, Some(_)) if w.chars().count() >= 3 => 3,
             // "nf" for "New folder".
             _ if typed.len() == 1 && (2..=4).contains(&w.len()) && low.split_whitespace().filter_map(|t| t.chars().next()).collect::<String>().starts_with(w.as_str()) => 8,
             _ => return None,
         };
         score += points;
-        if let (true, Some(i)) = (same, start.or(low.find(w.as_str()).filter(|_| points == 3))) {
-            if title.get(i..i + w.len()).is_some() {
-                marks.push((i, i + w.len()));
+        if let Some(i) = start.or(low.find(w.as_str()).filter(|_| points == 3)) {
+            let end = i + w.len();
+            if title.is_ascii() {
+                marks.push((i, end));
+            } else {
+                let offsets = map.unwrap_or_else(|| original.get_or_insert_with(|| index::query::mapped(title, false).1));
+                if let (Some(a), Some(b)) = (offsets.get(i), offsets.get(end - 1)) {
+                    marks.push((a.0, b.1));
+                }
             }
         }
     }
@@ -1659,6 +1673,10 @@ mod tests {
 
     #[test]
     fn highlight_boundaries() {
+        assert_eq!(fit("Cafe\u{301}", "", &["cafe".into()]).unwrap().1, [(0, 6)]);
+        assert!(score("Cafe", "", "cafe") > score("Café", "", "cafe"));
+        assert!(score("Cafe", "", "café").is_none());
+        assert!(score("Open", "résumé", "resume").is_some());
         let title = "İẞ";
         let (_, marks) = fit(title, "", &["i".into()]).unwrap();
         assert!(marks.iter().all(|&(a, b)| title.get(a..b).is_some()));

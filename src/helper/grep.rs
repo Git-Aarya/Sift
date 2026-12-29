@@ -52,7 +52,7 @@ pub fn run(folders: &[PathBuf], query: &str, text: &str, most: usize, stop: &Ato
                         let mut deeper = Vec::new();
                         let inside = q.path.is_empty() || {
                             let path = dir.to_string_lossy().to_lowercase().replace('/', "\\");
-                            q.path.iter().all(|p| path.contains(p))
+                            q.matches_path(&path)
                         };
                         for i in 0..l.len() {
                             let e = &l.entries[i];

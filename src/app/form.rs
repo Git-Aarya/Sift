@@ -227,7 +227,7 @@ impl App {
             return false;
         }
         let all = fmt::plain(&words.iter().copied().chain([self.form.head.as_str()]).collect::<Vec<_>>().join(" "));
-        if !self.form.seek.split_whitespace().all(|w| all.contains(w)) {
+        if !self.form.seek.split_whitespace().all(|w| fmt::has_word(&all, w)) {
             return true;
         }
         if std::mem::take(&mut self.form.head_waits) {
