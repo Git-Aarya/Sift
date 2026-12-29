@@ -21,6 +21,16 @@ use super::App;
 use crate::helper::{Ask, Outcome};
 use crate::ui::glyph;
 
+fn move_back(mut pairs: Vec<(PathBuf, PathBuf)>, redo: bool) -> Vec<(PathBuf, PathBuf)> {
+    // Empty a merged folder before moving it back. Redo puts the folder in place first.
+    if redo {
+        pairs.sort_by_cached_key(|(a, _)| a.components().count());
+    } else {
+        pairs.sort_by_cached_key(|(_, b)| std::cmp::Reverse(b.components().count()));
+    }
+    pairs.into_iter().map(|(a, b)| (b, a)).collect()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
     /// Things that appeared. Undone by putting them in the Recycle Bin.
@@ -473,7 +483,7 @@ impl App {
                 });
             }
             Change::Moved(pairs) => {
-                let back: Vec<(PathBuf, PathBuf)> = pairs.into_iter().map(|(a, b)| (b, a)).collect();
+                let back = move_back(pairs, redo);
                 self.start(say, glyph::UNDO, Ask::MovePairs(back), move |app, o: Outcome| {
                     app.say_failures("Some of it couldn\u{2019}t be moved back", &o);
                     if !redo {
@@ -688,6 +698,40 @@ mod tests {
         s.settle();
         assert_eq!((s.0.undo.len(), s.0.redo.len()), (3, 0));
         assert_eq!(s.on_disk(), ["c.txt = someone else", "d.txt = a.txt"]);
+    }
+
+    #[test]
+    fn merged_moves_go_back_and_forth() {
+        use std::fs;
+        struct Watch;
+        impl fileops::Watcher for Watch {
+            fn go_on(&self) -> bool { true }
+            fn progress(&self, _: fileops::Progress, _: &Path) {}
+            fn trouble(&self, _: &Path, _: &fileops::Error) -> fileops::Retry { fileops::Retry::Skip }
+            fn clash(&self, _: &fileops::Clash) -> fileops::Answer { fileops::Answer::Stop }
+        }
+        let dir = std::env::temp_dir().join(format!("merged-move-{}", std::process::id()));
+        let (a, b, out) = (dir.join("a/Reports"), dir.join("b/Reports"), dir.join("out"));
+        for p in [&a, &b, &out] {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(a.join("jan"), "a").unwrap();
+        fs::write(b.join("feb"), "b").unwrap();
+        let mut r = fileops::move_into(&[a.clone(), b.clone()], &out, &Watch);
+        for undo in [true, false, true] {
+            assert!(r.failed.is_empty(), "{r:?}");
+            r = fileops::move_to(&move_back(r.done.into_iter().chain(r.merged).collect(), !undo), &Watch);
+            assert!(r.failed.is_empty(), "{r:?}");
+            if undo {
+                assert!(!out.join("Reports").exists());
+                assert_eq!(fs::read(a.join("jan")).unwrap(), b"a");
+                assert_eq!(fs::read(b.join("feb")).unwrap(), b"b");
+            } else {
+                assert_eq!(fs::read(out.join("Reports/jan")).unwrap(), b"a");
+                assert_eq!(fs::read(out.join("Reports/feb")).unwrap(), b"b");
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
